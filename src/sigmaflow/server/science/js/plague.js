@@ -298,12 +298,15 @@
       cv.className = 'pl-route-canvas';
       host.innerHTML = ''; host.appendChild(svg); host.appendChild(cv);
       App.canvas = cv; App.ctx = cv.getContext('2d');
-      var resize = function () {
+      // resize 监听幂等: 每局 buildMap 都会重建 canvas, 先摘旧监听再挂新的,
+      // 否则监听随局数累积、各自 resize 已脱离 DOM 的旧 canvas
+      if (App._onResize) window.removeEventListener('resize', App._onResize);
+      App._onResize = function () {
         var r = host.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
         cv.width = Math.max(2, Math.round(r.width * dpr)); cv.height = Math.max(2, Math.round(r.height * dpr));
         App.dpr = dpr; App.viewW = r.width; App.viewH = r.height;
       };
-      window.addEventListener('resize', resize); resize();
+      window.addEventListener('resize', App._onResize); App._onResize();
       mapBuilt = true; refresh();
     }).catch(() => { host.innerHTML = '<div class="pl-map-loading">地图加载失败</div>'; });
   }
