@@ -32,4 +32,3 @@ systemctl --user restart sigmaflow-web.service   # sigmaflow serve, 端口 4110
 - push 前另有 `scripts/git-hooks/pre-push` 门禁(format/lint/双套测试/
   science-regression/e2e-smoke), `core.hooksPath` 已指向 `scripts/git-hooks`,
   无需安装。急事绕过: `git push --no-verify`。
-
