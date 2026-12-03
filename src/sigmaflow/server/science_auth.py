@@ -171,13 +171,13 @@ def _wechat_enabled() -> bool:
     return bool(_wechat_appid() and str(cfg.get("app_secret") or "").strip())
 
 
-def _wechat_redirect_uri(request: Any) -> str:
-    """OAuth return address; redirect_base in wechat.json wins over heuristics."""
-    cfg = _load_wechat_config()
-    base = str(cfg.get("redirect_base") or "").strip()
-    if base:
-        return base.rstrip("/") + "/"
-    proto = request.url.scheme
+def _request_base_url(request: Any) -> str:
+    """对外可达的 协议://主机 + 网关前缀(如 https://host:8888/sigmaflow).
+
+    供拼 OAuth 回跳地址: 取反代透传的协议与浏览器看到的 Host, 前缀缺省按
+    网关约定 /sigmaflow。
+    """
+    proto = request.url.scheme or "http"
     forwarded = str(request.headers.get("x-forwarded-proto") or "").split(",")[0]
     forwarded = forwarded.strip().lower()
     if forwarded:
@@ -186,7 +186,16 @@ def _wechat_redirect_uri(request: Any) -> str:
     prefix = str(request.headers.get("x-forwarded-prefix") or "").strip()
     if not prefix:
         prefix = "/sigmaflow"  # 网关约定路径; 例外场景用 redirect_base 覆盖
-    return f"{proto}://{host}{prefix}/science/"
+    return f"{proto}://{host}{prefix}"
+
+
+def _wechat_redirect_uri(request: Any) -> str:
+    """OAuth return address; redirect_base in wechat.json wins over heuristics."""
+    cfg = _load_wechat_config()
+    base = str(cfg.get("redirect_base") or "").strip()
+    if base:
+        return base.rstrip("/") + "/"
+    return _request_base_url(request) + "/science/"
 
 
 def _wechat_qrconnect_url(request: Any) -> str:

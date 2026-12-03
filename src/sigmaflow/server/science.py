@@ -57,6 +57,17 @@ from .science_auth import (
     _wechat_fetch_json,
     _wechat_qrconnect_url,
 )
+from .science_sso import (
+    _SSO_JWT_COOKIE,
+    _SsoError,
+    _sso_authenticate,
+    _sso_bind_account,
+    _sso_consume_state,
+    _sso_enabled,
+    _sso_login_url,
+    _sso_logout,
+    _sso_settings,
+)
 
 from sigmaflow.agent import conf as _agent_conf
 from .mods import MODS
@@ -1631,16 +1642,30 @@ class ScienceAPI:
             if not _multi_user():
                 return {"mode": "single", "user": {"name": _os_user()}}
             user = _cookie_user(request)
+            # 登录页的可选登录方式随身份探测一起下发, 免得登录页先画一次再补按钮
+            sso = {"enabled": _sso_enabled()}
             if not user:
-                return {"mode": "multi", "user": None}
+                return {"mode": "multi", "user": None, "sso": sso}
             record = _load_users().get(user)
             # 微信扫码注册的账户没有密码; 前端据此提示"首次设置可留空当前密码"
             has_password = bool(
                 isinstance(record, dict) and record.get("hash") and record.get("salt")
             )
+            # SSO 账户带展示名(昵称), 界面上代替本地账号名
+            profile = record.get("sso") if isinstance(record, dict) else None
+            display_name = ""
+            if isinstance(profile, dict):
+                display_name = str(
+                    profile.get("nickname") or profile.get("username") or ""
+                )
             return {
                 "mode": "multi",
-                "user": {"name": user, "hasPassword": has_password},
+                "user": {
+                    "name": user,
+                    "hasPassword": has_password,
+                    "displayName": display_name,
+                },
+                "sso": sso,
             }
 
         @auth_router.post("/register")
@@ -1766,7 +1791,12 @@ class ScienceAPI:
 
         @auth_router.post("/logout")
         async def auth_logout(request: Request, response: Response):
+            # SSO 登录的会话: 顺带通知 SSO 登出(后台进行, 不拖慢本站登出)
+            sso_token = str(request.cookies.get(_SSO_JWT_COOKIE) or "")
             response.delete_cookie(_SESSION_COOKIE)
+            response.delete_cookie(_SSO_JWT_COOKIE)
+            if sso_token:
+                asyncio.get_running_loop().run_in_executor(None, _sso_logout, sso_token)
             return {"ok": True}
 
         # --------------------------------------------------- 微信扫码登录
@@ -1864,6 +1894,68 @@ class ScienceAPI:
                 samesite="lax",
             )
             return {"mode": "multi", "user": {"name": name}}
+
+        # ----------------------------------------------- 实验室统一认证(SSO)
+
+        @auth_router.get("/sso/start")
+        async def auth_sso_start(request: Request):
+            """Return the SSO login page URL; the SPA navigates to it full-page."""
+            settings = _sso_settings()
+            if not settings:
+                raise HTTPException(status_code=503, detail="SSO 登录未配置")
+            return {"url": _sso_login_url(request, settings)}
+
+        @auth_router.post("/sso/exchange")
+        async def auth_sso_exchange(request: Request, response: Response):
+            """Trade the SSO auth code for a local session; auto-registers by ssoUid."""
+            _check_origin(request)
+            settings = _sso_settings()
+            if not settings:
+                raise HTTPException(status_code=503, detail="SSO 登录未配置")
+            try:
+                body = await request.json()
+            except Exception:
+                body = {}
+            body = body if isinstance(body, dict) else {}
+            code = str(body.get("code") or "").strip()
+            state = str(body.get("state") or "").strip()
+            # state 一次性且限时: 既防重放, 也防"把别人引到带 code 的链接上"的登录 CSRF
+            if not (code and state and _sso_consume_state(state)):
+                raise HTTPException(
+                    status_code=400, detail="登录会话已失效，请重新发起统一认证登录"
+                )
+            try:
+                # 三次上游调用(公钥/换票/用户信息)阻塞数秒: 放线程里跑, 不卡事件循环
+                token, info = await asyncio.to_thread(_sso_authenticate, settings, code)
+            except _SsoError as exc:
+                # 不用 401: 前端把 401 当作会话丢失处理
+                raise HTTPException(status_code=502, detail=str(exc))
+            account = _sso_bind_account(info)
+            name = account["name"]
+            _ensure_user_data(name)
+            response.set_cookie(
+                _SESSION_COOKIE,
+                _session_token(name),
+                max_age=_SESSION_TTL,
+                httponly=True,
+                samesite="lax",
+            )
+            # SSO 的 JWT 只留给"退出登录"通知 SSO 用; HttpOnly, 与本站会话同寿命
+            response.set_cookie(
+                _SSO_JWT_COOKIE,
+                token,
+                max_age=_SESSION_TTL,
+                httponly=True,
+                samesite="lax",
+            )
+            return {
+                "mode": "multi",
+                "user": {
+                    "name": name,
+                    "hasPassword": False,
+                    "displayName": account["displayName"],
+                },
+            }
 
     def _register_system_routes(self, router: APIRouter) -> None:
         """Register routes for this domain (order preserved)."""

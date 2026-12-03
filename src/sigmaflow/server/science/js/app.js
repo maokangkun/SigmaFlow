@@ -2651,6 +2651,14 @@ CS.liveBlocks = {
       window.open(out.url, 'wechat_login', 'width=660,height=780');
       CS.toast('请在微信弹窗中扫码确认。');
     },
+    // 实验室统一认证: 服务端签发带一次性 state 的 SSO 登录地址, 整页跳转;
+    // 登录后回跳到页面入口(查询串带 code), 由启动段换取会话
+    'sso-login': async () => {
+      try {
+        const out = await CS.api.request('/auth/sso/start');
+        location.href = out.url;
+      } catch (error) { CS.toast((error && error.message) || '无法发起统一认证登录。', 'error'); }
+    },
     'toggle-sidebar': () => { CS.ui.mobileSidebar = !CS.ui.mobileSidebar; CS.render(); },
     'toggle-sidebar-fold': () => { CS.ui.sidebarFolded = !CS.ui.sidebarFolded; CS.persistFoldBar(); CS.render(); },
     // ===== 虚拟细胞 =====
@@ -4472,6 +4480,21 @@ CS.liveBlocks = {
   CS.api.detectEndpoint().finally(async () => {
     // 微信扫码回跳: 主窗或弹窗先交换会话再继续启动; 弹窗关闭并通知主窗
     const qp = new URLSearchParams(location.search);
+    // 统一认证回跳: 查询串带 code + sso_state → 换取本站会话(整页跳转, 无弹窗形态)。
+    // 先于 /auth/me 完成, 随后的 me 探测即带会话, 页面按已登录正常落路由
+    let ssoWelcome = '';
+    if (qp.get('code') && qp.get('sso_state')) {
+      // 换票要打三次上游: 把待定层的兜底先续到 10s, 免得换票途中超时放行闪出 home
+      clearTimeout(CS._authGuard);
+      CS._authGuard = setTimeout(() => { if (CS._authPending) { CS._authPending = false; CS.render(); } }, 10000);
+      history.replaceState(null, '', location.pathname + location.hash);
+      try {
+        const out = await CS.api.request('/auth/sso/exchange', { method: 'POST', body: JSON.stringify({ code: qp.get('code'), state: qp.get('sso_state') }) });
+        ssoWelcome = `欢迎，${(out.user && (out.user.displayName || out.user.name)) || ''}。`;
+      } catch (ssoError) {
+        CS.toast((ssoError && ssoError.message) || '统一认证登录未完成，请重试。', 'error');
+      }
+    }
     if (qp.get('code') && qp.get('state')) {
       const wasPopup = !!window.opener;
       history.replaceState(null, '', location.pathname + location.hash);
@@ -4508,6 +4531,7 @@ CS.liveBlocks = {
     if (CS.ui.route === 'auth' && location.hash !== '#/auth' && location.hash !== '#/login') {
       CS.ui.route = applyRoute(); CS.render();
     }
+    if (ssoWelcome && me && me.user && me.user.name) CS.toast(ssoWelcome);
     CS.agent.loadModels();
     CS.agent.loadProjects().then(() => CS.agent.loadConversations());
   });

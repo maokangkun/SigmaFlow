@@ -11,7 +11,9 @@
  *     401, 而登录是页内切换(不刷新)且从不重新拉取。
  *
  * 场景: anon(未登录直达 → 登录) / loggedin(已登录直达) / me-hang(/auth/me 挂起,
- * 验证 2.5s 超时兜底放行而不卡在启动层)。
+ * 验证 2.5s 超时兜底放行而不卡在启动层) / sso-button(统一认证入口随 /auth/me 的
+ * sso.enabled 显隐, 点击取跳转地址) / sso-return(SSO 回跳带 code+state 换会话,
+ * 成功直落主应用且查询串被清掉, 失败落回登录页)。
  *
  * 边界(有意为之):
  *  - 注册表桩返回**空 mod 列表**: mod 入口不在 dist 内(由服务端路由伺服), 且
@@ -22,6 +24,9 @@
  *    会先构建; `make science-regression` 在其构建步骤之后运行本套件)。
  *  - 全程不出网: fetch 全量路由桩, WebSocket 以恒不连通的桩替代, 子资源只从
  *    dist 目录读文件。
+ *  - jsdom 不实现导航: 点 SSO 按钮后的 location.href 跳转本身不可观测, 只断言
+ *    取跳转地址的请求; 真实 SSO 往返无法离线覆盖(后端契约见
+ *    tests/test_science_sso.py)。
  *
  * 运行: make science-boot-flow(构建+测) / node tests/e2e/boot_flow.e2e.mjs(测当前
  * 磁盘产物); 由 run.mjs 自动发现, `make e2e` 一并执行。被测目录可用
@@ -43,7 +48,7 @@ const DIST = process.env.SIGMAFLOW_E2E_DIST
 const BASE = 'http://127.0.0.1:4110/science/';
 // 时间预算: me 300ms 返回(留出待定启动层被采样到的窗口); 结算等待留足余量,
 // 让"旧行为"在窗口内可观测(旧版注册表重试 500ms/次)且慢机器也能跑完。
-const T = { meDelay: 300, settle: 4500, afterLogin: 3000, hang: 5000 };
+const T = { meDelay: 300, settle: 4500, afterLogin: 3000, hang: 5000, sso: 2500 }; // sso: 提示条 4.2s 后消失, 结算要赶在它消失前
 
 if (Number(process.versions.node.split('.')[0]) < 18) skip(`需要 node >= 18(jsdom 下限), 当前 ${process.version}`);
 if (!fs.existsSync(path.join(DIST, 'index.html'))) skip(`未找到 science dist(${DIST}); 先构建: make science-boot-flow`);
@@ -79,11 +84,14 @@ function stateOf(doc) {
 /**
  * 一个启动场景。me: 'anon' | 'user' | 'hang'(/auth/me 挂起不返回)。
  * session0: 场景开始前已持有的有效会话(与 me 一致)。
- * 返回状态序列 seq、注册表请求计数 reg、登录后的结果与引导期未捕获异常。
+ * sso: /auth/me 下发 sso.enabled; url: 页面地址(SSO 回跳带查询串);
+ * ssoReturn: 'ok' | 'fail' 控制 /auth/sso/exchange 桩; clickSso: 落到登录页后点
+ * SSO 按钮。返回状态序列 seq、注册表请求计数 reg、SSO 相关请求记录、登录后的
+ * 结果与引导期未捕获异常。
  */
-async function scenario(name, { me, session0 = null, doLogin = false, dur }) {
+async function scenario(name, { me, session0 = null, doLogin = false, dur, url = BASE, sso = false, ssoReturn = null, clickSso = false }) {
   const seq = [], errors = [];
-  let session = session0, reg = 0;
+  let session = session0, reg = 0, ssoStart = 0, ssoExchange = null;
   const vc = new VirtualConsole();
   // jsdom 自身的"未实现"提示与 CSS 解析告警是模拟器噪音, 不算引导错误
   vc.on('jsdomError', e => {
@@ -95,10 +103,19 @@ async function scenario(name, { me, session0 = null, doLogin = false, dur }) {
     const u = String(url), body = init && init.body ? JSON.parse(init.body) : null;
     if (u.endsWith('/health')) return reply(200, { status: 'ok' });
     if (u.includes('/auth/wechat/config')) return reply(200, { enabled: false });
+    if (u.includes('/auth/sso/start')) { ssoStart++; return reply(200, { url: 'https://sso.test/authentication?redirect=x&clientId=cli_x' }); }
+    if (u.includes('/auth/sso/exchange')) {
+      ssoExchange = body;
+      if (ssoReturn === 'ok' && body && body.code === 'c1' && body.state === 'st1') {
+        session = { name: 'zhangsan', hasPassword: false, displayName: '张三' };  // 服务端换票成功即有会话
+        return reply(200, { mode: 'multi', user: session });
+      }
+      return reply(502, { detail: '统一认证登录未完成：无效的 code' });
+    }
     if (u.includes('/auth/me')) {
       if (me === 'hang') return new Promise(() => {});            // 挂起: 由 2.5s 兜底放行
       await sleep(T.meDelay);
-      return reply(200, { mode: 'multi', user: session });
+      return reply(200, { mode: 'multi', user: session, sso: { enabled: sso } });
     }
     if (u.includes('/auth/login')) {
       if (body && body.password === 'pw123456') {
@@ -114,7 +131,7 @@ async function scenario(name, { me, session0 = null, doLogin = false, dur }) {
     return reply(200, {});                                       // 其余端点: 各加载器自带 try/catch
   }
   const dom = new JSDOM(fs.readFileSync(path.join(DIST, 'index.html'), 'utf8'), {
-    url: BASE, runScripts: 'dangerously', resources: new FileLoader(), pretendToBeVisual: true, virtualConsole: vc,
+    url, runScripts: 'dangerously', resources: new FileLoader(), pretendToBeVisual: true, virtualConsole: vc,
     beforeParse(w) {
       w.fetch = route;
       // 恒不连通的 WS: 应用会回落 HTTP, 不产生真实的重连/网络副作用
@@ -135,6 +152,7 @@ async function scenario(name, { me, session0 = null, doLogin = false, dur }) {
   const w = dom.window, doc = w.document;
   const sampler = setInterval(() => { const s = stateOf(doc); if (seq[seq.length - 1] !== s) seq.push(s); }, 8);
   let afterLogin = null;
+  const ssoButtonEl = () => doc.querySelector('[data-action="sso-login"]');
   try {
     await sleep(dur);
     // 登录前的快照: 登录后主应用壳会合法出现, "登录前"类断言必须基于这段序列
@@ -149,7 +167,14 @@ async function scenario(name, { me, session0 = null, doLogin = false, dur }) {
         afterLogin = { formFound: true, state: stateOf(doc), newRegFetches: reg - reg0, hash: w.location.hash };
       } else afterLogin = { formFound: false, state: stateOf(doc) };
     }
-    return { name, seq: seq.slice(), before, afterLogin, errors };
+    const afterSso = { button: !!ssoButtonEl(), start: ssoStart, exchange: ssoExchange, search: w.location.search, text: (doc.getElementById('toast-root') || {}).textContent || '' };
+    if (clickSso && ssoButtonEl()) {
+      // 走文档级委托(与真实点击同路径); jsdom 不实现导航, 只看取地址的请求
+      ssoButtonEl().dispatchEvent(new w.Event('click', { bubbles: true, cancelable: true }));
+      await sleep(T.afterLogin);
+      afterSso.start = ssoStart;
+    }
+    return { name, seq: seq.slice(), before, afterLogin, afterSso, errors };
   } finally {
     clearInterval(sampler);
     try { w.close(); } catch { /* 模拟器收尾异常不影响断言 */ }
@@ -188,9 +213,28 @@ console.log('scenario', JSON.stringify({ name: hang.name, seq: hang.seq, errors:
 check('/auth/me 挂起时先显示启动层', hang.seq.includes('pending'), hang.seq);
 check('/auth/me 挂起时 2.5s 兜底放行, 不卡在启动层', hang.before.state === 'shell', hang.before);
 
+// ---- 场景 4: 统一认证入口 ----
+check('未下发 sso.enabled 时登录页没有 SSO 按钮', !anon.afterSso.button, anon.afterSso);
+const ssoButton = await scenario('sso-button', { me: 'anon', sso: true, clickSso: true, dur: T.settle });
+console.log('scenario', JSON.stringify({ name: ssoButton.name, state: ssoButton.before.state, afterSso: ssoButton.afterSso, errors: ssoButton.errors }));
+check('sso.enabled 时登录页出现 SSO 按钮', ssoButton.before.state === 'auth' && ssoButton.afterSso.button, ssoButton.afterSso);
+check('点击 SSO 按钮向服务端取跳转地址', ssoButton.afterSso.start === 1, ssoButton.afterSso);
+
+// ---- 场景 5: SSO 回跳 ----
+const ssoOk = await scenario('sso-return', { me: 'anon', sso: true, ssoReturn: 'ok', url: BASE + '?sso_state=st1&code=c1', dur: T.sso });
+console.log('scenario', JSON.stringify({ name: ssoOk.name, seq: ssoOk.seq, afterSso: ssoOk.afterSso, errors: ssoOk.errors }));
+check('SSO 回跳用 code+state 换会话', JSON.stringify(ssoOk.afterSso.exchange) === JSON.stringify({ code: 'c1', state: 'st1' }), ssoOk.afterSso.exchange);
+check('SSO 回跳首帧仍是启动层, 换票途中不闪 home', firstPaint(ssoOk) === 'pending' && !ssoOk.seq.includes('auth'), { firstPaint: firstPaint(ssoOk), seq: ssoOk.seq });
+check('SSO 登录成功直落主应用', ssoOk.before.state === 'shell', ssoOk.before);
+check('回跳后查询串里的 code 被清掉', ssoOk.afterSso.search === '', ssoOk.afterSso);
+check('SSO 登录后提示展示名', ssoOk.afterSso.text.includes('欢迎，张三。'), ssoOk.afterSso.text);
+const ssoFail = await scenario('sso-return-fail', { me: 'anon', sso: true, ssoReturn: 'fail', url: BASE + '?sso_state=st1&code=bad', dur: T.sso });
+console.log('scenario', JSON.stringify({ name: ssoFail.name, seq: ssoFail.seq, afterSso: ssoFail.afterSso, errors: ssoFail.errors }));
+check('SSO 换票失败落回登录页并给出原因', ssoFail.before.state === 'auth' && ssoFail.afterSso.text.includes('无效的 code'), ssoFail.afterSso);
+
 // ---- 引导期无未捕获异常 ----
-const bootErrors = [...new Set([...anon.errors, ...loggedin.errors, ...hang.errors])];
-check('三个场景引导期均无未捕获异常', bootErrors.length === 0, bootErrors);
+const bootErrors = [...new Set([...anon.errors, ...loggedin.errors, ...hang.errors, ...ssoButton.errors, ...ssoOk.errors, ...ssoFail.errors])];
+check('六个场景引导期均无未捕获异常', bootErrors.length === 0, bootErrors);
 
 const failed = checks.filter(c => !c.ok).map(c => c.name);
 console.log(`\nboot-flow 汇总: ${checks.length - failed.length}/${checks.length} 通过` + (failed.length ? `   FAILED: ${failed.join(' | ')}` : ''));
