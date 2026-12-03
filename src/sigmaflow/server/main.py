@@ -126,7 +126,8 @@ class PipelineServer:
 
         async def mod_ui_asset(mod_id: str, file_path: str):
             rec = MODS.host.registry.get(mod_id)
-            if rec is None or rec.state != "enabled":
+            if rec is None or rec.state != "enabled" or rec.path is None:
+                # core 虚拟记录(path=None)没有磁盘目录: 按不存在处理, 不是 500
                 raise HTTPException(status_code=404, detail="unknown mod")
             root = (rec.path / "ui").resolve()
             target = (root / file_path).resolve()

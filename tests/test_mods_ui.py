@@ -50,6 +50,32 @@ class TestUiRegistry:
         rec = sub.host.registry.get("example-ui")
         assert rec.state == "disabled"  # 端点只出 enabled
 
+    def test_core_records_without_path_do_not_break_routes(self, tmp_path):
+        """core 虚拟记录 path=None: 注册表端点必须跳过而非 500(线上曾每次页面加载
+        都 500 并重试约 20 次), 静态伺服对其返回 404 而非 500。"""
+        import os
+
+        from fastapi.testclient import TestClient
+
+        sub = _bootstrapped(tmp_path)
+        core_ids = [r.mod_id for r in sub.host.registry.all() if r.path is None]
+        assert core_ids  # bootstrap 会登记 core 记录(loop/基础工具)
+        os.environ["SIGMAFLOW_HOME"] = str(tmp_path / "home2")
+        try:
+            from sigmaflow.cmd import build_server
+
+            app = build_server(None)
+            with TestClient(app) as client:
+                resp = client.get("/api/mods/ui/registry")
+                assert resp.status_code == 200, resp.text
+                ids = {m["id"] for m in resp.json()["mods"]}
+                assert "example-ui" in ids
+                assert not ids & set(core_ids)
+                asset = client.get(f"/science/m/{core_ids[0]}/ui/entry.js")
+                assert asset.status_code == 404
+        finally:
+            os.environ.pop("SIGMAFLOW_HOME", None)
+
     def test_route_mounted_in_app(self, tmp_path):
         import os
 

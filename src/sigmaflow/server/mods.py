@@ -909,6 +909,8 @@ def mods_api(subsystem: ModSubsystem = MODS) -> APIRouter:
         for rec in subsystem.host.registry.all():
             if not subsystem.effective_enabled(rec.mod_id, u):
                 continue
+            if rec.path is None:
+                continue  # core 虚拟记录无磁盘目录(ModRecord.path=None), 没有 ui/ 可装
             entry = rec.path / "ui" / "entry.js"
             if not entry.is_file():
                 continue
