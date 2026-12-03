@@ -33,11 +33,18 @@ mod 列表 —— mod 入口不在 dist 内, 且 vm 内动态 `import()` 在 nod
 2. `~/.cache/ms-playwright` 的 headless shell(`chromium_headless_shell-<rev>`;
    playwright 自 1.49 起为无头模式单独下载的精简版。对 DOM/交互类套件与完整版
    等价; 机器迁移/清理后常只剩它, 不兜底会让浏览器回归整体退化成 SKIP)。
-   **它不提供 WebGL**(无 GPU 的无头环境): 依赖 WebGL 的套件向
-   `launch({ webgl: true })` 声明, `launch` 实测上下文, 拿不到则如实 SKIP ——
-   此类回归需要完整版 chromium(`npx playwright install chromium`)。
 3. `SIGMAFLOW_E2E_CHROMIUM` 环境变量指定的二进制
 4. PATH 上的 chromium/chrome
+
+**WebGL 套件**(如 patho3d)向 `launch({ webgl: true })` 声明。无 GPU 的无头
+环境下浏览器默认不给 WebGL 上下文(实测 headless shell 即如此, 与装不装完整版
+chromium 无关), 所以 `launch` 只为这类套件加 `--enable-unsafe-swiftshader`
+放行软件渲染(ANGLE/SwiftShader), 再实测上下文, 仍拿不到才如实 SKIP。
+
+该开关让软件 GL 实现对页面可见, 只用在一次性的测试浏览器上 —— 它只加载本机
+测试服务的自有页面, 且本就带 `--no-sandbox`; 其余套件的启动参数不受影响。
+软件渲染下通过说明的是"场景能建、能出画布、能干净关闭", 不代表 GPU 下的
+渲染表现。
 
 ## 跳过是三态里的一态, 不是通过
 

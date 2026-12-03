@@ -16,9 +16,9 @@
 ## 浏览器 E2E（tests/e2e/）
 
 `make e2e` 跑常驻浏览器端到端套件（playwright-core 复用本机
-`~/.cache/ms-playwright` 的 chromium——完整版或 headless shell；后者不提供
-WebGL，3D 形态套件在它上面会如实 SKIP。首次运行自动 `npm install`，
-离线时整体 SKIP 不挂红）：
+`~/.cache/ms-playwright` 的 chromium——完整版或 headless shell；无 GPU 的无头
+环境下，3D 形态套件经 SwiftShader 软件渲染运行，仍拿不到 WebGL 才如实 SKIP。
+首次运行自动 `npm install`，离线时整体 SKIP 不挂红）：
 
 - `patho3d.e2e.mjs` —— 3D 形态视图六大类渲染回归（不依赖模型）
 - `session_switch.e2e.mjs` —— 流式中会话切换/不被拽回/零整页重建/

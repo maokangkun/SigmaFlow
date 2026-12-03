@@ -59,10 +59,10 @@ export function chromiumPath() {
     }
   }
   // 兜底0: headless shell(playwright 自 1.49 起为无头模式单独下载的精简版,
-  // 目录名 chromium_headless_shell-<rev>)。对纯 DOM/交互类套件与完整版等价;
+  // 目录名 chromium_headless_shell-<rev>)。对 DOM/交互类套件与完整版等价;
   // 机器迁移/清理后常见"只剩 headless shell"的状态, 不兜底会让全部浏览器套件
-  // 静默退化成 SKIP。注意它不等于完整版: 无 GPU 的无头环境下不提供 WebGL,
-  // 依赖 WebGL 的套件须向 launch({ webgl: true }) 声明, 由那里实测后如实跳过。
+  // 静默退化成 SKIP。依赖 WebGL 的套件向 launch({ webgl: true }) 声明, 由
+  // launch 放行软件渲染并实测上下文(见 launch)。
   let shellDirs = [];
   try {
     shellDirs = fs.readdirSync(cache).filter(d => /^chromium_headless_shell-\d+$/.test(d)).sort();
@@ -95,18 +95,25 @@ export async function launch(opts) {
   if (!pw) pw = await import('playwright-core');
   const exe = chromiumPath();
   if (!exe) skip('本机无 chromium 二进制(~/.cache/ms-playwright 或 SIGMAFLOW_E2E_CHROMIUM/PATH); 先跑任意 playwright 安装');
-  const browser = await pw.chromium.launch({
-    executablePath: exe,
-    // --no-sandbox: 容器/CI 内无 userns(如 Lambda 版 chromium 必需);
-    // 有系统沙箱的桌面环境同样安全 — 测试负载本就不运行不可信内容
-    args: ['--ignore-certificate-errors', '--no-sandbox', '--disable-setuid-sandbox'],
-  });
-  // WebGL 感知: 声明了的套件在此实测一次上下文。拿不到属于环境限制(headless
-  // shell 在无 GPU 环境不提供 WebGL), 不是产品缺陷 —— 交给 skip 如实上报,
-  // 而不是让套件对着"不支持 WebGL"的提示去断言画布然后报假失败。
+  // --no-sandbox: 容器/CI 内无 userns(如 Lambda 版 chromium 必需);
+  // 有系统沙箱的桌面环境同样安全 — 测试负载本就不运行不可信内容
+  const args = ['--ignore-certificate-errors', '--no-sandbox', '--disable-setuid-sandbox'];
+  if (opts?.webgl) {
+    // WebGL 套件: 放行 SwiftShader 软件渲染。无 GPU 的无头环境下浏览器默认不给
+    // WebGL 上下文(实测 headless shell 不带此开关: NO_WEBGL; 带上: WebGL2 /
+    // ANGLE+SwiftShader), 所以这跟装不装完整版 chromium 无关, 缺的是这个开关。
+    // 开关叫 unsafe 是因为软件 GL 实现会暴露给页面内容 —— 这里的浏览器是一次性
+    // 的, 只加载本机测试服务上的自有页面, 且本就带 --no-sandbox, 风险面没有
+    // 扩大。只对声明了 webgl 的套件加, 其余套件的启动参数不变。
+    args.push('--enable-unsafe-swiftshader');
+  }
+  const browser = await pw.chromium.launch({ executablePath: exe, args });
+  // WebGL 感知: 声明了的套件在此实测一次上下文。拿不到属于环境限制, 不是产品
+  // 缺陷 —— 交给 skip 如实上报, 而不是让套件对着"不支持 WebGL"的提示去断言
+  // 画布然后报假失败。
   if (opts?.webgl && !(await hasWebGL(browser))) {
     await browser.close();
-    skip('浏览器无 WebGL 上下文(当前为 headless shell 或无 GPU 的无头环境); 3D 形态回归需要完整版 chromium —— 装: npx playwright install chromium');
+    skip('浏览器无 WebGL 上下文(已放行 SwiftShader 软件渲染仍不可用); 3D 形态回归未执行 —— 换有 GPU 的机器, 或 SIGMAFLOW_E2E_CHROMIUM 指定一个能出 WebGL 的浏览器');
   }
   return browser;
 }
