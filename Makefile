@@ -44,11 +44,22 @@ science-regression:
 	cd src/sigmaflow/server/science && node scripts/check.mjs
 	cd src/sigmaflow/server/science && node scripts/unittest.mjs
 	cd src/sigmaflow/server/science && node scripts/build.mjs
+	node tests/e2e/boot_flow.e2e.mjs
 	git diff --exit-code -- src/sigmaflow/server/science/dist/
 	@test -z "$$(git status --porcelain -- src/sigmaflow/server/science/dist/)" \
 		|| (echo "dist 有未提交的重建差异(源码改了没提交 dist, 或 dist 改了源码没跟上):" && \
 			git status --porcelain -- src/sigmaflow/server/science/dist/ && exit 1)
 	$(MAKE) web-dist-check
+
+# 启动流 DOM 回归(jsdom, 免浏览器/免服务): 对**磁盘上的 science dist** 断言多用户
+# 模式的鉴权待定启动流 —— 未登录首帧不闪 home / 未登录不重试 UI mod 注册表 /
+# 登录后重新引导 / /auth/me 挂起时超时放行。详见 tests/e2e/boot_flow.e2e.mjs。
+# science-regression 在其构建步骤之后直接运行它(dist 一致性的行为侧补充);
+# 未装 tests/e2e 依赖(jsdom) / node < 18 时套件自行 SKIP, 不挂红。
+.PHONY: science-boot-flow
+science-boot-flow:
+	cd src/sigmaflow/server/science && node scripts/build.mjs
+	node tests/e2e/boot_flow.e2e.mjs
 
 # website dist 一致性(与 science dist 同策略): 重建后必须与提交一致。
 # (admin 前端已随 c1d2f1c 下线, 不再有可校验的构建。)
@@ -74,6 +85,7 @@ web-dist-check:
 
 # 浏览器端到端(需本机起服务与 chromium; 无服务自动 SKIP 不阻塞):
 #   make e2e          全套(patho3d / 会话切换 / steering), 对常驻服务
+#   make science-boot-flow  启动流 DOM 回归(jsdom, 免浏览器/免服务), 见下
 #   make e2e-smoke    冒烟: 自起一次性本地服务(127.0.0.1 随机端口, 空模型库),
 #                     需模型的套件自跳过, 纯前端套件照跑 —— 不依赖常驻服务
 # E2E 依赖 tests/e2e/node_modules, 首次运行自动 npm install(离线时 SKIP)。
@@ -109,3 +121,4 @@ coverage:
 	$(PYMOD) coverage xml -o coverage.xml
 	$(PYMOD) coverage html -d htmlcov
 	$(PYMOD) coverage report -m --fail-under=95
+

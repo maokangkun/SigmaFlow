@@ -1,12 +1,14 @@
 {
   "name": "sigmaflow-e2e",
   "private": true,
-  "description": "常驻 E2E 套件(playwright-core + 本机 chromium 二进制, 复用 ~/.cache/ms-playwright)",
+  "description": "常驻 E2E 套件(playwright-core + 本机 chromium 二进制, 复用 ~/.cache/ms-playwright; jsdom 供免浏览器/免服务的启动流 DOM 回归)",
   "type": "module",
   "scripts": {
     "test": "node run.mjs"
   },
   "dependencies": {
-    "playwright-core": "1.57.0"
+    "playwright-core": "1.57.0",
+    "jsdom": "24.1.3"
   }
 }
+
