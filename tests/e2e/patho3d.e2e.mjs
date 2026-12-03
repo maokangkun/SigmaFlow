@@ -14,7 +14,10 @@ const KINDS = [
   ['Prion_sCJD', '朊粒'],
 ];
 
-const browser = await launch();
+// 断言的是"画布出图", 前提是 WebGL 可用: headless shell / 无 GPU 无头环境下
+// 产品会正确降级为"不支持 WebGL"提示, 那不是缺陷 —— 声明 webgl 让 launch
+// 实测后如实 SKIP, 而不是对着降级提示断言画布报假失败。
+const browser = await launch({ webgl: true });
 const page = await browser.newPage({ viewport: { width: 1400, height: 900 }, ignoreHTTPSErrors: true });
 try {
   await page.goto(BASE + '/science/#/pathogen', { waitUntil: 'domcontentloaded' });

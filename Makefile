@@ -44,7 +44,9 @@ science-regression:
 	cd src/sigmaflow/server/science && node scripts/check.mjs
 	cd src/sigmaflow/server/science && node scripts/unittest.mjs
 	cd src/sigmaflow/server/science && node scripts/build.mjs
-	node tests/e2e/boot_flow.e2e.mjs
+	@node tests/e2e/boot_flow.e2e.mjs; rc=$$?; \
+	if [ $$rc -eq 77 ]; then echo "SKIP: 启动流回归未执行(见上方原因; 缺 jsdom 或 node < 18) —— 该层当前未被覆盖"; \
+	elif [ $$rc -ne 0 ]; then exit $$rc; fi
 	git diff --exit-code -- src/sigmaflow/server/science/dist/
 	@test -z "$$(git status --porcelain -- src/sigmaflow/server/science/dist/)" \
 		|| (echo "dist 有未提交的重建差异(源码改了没提交 dist, 或 dist 改了源码没跟上):" && \
@@ -56,11 +58,14 @@ science-regression:
 # 模式的鉴权待定启动流 —— 未登录首帧不闪 home / 未登录不重试 UI mod 注册表 /
 # 登录后重新引导 / /auth/me 挂起时超时放行。详见 tests/e2e/boot_flow.e2e.mjs。
 # science-regression 在其构建步骤之后直接运行它(dist 一致性的行为侧补充);
-# 未装 tests/e2e 依赖(jsdom) / node < 18 时套件自行 SKIP, 不挂红。
+# 未装 tests/e2e 依赖(jsdom) / node < 18 时套件以 77 退出并说明原因 ——
+# science-regression 把它如实报成 SKIP(不挂红, 也不计成通过)。
 .PHONY: science-boot-flow
 science-boot-flow:
 	cd src/sigmaflow/server/science && node scripts/build.mjs
-	node tests/e2e/boot_flow.e2e.mjs
+	@node tests/e2e/boot_flow.e2e.mjs; rc=$$?; \
+	if [ $$rc -eq 77 ]; then echo "SKIP: 启动流回归未执行(见上方原因)"; \
+	elif [ $$rc -ne 0 ]; then exit $$rc; fi
 
 # website dist 一致性(与 science dist 同策略): 重建后必须与提交一致。
 # (admin 前端已随 c1d2f1c 下线, 不再有可校验的构建。)

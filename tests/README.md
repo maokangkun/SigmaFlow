@@ -16,7 +16,8 @@
 ## 浏览器 E2E（tests/e2e/）
 
 `make e2e` 跑常驻浏览器端到端套件（playwright-core 复用本机
-`~/.cache/ms-playwright` 的 chromium，首次运行自动 `npm install`，
+`~/.cache/ms-playwright` 的 chromium——完整版或 headless shell；后者不提供
+WebGL，3D 形态套件在它上面会如实 SKIP。首次运行自动 `npm install`，
 离线时整体 SKIP 不挂红）：
 
 - `patho3d.e2e.mjs` —— 3D 形态视图六大类渲染回归（不依赖模型）
@@ -25,9 +26,13 @@
 - `steering.e2e.mjs` —— 引导全链路：按钮/插话回显/单回复/并发拒绝/
   模型回应/徽章刷新持久化/互斥自动转（需模型）
 
-服务不可达时整套 SKIP（exit 0），无模型时仅跳过需要真实生成的场景；
+服务不可达时整套 SKIP，无模型时仅跳过需要真实生成的场景；
 `SIGMAFLOW_E2E_BASE` 可覆盖目标地址。新增套件只需添加 `*.e2e.mjs`，
-`run.mjs` 自动纳入。
+`run.mjs` 自动纳入（跳过请经 `helpers.skip()` 退出，不要裸写 `process.exit(0)`）。
+
+**跳过不是通过**：汇总行是 `通过 / 失败 / 跳过` 三态；除"无可用模型"（可选
+依赖）外的跳过——缺 chromium、jsdom 或服务不可达——会另起一段 `⚠ 注意`
+逐条点名，提示这层回归当前没有被覆盖。跳过仍不挂红，但不会被计成通过。
 
 日常开发用 `make e2e-smoke`：它在本机起一次性服务（127.0.0.1 随机端口、
 临时 science 目录、空模型库），无需常驻服务与模型 —— patho3d 等纯前端

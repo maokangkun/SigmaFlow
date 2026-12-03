@@ -28,9 +28,14 @@ export async function probe() {
   return out;
 }
 
+// 套件被整体跳过时的退出码: 与"通过(0)"/"失败(1)"区分开, 让 run.mjs 能
+// 如实汇总三态。此前 skip() 直接 exit(0), 运行器把"没跑"计成"通过" ——
+// 机器迁移后 chromium 丢失, 浏览器回归全量跳过却仍报 7/7 通过。
+export const SKIP_EXIT = 77; // 参考 sysexits 的 EX_NOPERM 惯例: 约定不可用
+
 export function skip(msg) {
   console.log(`SKIP: ${msg}`);
-  process.exit(0);
+  process.exit(SKIP_EXIT);
 }
 
 /** playwright-core 不下载浏览器: 复用本机 ~/.cache/ms-playwright 的 chromium。 */
@@ -53,6 +58,23 @@ export function chromiumPath() {
       if (fs.existsSync(p)) return p;
     }
   }
+  // 兜底0: headless shell(playwright 自 1.49 起为无头模式单独下载的精简版,
+  // 目录名 chromium_headless_shell-<rev>)。对纯 DOM/交互类套件与完整版等价;
+  // 机器迁移/清理后常见"只剩 headless shell"的状态, 不兜底会让全部浏览器套件
+  // 静默退化成 SKIP。注意它不等于完整版: 无 GPU 的无头环境下不提供 WebGL,
+  // 依赖 WebGL 的套件须向 launch({ webgl: true }) 声明, 由那里实测后如实跳过。
+  let shellDirs = [];
+  try {
+    shellDirs = fs.readdirSync(cache).filter(d => /^chromium_headless_shell-\d+$/.test(d)).sort();
+  } catch {
+    // 读不到就走后续兜底
+  }
+  for (const d of shellDirs.reverse()) {
+    for (const sub of ['chrome-headless-shell-linux64/chrome-headless-shell', 'chrome-headless-shell-linux/chrome-headless-shell']) {
+      const p = path.join(cache, d, sub);
+      if (fs.existsSync(p)) return p;
+    }
+  }
   // 兜底1: 显式指定(SIGMAFLOW_E2E_CHROMIUM=/path/to/chrome)
   if (process.env.SIGMAFLOW_E2E_CHROMIUM && fs.existsSync(process.env.SIGMAFLOW_E2E_CHROMIUM)) {
     return process.env.SIGMAFLOW_E2E_CHROMIUM;
@@ -68,7 +90,8 @@ export function chromiumPath() {
 }
 
 let pw = null;
-export async function launch() {
+/** 起浏览器。opts.webgl: 套件依赖 WebGL 时声明, 环境给不出上下文则 skip。 */
+export async function launch(opts) {
   if (!pw) pw = await import('playwright-core');
   const exe = chromiumPath();
   if (!exe) skip('本机无 chromium 二进制(~/.cache/ms-playwright 或 SIGMAFLOW_E2E_CHROMIUM/PATH); 先跑任意 playwright 安装');
@@ -78,7 +101,26 @@ export async function launch() {
     // 有系统沙箱的桌面环境同样安全 — 测试负载本就不运行不可信内容
     args: ['--ignore-certificate-errors', '--no-sandbox', '--disable-setuid-sandbox'],
   });
+  // WebGL 感知: 声明了的套件在此实测一次上下文。拿不到属于环境限制(headless
+  // shell 在无 GPU 环境不提供 WebGL), 不是产品缺陷 —— 交给 skip 如实上报,
+  // 而不是让套件对着"不支持 WebGL"的提示去断言画布然后报假失败。
+  if (opts?.webgl && !(await hasWebGL(browser))) {
+    await browser.close();
+    skip('浏览器无 WebGL 上下文(当前为 headless shell 或无 GPU 的无头环境); 3D 形态回归需要完整版 chromium —— 装: npx playwright install chromium');
+  }
   return browser;
+}
+
+async function hasWebGL(browser) {
+  const page = await browser.newPage();
+  try {
+    return await page.evaluate(() => {
+      const c = document.createElement('canvas');
+      return !!(c.getContext('webgl2') || c.getContext('webgl'));
+    });
+  } finally {
+    await page.close();
+  }
 }
 
 export async function openPage(browser) {
