@@ -1,6 +1,12 @@
 /* Application controller: routing, accessible dialogs and real UI interactions. */
 (() => {
   'use strict';
+  // 鉴权待定态(未登录访问不闪 home): 从此刻起到 /auth/me 返回, 渲染门禁不画
+  // 页面主体, 只画中性启动层。必须在这里置位 —— app.js 求值期间就有首帧渲染,
+  // 置位晚一步就会漏掉那一帧(实测)。超时兜底同样前置: 后续引导若异常中断,
+  // 2.5s 后自动放行, 不会卡在启动层。
+  CS._authPending = true;
+  CS._authGuard = setTimeout(() => { if (CS._authPending) { CS._authPending = false; CS.render(); } }, 2500);
   const e = CS.escape, i = CS.icon, H = CS.viewHelpers;
   const coreRoutes = Object.keys(CS.views).filter(x => !['sidebar','topbar','composer','inspector','scatterPanel','reportDocument','sequenceTool'].includes(x));
   // SFM(P3): 动态视图路由 — mod 视图运行期注册进 CS.views, 白名单随之取实时值
@@ -198,6 +204,16 @@
     // 消息轨迹配色方案: 挂在根元素上, CSS 变量按方案重定义
     document.documentElement.dataset.trackpalette = ['macaron', 'classic', 'mono'].includes(CS.state.settings.trackPalette) ? CS.state.settings.trackPalette : 'macaron';
     const bootRes = CS.state.me;
+    // 鉴权待定态: /auth/me 探测在途(me === null 且未超时)。此前门禁对 null
+    // 放行 → 先画出 home, me 回填发现未登录再强跳 auth(未登录访问时闪一下
+    // home 的根因)。待定期间只画中性启动层(背景同 science, 无页面内容),
+    // me 就绪后的那次渲染自然落回真实页面: 已登录直落原路由/未登录落 auth。
+    // 仅在探测在途时生效(单用户模式探测很快, 不会多一次闪), 且有超时兜底:
+    // 网络异常时最多等 2.5s 即放行, 不会卡在启动层。
+    if (bootRes === null && CS.ui.route !== 'auth' && CS._authPending) {
+      document.getElementById('app').innerHTML = '<div class="boot-pending" aria-busy="true"><div class="boot-pending-mark">' + i('dna', '', 26) + '</div><div class="boot-pending-text">正在启动…</div></div>';
+      return;
+    }
     // 多用户门禁: 未登录一律停留在登录页; 已登录访问登录页则回主页
     if (CS.ui.route === 'auth') {
       if (!(bootRes && bootRes.mode === 'multi' && !(bootRes.user && bootRes.user.name))) {
@@ -2302,6 +2318,9 @@ CS.liveBlocks = {
     CS.state.me = out;
     CS.ui.composer = ''; CS.ui.attachments = []; CS.save();
     CS.navigate('home');
+    // 登录是 SPA 内切换(不刷新页面): 重新引导 UI mod —— 未登录期间注册表拉取
+    // 已因无会话提前终止, 不补这次则 UI mod 要到刷新后才出现
+    try { CS.sfm?.bootstrap(); } catch (e) { console.warn('[sfm] login', e); }
     if (message) CS.toast(message);
   };
   // 微信扫码: 服务端签发跳转地址, 弹窗完成扫码后由回跳页换发会话
@@ -4447,6 +4466,9 @@ CS.liveBlocks = {
       CS.showModal('fs-preview', { name: path.split('/').pop(), ...data });
     } catch { CS.toast('无法读取该文件。', 'error'); }
   };
+  // 鉴权待定: 从此刻起(端点探测之前)到 /auth/me 返回, 门禁不画页面主体。
+  // 必须早于 detectEndpoint —— 它探测到端点会立即 CS.render(), 那一帧
+  // 就是未登录访问时闪出的 home。2.5s 超时兜底: 网络异常照常放行。
   CS.api.detectEndpoint().finally(async () => {
     // 微信扫码回跳: 主窗或弹窗先交换会话再继续启动; 弹窗关闭并通知主窗
     const qp = new URLSearchParams(location.search);
@@ -4465,7 +4487,12 @@ CS.liveBlocks = {
         CS.toast('微信登录未完成：' + ((wxError && wxError.message) || '请重新扫码'), 'error');
       }
     }
+    // 刷新/续期超时窗口: me 探测开始时重新计 2.5s(端点探测可能已耗时)
+    clearTimeout(CS._authGuard);
+    CS._authGuard = setTimeout(() => { if (CS._authPending) { CS._authPending = false; CS.render(); } }, 2500);
     try { CS.state.me = await CS.api.request('/auth/me', { method: 'GET' }); } catch { CS.state.me = null; }
+    clearTimeout(CS._authGuard);
+    CS._authPending = false;
     CS.api.request('/auth/wechat/config').then(cfg => {
       const on = !!(cfg && cfg.enabled);
       if (on !== CS.state.wechatLogin) { CS.state.wechatLogin = on; if (CS.ui.route === 'auth') CS.render(); }
@@ -4473,6 +4500,9 @@ CS.liveBlocks = {
     CS.emit('render');
     const me = CS.state.me;
     if (me && me.mode === 'multi' && !(me.user && me.user.name)) { CS.ui.route = 'auth'; CS.showAuthGate(); return; }
+    // 探测失败(网络/5xx)时 me 仍为 null: 此前这里不再渲染, 待定启动层会
+    // 残留成"一直正在启动" —— 现在重画一次落回真实页面
+    if (me === null) CS.render();
     // 多用户已登录(或单用户): 刷新直落的非 auth 路由在此恢复正常视图
     // (boot 门禁在 me 未就绪时可能把当前路由误判为 auth, 见下)
     if (CS.ui.route === 'auth' && location.hash !== '#/auth' && location.hash !== '#/login') {

@@ -57,7 +57,13 @@
      * 未就绪时把请求打到 /mods/...(丢 /api 前缀) 并静默失败 */
     async _fetchRegistry() {
       for (let i = 0; i < 20; i++) {
-        if (window.CS && CS.api && CS.state && CS.state.settings) {
+        // 鉴权待定(/auth/me 未返回, CS._authPending)时先等: 注册表按用户下发,
+        // 无会话必然 401 —— 抢跑只会在网络面板里留下一串失败请求
+        if (window.CS && CS.api && CS.state && CS.state.settings && !CS._authPending) {
+          // 多用户未登录: 不重试(登录门禁已接管; 此前盲目重试 20 次全 401),
+          // 登录成功后由 CS.enterAccount 重新 bootstrap
+          const me = CS.state.me;
+          if (me && me.mode === 'multi' && !(me.user && me.user.name)) return null;
           try {
             const reg = await CS.api.request('/mods/ui/registry');
             if (reg && Array.isArray(reg.mods)) return reg;
