@@ -49,6 +49,7 @@ science-regression:
 	@test -z "$$(git status --porcelain -- src/sigmaflow/server/science/dist/)" \
 		|| (echo "dist 有未提交的重建差异(源码改了没提交 dist, 或 dist 改了源码没跟上):" && \
 			git status --porcelain -- src/sigmaflow/server/science/dist/ && exit 1)
+	@echo "PASS: science dist 与源码一致(重建产物与提交逐字节一致)"
 	$(MAKE) web-dist-check
 
 # 启动流 DOM 回归(jsdom, 免浏览器/免服务): 对**磁盘上的 science dist** 断言多用户
