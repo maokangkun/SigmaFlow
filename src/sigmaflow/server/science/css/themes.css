@@ -171,6 +171,9 @@
   font-family: var(--heading-font);
   letter-spacing: 0.2px;
 }
+:root[data-theme="paper"] .home-brand h1 span {
+  font-weight: 600;
+}
 
 /* ---------- 书生端砚: 纸白底、墨青字、蓝色点缀、点阵纸面 ---------- */
 :root[data-theme="duanyan"] {
@@ -231,7 +234,8 @@
 }
 :root[data-theme="duanyan"] .brand-title {
   font-family: var(--heading-font);
-  letter-spacing: 0.5px;
+  letter-spacing: 0.3px;
+  white-space: nowrap;
 }
 :root[data-theme="duanyan"] .nav-item.active {
   color: var(--accent-dark);
