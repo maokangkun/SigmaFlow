@@ -167,7 +167,7 @@ async function scenario(name, { me, session0 = null, doLogin = false, dur, url =
         afterLogin = { formFound: true, state: stateOf(doc), newRegFetches: reg - reg0, hash: w.location.hash };
       } else afterLogin = { formFound: false, state: stateOf(doc) };
     }
-    const afterSso = { button: !!ssoButtonEl(), start: ssoStart, exchange: ssoExchange, search: w.location.search, text: (doc.getElementById('toast-root') || {}).textContent || '' };
+    const afterSso = { theme: doc.documentElement.dataset.theme, button: !!ssoButtonEl(), start: ssoStart, exchange: ssoExchange, search: w.location.search, text: (doc.getElementById('toast-root') || {}).textContent || '' };
     if (clickSso && ssoButtonEl()) {
       // 走文档级委托(与真实点击同路径); jsdom 不实现导航, 只看取地址的请求
       ssoButtonEl().dispatchEvent(new w.Event('click', { bubbles: true, cancelable: true }));
@@ -215,6 +215,7 @@ check('/auth/me 挂起时 2.5s 兜底放行, 不卡在启动层', hang.before.st
 
 // ---- 场景 4: 统一认证入口 ----
 check('未下发 sso.enabled 时登录页没有 SSO 按钮', !anon.afterSso.button, anon.afterSso);
+check('启动即把默认主题挂到 <html data-theme>', anon.afterSso.theme === 'neumorph', anon.afterSso);
 const ssoButton = await scenario('sso-button', { me: 'anon', sso: true, clickSso: true, dur: T.settle });
 console.log('scenario', JSON.stringify({ name: ssoButton.name, state: ssoButton.before.state, afterSso: ssoButton.afterSso, errors: ssoButton.errors }));
 check('sso.enabled 时登录页出现 SSO 按钮', ssoButton.before.state === 'auth' && ssoButton.afterSso.button, ssoButton.afterSso);

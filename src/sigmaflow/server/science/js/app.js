@@ -7,6 +7,8 @@
   // 2.5s 后自动放行, 不会卡在启动层。
   CS._authPending = true;
   CS._authGuard = setTimeout(() => { if (CS._authPending) { CS._authPending = false; CS.render(); } }, 2500);
+  // 主题风格在首帧之前就挂到 <html> 上: 暗色等主题若等到首次渲染再切, 会先闪一下默认风格
+  document.documentElement.dataset.theme = CS.themeId();
   const e = CS.escape, i = CS.icon, H = CS.viewHelpers;
   const coreRoutes = Object.keys(CS.views).filter(x => !['sidebar','topbar','composer','inspector','scatterPanel','reportDocument','sequenceTool'].includes(x));
   // SFM(P3): 动态视图路由 — mod 视图运行期注册进 CS.views, 白名单随之取实时值
@@ -203,6 +205,7 @@
     document.documentElement.dataset.motion = CS.state.settings.reducedMotion ? 'reduced' : 'normal';
     // 消息轨迹配色方案: 挂在根元素上, CSS 变量按方案重定义
     document.documentElement.dataset.trackpalette = ['macaron', 'classic', 'mono'].includes(CS.state.settings.trackPalette) ? CS.state.settings.trackPalette : 'macaron';
+    document.documentElement.dataset.theme = CS.themeId();
     const bootRes = CS.state.me;
     // 鉴权待定态: /auth/me 探测在途(me === null 且未超时)。此前门禁对 null
     // 放行 → 先画出 home, me 回填发现未登录再强跳 auth(未登录访问时闪一下
@@ -3933,6 +3936,8 @@ CS.liveBlocks = {
     'compute-sequence': () => { CS.ui.sequence=document.getElementById('sequence-input').value; try { CS.ui.sequenceResult=CS.sequenceStats(CS.ui.sequence); CS.render(); CS.toast('已完成本地序列统计。'); } catch(error) { CS.ui.sequenceResult=null; CS.render(); CS.toast(error.message,'error'); } },
     'export-sequence': () => CS.download('sequence_statistics.json',JSON.stringify({source:'local-browser-calculation',gcDenominator:'A+C+G+T',results:CS.ui.sequenceResult},null,2),'application/json'),
     'setting-toggle': id => { CS.state.settings[id]=!CS.state.settings[id]; emitRender(); },
+    // 页面主题风格: 换 <html data-theme>(css/themes.css 据此覆盖设计令牌), 随工作空间保存
+    'pick-theme': id => { if (!CS.themes.some(t => t.id === id)) return; CS.state.settings.theme = id; CS.save(); emitRender(); },
     'sound-preview': () => CS.audio.playDone(true),
     'export-workspace': () => CS.download('sigmaflow_science_workspace.json',JSON.stringify({...CS.state,exportedAt:new Date().toISOString(),containsOriginalFiles:false},null,2),'application/json'),
     'reset-workspace': () => CS.showModal('confirm',{title:'清空并恢复示例？',message:'将清除本地的项目、对话、笔记、任务和文件记录，恢复初始示例。此操作不可撤销，不影响电脑上的原文件。',confirmAction:'confirm-reset',confirmLabel:'清空并恢复',danger:true}),

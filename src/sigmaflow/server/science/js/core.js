@@ -370,10 +370,20 @@ CS.markdown = text => {
     });
     return entries;
   };
+  // 页面主题风格(设置 → 外观与交互): swatch 给选择卡片画缩略预览, 与 css/themes.css
+  // 的 :root[data-theme=<id>] 一一对应(默认的 neumorph 即 tokens.css, check.mjs 校验)
+  CS.themes = [
+    { id: 'neumorph', name: '新拟态', desc: '默认风格。柔和的双向投影、浅灰底色、紫色点缀。', swatch: { bg: '#f3f4f6', sidebar: '#eef0f3', surface: '#f7f8fa', accent: '#7775b6', ink: '#292d3c', line: '#e1e4eb', radius: '16px', shadow: '5px 5px 10px #dfe2e9aa,-5px -5px 10px #ffffffcc', panelLine: '#ffffffba' } },
+    { id: 'flat', name: '简约扁平', desc: '去掉投影，用细线分隔，更紧凑利落。', swatch: { bg: '#f5f6f8', sidebar: '#ffffff', surface: '#ffffff', accent: '#6f6cd6', ink: '#1f2430', line: '#e2e5ea', radius: '12px', shadow: '0 1px 2px #1e22310a', panelLine: '#e2e5ea' } },
+    { id: 'dark', name: '暗色', desc: '深色底、浅色字，弱光环境下更舒适。', swatch: { bg: '#0f1115', sidebar: '#15181d', surface: '#1b1f26', accent: '#8e8cf0', ink: '#e4e7ee', line: '#2a303a', radius: '14px', shadow: '0 6px 16px #00000080', panelLine: '#ffffff14' } },
+    { id: 'paper', name: '暖纸', desc: '米黄纸色配衬线标题，适合长时间阅读。', swatch: { bg: '#f3eee4', sidebar: '#ece6d9', surface: '#fbf8f1', accent: '#a9622f', ink: '#3a3126', line: '#ddd3c1', radius: '10px', shadow: '0 2px 6px #7a6a4f1f', panelLine: '#e9e1d2' } },
+    { id: 'duanyan', name: '书生端砚', desc: '参照书生·端砚：纸白底、墨青字、蓝色点缀、点阵纸面。', swatch: { bg: '#fdfcf8', sidebar: '#fbfaf6', surface: '#ffffff', accent: '#0d53de', ink: '#1a2332', line: '#e8e4d9', radius: '12px', shadow: '0 2px 6px #0f1c2e14', panelLine: '#ece8dd', dots: '#d8d3c6' } },
+  ];
+  CS.themeId = () => (CS.themes.some(t => t.id === CS.state.settings.theme) ? CS.state.settings.theme : 'neumorph');
   CS.defaults = () => ({
     version: 1, projects: clone(CS.data.projects), datasets: clone(CS.data.datasets), runs: [],
     bookmarks: [], notes: {}, projectId: 'pr-pbmc', currentRunId: null,
-    settings: { persist: true, contrast: false, reducedMotion: false, mode: 'local', endpoint: '/sigmaflow/api', inspector: true, model: 'openrouter/free', modelId: null, apiKey: '', lastTest: null, notifySound: true, soundVolume: 1, enterSend: true, autoScroll: true, toolGroupsOpen: {}, uiScale: 100, terminalTheme: 'monokai' },
+    settings: { persist: true, contrast: false, reducedMotion: false, theme: 'neumorph', mode: 'local', endpoint: '/sigmaflow/api', inspector: true, model: 'openrouter/free', modelId: null, apiKey: '', lastTest: null, notifySound: true, soundVolume: 1, enterSend: true, autoScroll: true, toolGroupsOpen: {}, uiScale: 100, terminalTheme: 'monokai' },
     username: '',
     me: null
   });

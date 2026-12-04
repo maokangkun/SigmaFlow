@@ -29,6 +29,21 @@
   --sidebar-width: 226px;
   --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
   --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  /* 主题扩展令牌(css/themes.css 按主题覆盖; 这里的值即新拟态默认) */
+  --field: #ffffff; /* 输入框、菜单、预览等"更亮一层"的面 */
+  --on-accent: #ffffff; /* 强调色上的文字 */
+  --hover: #e8eaf0; /* 行/卡片悬停 */
+  --chip-bg: #f3f2f8; /* 选中态/悬停的淡紫灰底 */
+  --bubble: #e9eaf1; /* 用户消息气泡 */
+  --nav-ink: #666e81; /* 侧栏与设置导航项文字 */
+  --nav-hover: #e8eaf0;
+  --nav-active: #e4e6ee;
+  --nav-active-shadow: inset 1px 1px 3px #d9dde56b, inset -1px -1px 3px #ffffff6b;
+  --panel-line: #ffffffba; /* 面板/卡片的高光描边 */
+  --pop-shadow: 0 8px 30px #2228381a; /* 下拉、菜单等浮层投影 */
+  --primary-shadow: 3px 3px 8px #7775b62a; /* 主按钮投影 */
+  --switch-off: #d9dde6; /* 关闭态开关、禁用发送键 */
+  --heading-font: inherit; /* 标题字体(暖纸等主题改为衬线) */
 
   /* Unified minimal-neumorphic scrollbar */
   --scrollbar-size: 10px;

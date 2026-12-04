@@ -33,3 +33,22 @@ assert.equal(local.get('sigmaflow-science.workspace.v1.persist'),'false');
 CS.reset();
 assert.equal(CS.state.projects.some(p=>p.id==='unit-test'),false);
 console.log('PASS: state saving, persistence opt-out, and reset.');
+// 主题风格目录(core.js CS.themes)与 css/themes.css 一一对应: id 唯一、默认主题合法、
+// 非默认主题都有 :root[data-theme=<id>] 覆盖块(漏写会切成"默认风格但名字变了")
+{
+  const ids = CS.themes.map(t => t.id);
+  assert.equal(new Set(ids).size, ids.length, '主题 id 重复');
+  assert.equal(CS.defaults().settings.theme, 'neumorph');
+  for (const t of CS.themes) assert.ok(t.name && t.desc && t.swatch && t.swatch.bg && t.swatch.accent, `主题 ${t.id} 缺名称/说明/预览色`);
+  const themesCss = await fs.readFile(path.join(root, 'css', 'themes.css'), 'utf8');
+  for (const id of ids.filter(x => x !== 'neumorph')) assert.ok(themesCss.includes(`:root[data-theme="${id}"]`), `themes.css 缺 ${id} 主题块`);
+  const indexHtml = await fs.readFile(path.join(root, 'index.html'), 'utf8');
+  assert.ok(indexHtml.includes('css/themes.css') && indexHtml.indexOf('css/app.css') < indexHtml.indexOf('css/themes.css'), 'themes.css 须在 app.css 之后引入');
+  CS.state = CS.defaults();
+  assert.equal(CS.themeId(), 'neumorph');
+  CS.state.settings.theme = 'bogus';
+  assert.equal(CS.themeId(), 'neumorph', '未知主题应回落默认');
+  CS.state.settings.theme = 'dark';
+  assert.equal(CS.themeId(), 'dark');
+  console.log(`PASS: theme catalog (${ids.join('/')}) matches css/themes.css, default + fallback resolve.`);
+}
