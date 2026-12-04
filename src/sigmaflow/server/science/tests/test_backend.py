@@ -15,8 +15,14 @@ import time
 
 _here = os.path.dirname(os.path.abspath(__file__))
 os.environ["SIGMAFLOW_SCIENCE_DIR"] = tempfile.mkdtemp(prefix="science-models-")
+# 本机跑着 magpie 时模型列表会自动导入: 这里先关掉, magpie 一节再打开并打桩
+os.environ["SIGMAFLOW_MAGPIE_AUTO"] = "0"
+os.environ.setdefault(
+    "MAGPIE_HOME", os.path.join(tempfile.gettempdir(), "no-magpie-home-tests")
+)
 try:
     import sigmaflow.server.science as science_backend
+    from sigmaflow.server import science_magpie as _mg
 except ImportError:
     # 未 pip install 时: 把仓库 src 根加入 sys.path 再按包导入。
     # 注意 science.py 拆分后含相对导入(.science_common 等), 不能再按
@@ -27,6 +33,7 @@ except ImportError:
     if _src_root not in _sys.path:
         _sys.path.insert(0, _src_root)
     import sigmaflow.server.science as science_backend
+    from sigmaflow.server import science_magpie as _mg
 ScienceAPI = science_backend.ScienceAPI
 
 
@@ -329,6 +336,126 @@ stored = json.loads(
 )
 assert any(p.get("apiKey") == "sk-abc123456789" for p in stored["providers"].values())
 check("Provider config persisted to disk including the raw key")
+
+# ---- magpie 自动导入(网关目录用桩, 不依赖本机 magpie) ----
+_sb = science_backend
+_fake_catalog = {
+    "available": True,
+    "addr": "http://127.0.0.1:3425",
+    "version": "0.1.5575",
+    "models": [
+        _mg.normalize_model(
+            {
+                "id": "pjlab/glm-5.3",
+                "display_name": "GLM-5.3",
+                "type": "model",
+                "context_length": 1000000,
+                "max_output_tokens": 131072,
+                "modalities": {"input": ["text"]},
+                "pricing": {"prompt": "0.0000012", "completion": "0.000004"},
+                "tool_call": True,
+            }
+        ),
+        _mg.normalize_model(
+            {"id": "auto/glm-5.3-flash", "type": "model", "context_length": 1000000}
+        ),
+    ],
+    "error": "",
+}
+_orig_catalog, _orig_auto = _sb._magpie_catalog, os.environ["SIGMAFLOW_MAGPIE_AUTO"]
+_sb._magpie_catalog = lambda force=False: dict(_fake_catalog)
+os.environ["SIGMAFLOW_MAGPIE_AUTO"] = "1"
+try:
+    r = client.get("/api/providers/magpie")
+    assert r.status_code == 200, r.text
+    st = r.json()
+    assert (
+        st["enabled"]
+        and st["available"]
+        and st["imported"] == 0
+        and st["modelCount"] == 2
+    ), st
+
+    # 列表加载触发自动导入: 服务商与模型都出现, 第一个成为默认(此前没有默认模型)
+    r = client.get("/api/providers")
+    names = [p["name"] for p in r.json()["providers"]]
+    assert any(n.startswith("magpie") for n in names), names
+    mpv = next(p for p in r.json()["providers"] if p["source"] == "magpie")
+    assert mpv["baseUrl"] == "http://127.0.0.1:3425/v1"
+    r = client.get("/api/models")
+    mds = [m for m in r.json()["models"] if m["providerId"] == mpv["id"]]
+    assert [m["model"] for m in mds] == ["pjlab/glm-5.3", "auto/glm-5.3-flash"]
+    assert mds[0]["isDefault"] and mds[0]["contextWindow"] == 1000000
+    assert mds[0]["priceInUsdPerM"] == 1.2 and mds[0]["metaSource"] == "magpie"
+    st = client.get("/api/providers/magpie").json()
+    assert st["imported"] == 2 and st["providerId"] == mpv["id"]
+    check("magpie auto-import on model list load + status endpoint")
+
+    # 关掉开关 → 立即同步也不改库; 删掉一个模型后再打开: 删掉的不加回
+    r = client.post("/api/providers/magpie", json={"enabled": False})
+    assert r.status_code == 200 and r.json()["magpie"]["enabled"] is False, r.text
+    gone = next(
+        m["id"]
+        for m in client.get("/api/models").json()["models"]
+        if m["model"] == "auto/glm-5.3-flash"
+    )
+    assert len(client.delete(f"/api/models/{gone}").json()["models"]) == 1
+    r = client.post("/api/providers/magpie", json={"enabled": True})
+    assert r.json()["magpie"]["enabled"] is True and r.json()["magpie"]["added"] == 0
+    assert [m["model"] for m in r.json()["models"]] == ["pjlab/glm-5.3"]
+    assert (
+        client.post("/api/providers/magpie", json={"sync": True}).json()["magpie"][
+            "added"
+        ]
+        == 0
+    )
+    assert (
+        client.post(
+            "/api/providers/magpie",
+            json={"enabled": False},
+            headers={"Origin": "https://untrusted.invalid"},
+        ).status_code
+        == 403
+    )
+    check("magpie switch + sync respect user deletions; cross-origin rejected")
+
+    # WS 通道同样可以开关/同步
+    with client.websocket_connect("/api/ws") as ws:
+        ws.send_json(
+            {
+                "action": "provider.magpie",
+                "requestId": "mg1",
+                "data": {"enabled": False},
+            }
+        )
+        while True:
+            m = ws.receive_json()
+            if m.get("requestId") == "mg1":
+                break
+        assert (
+            m["event"] == "provider.magpie" and m["data"]["magpie"]["enabled"] is False
+        ), m
+        ws.send_json(
+            {"action": "provider.magpie", "requestId": "mg2", "data": {"sync": True}}
+        )
+        while True:
+            m = ws.receive_json()
+            if m.get("requestId") == "mg2":
+                break
+        assert (
+            m["data"]["magpie"]["enabled"] is False and len(m["data"]["models"]) == 1
+        ), m
+    check("magpie switch over WebSocket")
+
+    # 删掉自动导入的服务商 = 关闭自动导入(否则下次刷新又被加回来)
+    assert client.delete(f"/api/providers/{mpv['id']}").status_code == 200
+    st = client.get("/api/providers/magpie").json()
+    assert st["enabledByUser"] is False and st["available"] is True, st
+    assert client.get("/api/models").json()["models"] == []
+    check("deleting the imported provider turns auto-import off")
+finally:
+    _sb._magpie_catalog = _orig_catalog
+    os.environ["SIGMAFLOW_MAGPIE_AUTO"] = _orig_auto
 
 # ---- provider & models over WebSocket ----
 with client.websocket_connect("/api/ws") as ws:

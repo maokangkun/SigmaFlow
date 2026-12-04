@@ -3219,6 +3219,18 @@ CS.liveBlocks = {
     'add-model': id => { CS.ui.edit = { type: 'model', id: null }; CS.ui.providerModels = null; CS.ui.draftModelName = ''; CS.ui.draftProviderId = id || null; CS.render(); },
     'edit-model': id => { const m = CS.ui.models.find(x => x.id === id); CS.ui.edit = { type: 'model', id }; CS.ui.providerModels = null; CS.ui.draftModelName = m?.model || ''; CS.ui.draftProviderId = m?.providerId || null; CS.render(); CS.fetchModelMetaSoon(true); },
     'cancel-edit': () => { CS.ui.edit = null; CS.ui.providerModels = null; CS.render(); },
+    // magpie 自动导入开关 / 立即同步: 服务端返回状态与最新列表
+    'magpie-auto-toggle': () => {
+      const on = !(CS.ui.magpie && CS.ui.magpie.enabled);
+      CS.api.modelCall('provider.magpie', 'POST', '/providers/magpie', { enabled: on })
+        .then(r => { CS.ui.magpie = r.magpie; CS.ui.providers = r.providers || []; CS.ui.models = r.models || []; CS.render(); })
+        .catch(error => CS.toast((error && error.message) || '设置自动导入失败。', 'error'));
+    },
+    'magpie-sync': () => {
+      CS.api.modelCall('provider.magpie', 'POST', '/providers/magpie', { sync: true })
+        .then(r => { CS.ui.magpie = r.magpie; CS.ui.providers = r.providers || []; CS.ui.models = r.models || []; CS.toast(`已同步：新增 ${(r.magpie && r.magpie.added) || 0} 个模型。`); CS.render(); })
+        .catch(error => CS.toast((error && error.message) || '同步失败。', 'error'));
+    },
     'tool-toggle': id => {
       const t = (CS.ui.toolDraft || []).find(x => x.id === id);
       if (!t) return;
@@ -4253,12 +4265,15 @@ CS.liveBlocks = {
   window.addEventListener('error',event=>{console.error('[SigmaFlow Science]',event.message);});
   CS.agent.loadModels = async () => {
     try {
-      const [pv, md] = await Promise.all([
+      const [pv, md, mg] = await Promise.all([
         CS.api.modelCall('provider.list', 'GET', '/providers'),
         CS.api.modelCall('model.list', 'GET', '/models'),
+        // magpie 自动导入状态: 失败不影响模型列表(老服务端没有该接口)
+        CS.api.modelCall('provider.magpie', 'GET', '/providers/magpie').catch(() => null),
       ]);
       CS.ui.providers = Array.isArray(pv.providers) ? pv.providers : [];
       CS.ui.models = Array.isArray(md.models) ? md.models : [];
+      CS.ui.magpie = mg && typeof mg === 'object' ? mg : null;
       CS.ui.modelsLoaded = true;
       // 固定开销(系统提示词+工具定义)的 token 估算, 失败时前端用回退常数
       CS.api.modelCall('context.info', 'GET', '/context-info').then(r => { if (r && r.systemTokens) { CS.ui.contextInfo = r; CS.emit('render'); } }).catch(() => {});

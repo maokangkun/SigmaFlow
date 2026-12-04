@@ -37,6 +37,9 @@ def main() -> int:
     port = _free_port()
     tmp = tempfile.mkdtemp(prefix="sf-e2e-smoke-")
     os.environ["SIGMAFLOW_SCIENCE_DIR"] = tmp
+    # 本机若跑着 magpie, 模型列表会自动导入它的模型 → 需模型的套件会去花真额度;
+    # 冒烟服务的语义是"空模型库", 这里关掉自动导入保持不变
+    os.environ.setdefault("SIGMAFLOW_MAGPIE_AUTO", "0")
     # 服务端日志降到 WARNING: DEBUG/INFO 噪音会淹没 run.mjs 的套件输出
     os.environ.setdefault("LOGGING_LEVEL", "WARNING")
     os.environ.setdefault("SIGMAFLOW_LOG_LEVEL", "WARNING")

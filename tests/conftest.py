@@ -9,10 +9,20 @@ litellm 后, 任何触发 _litellm_db() 的契约测试都会撞上冷导入; �
 条目(SimpleNamespace 等)会退化走真实导入路径, 假注入随即失效。
 """
 
+import os
 import sys
+import tempfile
 import types
 
 import pytest
+
+# 本机若常驻 magpie 网关, 模型列表加载会自动导入它的模型(tests 跑在这台机器上
+# 时就会发生)。测试进程一律关闭自动导入并把 magpie 配置目录指到不存在的位置,
+# 让契约测试不依赖宿主机状态; 涉及该功能的测试自行打开并打桩。
+os.environ.setdefault("SIGMAFLOW_MAGPIE_AUTO", "0")
+os.environ.setdefault(
+    "MAGPIE_HOME", os.path.join(tempfile.gettempdir(), "no-magpie-home-for-tests")
+)
 
 
 @pytest.fixture(autouse=True)

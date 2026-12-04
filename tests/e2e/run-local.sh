@@ -11,6 +11,8 @@ PORT="${1:-4123}"
 ROOT="$PWD"
 export SIGMAFLOW_HOME="${SIGMAFLOW_HOME:-$ROOT/.local-e2e/home}"
 export SIGMAFLOW_SCIENCE_DIR="${SIGMAFLOW_SCIENCE_DIR:-$SIGMAFLOW_HOME/science}"
+# 本地 e2e 只认 mock 网关: 关掉 magpie 自动导入(否则本机的 magpie 模型会混进来)
+export SIGMAFLOW_MAGPIE_AUTO="${SIGMAFLOW_MAGPIE_AUTO:-0}"
 unset ALL_PROXY all_proxy HTTP_PROXY http_proxy HTTPS_PROXY https_proxy
 mkdir -p "$SIGMAFLOW_SCIENCE_DIR"
 

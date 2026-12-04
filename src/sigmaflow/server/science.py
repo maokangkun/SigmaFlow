@@ -68,6 +68,8 @@ from .science_sso import (
     _sso_logout,
     _sso_settings,
 )
+from .science_magpie import auto_enabled_by_env as _magpie_auto_by_env
+from .science_magpie import catalog as _magpie_catalog
 
 from sigmaflow.agent import conf as _agent_conf
 from .mods import MODS
@@ -348,6 +350,13 @@ class ProviderRef(BaseModel):
     id: Optional[str] = None
     baseUrl: Optional[str] = None
     apiKey: Optional[str] = None
+
+
+class MagpieAutoIn(BaseModel):
+    """POST /providers/magpie: 开关自动导入(enabled)和/或立即同步(sync)。"""
+
+    enabled: Optional[bool] = None
+    sync: bool = False
 
 
 class ModelIn(BaseModel):
@@ -888,6 +897,11 @@ class ScienceModelStore:
         self.bak_path = self.path.with_name(self.path.name + ".bak")
         self.providers: Dict[str, dict] = {}
         self.models: Dict[str, dict] = {}
+        # magpie 自动导入: 用户级开关(随库落盘) + 同步互斥与节流(进程内)
+        self.auto_import_magpie = True
+        self._magpie_lock = threading.Lock()
+        self._magpie_synced_at = 0.0
+        self._magpie_found: dict = {}
         self._load()
 
     def _load(self):
@@ -938,6 +952,7 @@ class ScienceModelStore:
                 }
         self.providers = data.get("providers") or {}
         self.models = data.get("models") or {}
+        self.auto_import_magpie = data.get("autoImportMagpie") is not False
 
     def _save(self):
         # 原子落盘(见 _atomic_save): 半截 JSON 会在 _load 时整库判废,
@@ -945,7 +960,11 @@ class ScienceModelStore:
         _atomic_save(
             self.path,
             json.dumps(
-                {"providers": self.providers, "models": self.models},
+                {
+                    "providers": self.providers,
+                    "models": self.models,
+                    "autoImportMagpie": self.auto_import_magpie,
+                },
                 ensure_ascii=False,
                 indent=2,
             ),
@@ -965,6 +984,7 @@ class ScienceModelStore:
             "name": provider.get("name") or "",
             "baseUrl": provider.get("baseUrl") or "",
             "keyHint": provider.get("keyHint"),
+            "source": provider.get("source") or "manual",
             "createdAt": provider.get("createdAt"),
             "updatedAt": provider.get("updatedAt"),
         }
@@ -1003,7 +1023,11 @@ class ScienceModelStore:
     def delete_provider(self, provider_id: str) -> bool:
         if provider_id not in self.providers:
             return False
-        self.providers.pop(provider_id, None)
+        removed = self.providers.pop(provider_id, None)
+        if (removed or {}).get("source") == "magpie":
+            # 删掉自动导入的服务商 = 不想再要它: 连带关掉自动导入, 否则下次刷新
+            # 又会被加回来; 想要时在设置里重新打开即可
+            self.auto_import_magpie = False
         lost_default = False
         for mid in [
             k for k, m in self.models.items() if m.get("providerId") == provider_id
@@ -1023,6 +1047,14 @@ class ScienceModelStore:
         entry = _litellm_lookup(name)
         pin, pout = _model_pricing(entry)
         max_output = entry.get("max_tokens") if entry else None
+        # 记录自带的元数据(magpie 网关目录: 上下文/最大输出/单价)优先于 LiteLLM 目录
+        meta_source = str(model.get("metaSource") or "") or None
+        if model.get("priceInUsdPerM") is not None:
+            pin = float(model["priceInUsdPerM"]) / 1e6
+        if model.get("priceOutUsdPerM") is not None:
+            pout = float(model["priceOutUsdPerM"]) / 1e6
+        if model.get("maxOutputTokens"):
+            max_output = model["maxOutputTokens"]
         return {
             "id": model["id"],
             "providerId": model.get("providerId"),
@@ -1038,6 +1070,8 @@ class ScienceModelStore:
             "priceInUsdPerM": round(pin * 1e6, 4) if pin > 0 else None,
             "priceOutUsdPerM": round(pout * 1e6, 4) if pout > 0 else None,
             "catalogMatched": bool(entry),
+            "metaSource": meta_source,
+            "label": model.get("label") or "",
             "createdAt": model.get("createdAt"),
             "updatedAt": model.get("updatedAt"),
         }
@@ -1100,6 +1134,150 @@ class ScienceModelStore:
         base_url = (payload.baseUrl or stored.get("baseUrl") or "").strip()
         api_key = payload.apiKey or stored.get("apiKey") or ""
         return base_url, api_key
+
+    # ------------------------------------------------------ magpie 自动导入
+    #
+    # 发现本机 magpie 网关(见 science_magpie)并把它聚合的模型作为一个服务商导入。
+    # 每个用户自己的 models.json 里只有 autoImportMagpie 一个开关; 服务商记录带
+    # source == "magpie" 与 magpie {addr, version, imported[]}。
+
+    _MAGPIE_SYNC_INTERVAL = 60.0
+
+    def _magpie_status(self, found: dict) -> dict:
+        by_env = _magpie_auto_by_env()
+        provider = next(
+            (p for p in self.providers.values() if p.get("source") == "magpie"), None
+        )
+        imported = len(((provider or {}).get("magpie") or {}).get("imported") or [])
+        return {
+            "enabled": bool(self.auto_import_magpie and by_env),
+            "enabledByUser": bool(self.auto_import_magpie),
+            "disabledByEnv": not by_env,
+            "available": bool(found.get("available")),
+            "addr": found.get("addr") or "",
+            "version": found.get("version") or "",
+            "modelCount": len(found.get("models") or []),
+            "imported": imported,
+            "providerId": (provider or {}).get("id"),
+            "error": found.get("error") or "",
+        }
+
+    def magpie_status(self) -> dict:
+        """设置页用的状态: 探测网关但不改库(阻塞, 调用方放线程里跑)。"""
+        return self._magpie_status(_magpie_catalog())
+
+    def set_magpie_auto(self, enabled: bool) -> None:
+        self.auto_import_magpie = bool(enabled)
+        self._save()
+
+    def sync_magpie(self, force: bool = False) -> dict:
+        """按本机 magpie 网关的模型目录同步"magpie"服务商及其模型, 返回状态。
+
+        阻塞(可能访问本机网关), 调用方放线程里跑。规则: 自动导入关闭时只探测
+        不改库; 首次发现 → 建服务商并导入全部对话模型(用户尚无默认模型时把
+        目录里第一个设为默认); 之后只补 magpie 新增的模型、给旧记录补缺失的
+        元数据(不覆盖用户改过的值), 用户手动删掉的模型不再加回。进程内按用户
+        节流 60s; 设置页手动同步用 force 跳过节流与目录缓存。
+        """
+        if not self.auto_import_magpie or not _magpie_auto_by_env():
+            # 关闭状态: 列表加载不去敲网关(状态接口 magpie_status 才探测)
+            return self._magpie_status(self._magpie_found)
+        with self._magpie_lock:
+            now = time.time()
+            if not force and now - self._magpie_synced_at < self._MAGPIE_SYNC_INTERVAL:
+                return self._magpie_status(self._magpie_found)
+            self._magpie_synced_at = now
+            found = _magpie_catalog(force=force)
+            self._magpie_found = found
+            status = self._magpie_status(found)
+            if not found.get("available"):
+                return status
+            status["added"] = self._apply_magpie(found)
+            return status
+
+    def _apply_magpie(self, found: dict) -> int:
+        """把网关目录写进服务商/模型表, 返回新增的模型数。"""
+        now = int(time.time() * 1000)
+        addr = str(found.get("addr") or "").rstrip("/")
+        host = addr.split("//", 1)[-1].split("/", 1)[0]
+        provider = next(
+            (p for p in self.providers.values() if p.get("source") == "magpie"), None
+        )
+        if provider is None:
+            if len(self.providers) >= MAX_MODELS:
+                return 0
+            provider = {
+                "id": f"pv-magpie-{uuid.uuid4().hex[:8]}",
+                "apiKey": "",
+                "keyHint": None,
+                "source": "magpie",
+                "createdAt": now,
+            }
+            self.providers[provider["id"]] = provider
+        local = host.startswith(("127.", "localhost", "[::1]"))
+        provider["name"] = "magpie（本机网关）" if local else f"magpie（{host}）"
+        provider["baseUrl"] = addr + "/v1"
+        meta = provider.setdefault("magpie", {})
+        meta["addr"] = addr
+        meta["version"] = found.get("version") or ""
+        imported = set(meta.get("imported") or [])
+        existing = {
+            m.get("model"): m
+            for m in self.models.values()
+            if m.get("providerId") == provider["id"]
+        }
+        had_default = any(m.get("isDefault") for m in self.models.values())
+        added, first_new = 0, None
+        for item in found.get("models") or []:
+            name = str(item.get("id") or "")
+            if not name:
+                continue
+            fields = {
+                "contextWindow": item.get("contextWindow"),
+                "maxOutputTokens": item.get("maxOutputTokens"),
+                "label": item.get("label") or None,
+                "priceInUsdPerM": (
+                    round(item["priceIn"] * 1e6, 4) if item.get("priceIn") else None
+                ),
+                "priceOutUsdPerM": (
+                    round(item["priceOut"] * 1e6, 4) if item.get("priceOut") else None
+                ),
+            }
+            model = existing.get(name)
+            if model is not None:
+                changed = False
+                for key, value in fields.items():
+                    if value and not model.get(key):  # 只补缺, 不覆盖用户改过的值
+                        model[key] = value
+                        changed = True
+                if changed:
+                    model["updatedAt"] = now
+                continue
+            if name in imported:
+                continue  # 用户删过的不再加回
+            if len(self.models) >= MAX_MODELS:
+                break
+            mid = f"md-{uuid.uuid4().hex[:12]}"
+            record = {
+                "id": mid,
+                "providerId": provider["id"],
+                "model": name,
+                "isDefault": False,
+                "metaSource": "magpie",
+                "createdAt": now,
+                "updatedAt": now,
+            }
+            record.update({k: v for k, v in fields.items() if v})
+            self.models[mid] = record
+            imported.add(name)
+            added += 1
+            first_new = first_new or mid
+        if not had_default and first_new:
+            self.models[first_new]["isDefault"] = True
+        meta["imported"] = sorted(imported)
+        provider["updatedAt"] = now
+        self._save()
+        return added
 
 
 class ScienceRunManager:
@@ -1265,6 +1443,17 @@ class ScienceAPI:
     def project_store(self) -> "ScienceProjectStore":
         """Project/conversation store scoped to the request user."""
         return self._scoped_store("p")
+
+    async def _magpie_auto_sync(self) -> None:
+        """模型列表加载前顺带做一次 magpie 自动同步。
+
+        同步在线程里跑(访问本机网关), 按用户节流 60s, 自动导入关闭时只探测。
+        自动导入是锦上添花: 任何失败都不能挡住模型列表。
+        """
+        try:
+            await asyncio.to_thread(self.model_store.sync_magpie)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _scoped_store(self, kind: str):
         """Create and cache one store instance per user and kind."""
@@ -2128,6 +2317,7 @@ class ScienceAPI:
 
         @router.get("/providers")
         async def list_providers():
+            await self._magpie_auto_sync()
             return {"providers": self.model_store.list_providers()}
 
         @router.post("/providers")
@@ -2167,7 +2357,30 @@ class ScienceAPI:
 
         @router.get("/models")
         async def list_models():
+            await self._magpie_auto_sync()
             return {"models": self.model_store.list_models()}
+
+        @router.get("/providers/magpie")
+        async def magpie_status():
+            """本机 magpie 网关的检测/导入状态(只探测, 不改库)。"""
+            return await asyncio.to_thread(self.model_store.magpie_status)
+
+        @router.post("/providers/magpie")
+        async def magpie_auto(payload: MagpieAutoIn, request: Request):
+            """开关自动导入(enabled)和/或立即同步(sync); 返回状态与最新列表。"""
+            _check_origin(request)
+            store = self.model_store
+            if payload.enabled is not None:
+                store.set_magpie_auto(payload.enabled)
+            if payload.sync or payload.enabled is True:
+                status = await asyncio.to_thread(store.sync_magpie, True)
+            else:
+                status = await asyncio.to_thread(store.magpie_status)
+            return {
+                "magpie": status,
+                "providers": store.list_providers(),
+                "models": store.list_models(),
+            }
 
         @router.get("/context-info")
         async def context_info():
@@ -3972,6 +4185,7 @@ class ScienceAPI:
                         return
                     await reply("run.control", request_id, snapshot)
                 elif action == "provider.list":
+                    await self._magpie_auto_sync()
                     await reply(
                         "provider.list",
                         request_id,
@@ -4048,10 +4262,33 @@ class ScienceAPI:
                     )
                     await reply("provider.models", request_id, result)
                 elif action == "model.list":
+                    await self._magpie_auto_sync()
                     await reply(
                         "model.list",
                         request_id,
                         {"models": self.model_store.list_models()},
+                    )
+                elif action == "provider.magpie":
+                    store = self.model_store
+                    enabled = data.get("enabled")
+                    if enabled is not None:
+                        store.set_magpie_auto(bool(enabled))
+                    try:
+                        if data.get("sync") or enabled is True:
+                            status = await asyncio.to_thread(store.sync_magpie, True)
+                        else:
+                            status = await asyncio.to_thread(store.magpie_status)
+                    except Exception as err:  # noqa: BLE001
+                        await fail(request_id, str(err)[:200])
+                        return
+                    await reply(
+                        "provider.magpie",
+                        request_id,
+                        {
+                            "magpie": status,
+                            "providers": store.list_providers(),
+                            "models": store.list_models(),
+                        },
                     )
                 elif action == "context.info":
                     await reply(
