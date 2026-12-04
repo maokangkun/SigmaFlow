@@ -1199,7 +1199,6 @@ class ScienceModelStore:
         """把网关目录写进服务商/模型表, 返回新增的模型数。"""
         now = int(time.time() * 1000)
         addr = str(found.get("addr") or "").rstrip("/")
-        host = addr.split("//", 1)[-1].split("/", 1)[0]
         provider = next(
             (p for p in self.providers.values() if p.get("source") == "magpie"), None
         )
@@ -1214,8 +1213,7 @@ class ScienceModelStore:
                 "createdAt": now,
             }
             self.providers[provider["id"]] = provider
-        local = host.startswith(("127.", "localhost", "[::1]"))
-        provider["name"] = "magpie（本机网关）" if local else f"magpie（{host}）"
+        provider["name"] = "magpie"
         provider["baseUrl"] = addr + "/v1"
         meta = provider.setdefault("magpie", {})
         meta["addr"] = addr

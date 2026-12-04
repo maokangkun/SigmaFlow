@@ -177,7 +177,7 @@ def test_first_sync_imports_provider_and_all_chat_models(store):
     pv = providers[0]
     assert pv["source"] == "magpie"
     assert pv["baseUrl"] == ADDR + "/v1"
-    assert pv["name"] == "magpie（本机网关）"
+    assert pv["name"] == "magpie"
     models = store.list_models()
     assert [m["model"] for m in models] == ["pjlab/glm-5.3", "auto/glm-5.3-flash"]
     glm = models[0]
@@ -313,11 +313,14 @@ def test_import_respects_model_cap(store, monkeypatch):
     assert len(store.models) == 1
 
 
-def test_remote_gateway_is_labelled_by_host(store, monkeypatch):
+def test_remote_gateway_keeps_the_plain_name(store, monkeypatch):
+    # 服务商名一律 magpie(地址由 baseUrl 体现), 不按网关位置加后缀
     monkeypatch.setattr(
         science,
         "_magpie_catalog",
         lambda force=False: _catalog(["pjlab/glm-5.3"], addr="http://gw.example:9000"),
     )
     store.sync_magpie()
-    assert store.list_providers()[0]["name"] == "magpie（gw.example:9000）"
+    pv = store.list_providers()[0]
+    assert pv["name"] == "magpie"
+    assert pv["baseUrl"] == "http://gw.example:9000/v1"

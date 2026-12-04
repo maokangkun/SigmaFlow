@@ -1629,7 +1629,7 @@ V.ctxRing = () => {
       : !mg.enabled ? `已关闭，不会自动导入。${mg.available ? `检测到 magpie ${e(mg.version)}（${e(mg.addr)}，${mg.modelCount} 个模型）。` : ''}`
       : !mg.available ? `已开启：未检测到 magpie 网关。${e(mg.error || '')}`
       : `检测到 magpie ${e(mg.version)}（${e(mg.addr)}）· ${mg.modelCount} 个模型，已导入 ${mg.imported} 个。magpie 里新增的模型会自动跟进，手动删除的不会再加回。`;
-    const magpieRow = mg ? `<div class="setting-row"><div><h3>自动导入本机 magpie 网关</h3><p>${magpieText}</p></div><span class="row gap-6">${mg.available && mg.enabled ? btn('magpie-sync', '立即同步', 'refresh', 'flat') : ''}<button type="button" role="switch" aria-checked="${!!mg.enabled}" class="switch" data-action="magpie-auto-toggle" aria-label="自动导入本机 magpie 网关"${mg.disabledByEnv ? ' disabled title="已被服务端环境变量关闭"' : ''}></button></span></div>` : '';
+    const magpieRow = mg ? `<div class="setting-row"><div><h3>自动导入本机 magpie 网关</h3><p>${magpieText}</p></div><span class="row gap-6">${mg.available && mg.enabled ? iconBtn('magpie-sync', 'refresh', '立即同步') : ''}<button type="button" role="switch" aria-checked="${!!mg.enabled}" class="switch" data-action="magpie-auto-toggle" aria-label="自动导入本机 magpie 网关"${mg.disabledByEnv ? ' disabled title="已被服务端环境变量关闭"' : ''}></button></span></div>` : '';
     const modelMeta = m => {
       const bits = [];
       if (m.priceInUsdPerM != null) bits.push(`输入 $${m.priceInUsdPerM}/M`); else if (m.catalogMatched) bits.push('输入价未公布');

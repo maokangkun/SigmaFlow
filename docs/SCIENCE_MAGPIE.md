@@ -3,7 +3,7 @@
 magpie（“one place to pick every agent's model”）在本机以
 `magpie web` 常驻时顺带提供一个 OpenAI 兼容网关（`/v1/models`、
 `/v1/chat/completions` 等），聚合了你在 magpie 里配置的各家服务商与路由组。
-SigmaFlow Science 会自动发现这个网关，把它导入为一个服务商「magpie（本机网关）」
+SigmaFlow Science 会自动发现这个网关，把它导入为一个名为「magpie」的服务商
 并挂上全部对话模型，省去逐个手工录入。
 
 ## 行为
