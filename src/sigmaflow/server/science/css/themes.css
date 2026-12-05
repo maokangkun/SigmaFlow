@@ -240,18 +240,22 @@
   background-image: radial-gradient(var(--dy-dot-strong) var(--dy-dot-size, 1.9px), transparent calc(var(--dy-dot-size, 1.9px) + .35px));
   background-size: 22px 22px;
   -webkit-mask-image: radial-gradient(
-    circle var(--dy-dot-r, 210px) at var(--dy-dot-x, 50%) var(--dy-dot-y, 38%),
+    circle var(--dy-dot-r, 320px) at var(--dy-dot-x, 50%) var(--dy-dot-y, 38%),
     #000 0%,
-    rgba(0, 0, 0, 0.82) 30%,
-    rgba(0, 0, 0, 0.38) 60%,
-    transparent 88%
+    rgba(0, 0, 0, 0.9) 14%,
+    rgba(0, 0, 0, 0.62) 34%,
+    rgba(0, 0, 0, 0.34) 58%,
+    rgba(0, 0, 0, 0.12) 76%,
+    transparent 94%
   );
   mask-image: radial-gradient(
-    circle var(--dy-dot-r, 210px) at var(--dy-dot-x, 50%) var(--dy-dot-y, 38%),
+    circle var(--dy-dot-r, 320px) at var(--dy-dot-x, 50%) var(--dy-dot-y, 38%),
     #000 0%,
-    rgba(0, 0, 0, 0.82) 30%,
-    rgba(0, 0, 0, 0.38) 60%,
-    transparent 88%
+    rgba(0, 0, 0, 0.9) 14%,
+    rgba(0, 0, 0, 0.62) 34%,
+    rgba(0, 0, 0, 0.34) 58%,
+    rgba(0, 0, 0, 0.12) 76%,
+    transparent 94%
   );
 }
 /* 底纸点阵: 仍在 body 上, 圆外看到的就是它, 与改动前一致 */
@@ -268,7 +272,11 @@
 :root[data-theme="duanyan"] .main-shell {
   z-index: 1;
 }
-/* 减少动态效果 / 光斑关闭: 保留点阵, 圆停在固定位置不再游走 */
+/* 聊天/追踪/登录页: 整层隐藏(底纸点阵在 body 上, 不受影响) */
+:root[data-theme="duanyan"] body[data-dotglow="hidden"]::before {
+  display: none;
+}
+/* 减少动态效果: 保留点阵, 圆停在固定位置不再游走 */
 :root[data-theme="duanyan"] body[data-dotglow="off"]::before {
   --dy-dot-x: 62%;
   --dy-dot-y: 32%;

@@ -40,57 +40,158 @@ CS.ensureLazy = (...keys) => {
 };
 // 串行版: 有依赖顺序的脚本(先 xterm 再 fit 插件)按序注入
 CS.ensureLazySeq = async (...keys) => { for (const k of keys) await CS.ensureLazy(k); return true; };
-// ---- 端砚点阵光斑: 点阵纸面上一个看不见的圆, 圆内的点更深、越靠圆心越实, 圆外渐隐回浅点;
-// 圆沿一条闭合的慢速椭圆轨迹在纸面上游走(css/themes.css 里 body::before 的 mask 读这几个变量)。
-// 只写 CSS 变量、不碰布局; 主题不是端砚或"减少动态效果"时指针就停在原地。
+// ---- 端砚点阵光斑: 点阵纸面上一个看不见的圆, 圆内的点更深、越靠圆心越实, 圆外渐隐回浅点。
+// 圆心沿一条**随机闭合曲线**在整个页面上游走(曲线是整数次谐波叠加 r(θ)=1+Σa_k·cos(kθ+φ_k),
+// 首尾天然重合), 每走两圈换一条 —— 换之前先把圆心按 smoothstep 在新旧两条曲线上插值过去,
+// 所以看不到跳变; 单帧位移另有硬上限兜底。鼠标在页面里时圆心循着指针走、随速度收窄,
+// 停下 1.2s 后重新漫游。chat / trace / 登录页不显示这一层。
+// 只写 CSS 变量, 不碰布局。
 CS.dotGlow = (() => {
   let frame = 0, live = false, t = 0, last = 0, lastPaint = 0;
-  const PERIOD = 32000;                 // 一圈约 32s: 慢, 但肉眼能看出它在走
-  // 轨迹必须是闭合曲线, 且每一项的频率都与“一圈”成整数倍 —— 否则 t 归零的那一帧圆心与半径会从一处
-  // 瞬移回另一处, 看上去就是一次抽搐(旧版 1 : 2.7 : 1.618 : 3.3 : 0.83 的叠加正是如此)。
-  // 这里改成倾斜椭圆(26 : 22, 约 -18°) + 每圈一次的半径呼吸: 一圈正好回到起点,
-  // 八分之一圈的位移落在 17~20 之间, 速度只差 15%, 走起来是匀的。
-  const TILT = -0.31, AX = 26, AY = 22;
-  const TC = Math.cos(TILT), TS = Math.sin(TILT);
+  const PERIOD = 46000;      // 漫游一圈约 46s
+  const HARMONICS = 6;       // 随机曲线的谐波数
+  const LOOPS = 1;           // 一条曲线走几圈后换下一条(约 46s 换一次形状)
+  const CROSS_MS = 2400;     // 换曲线时的插值时长
+  const TAU_FOLLOW = 70;     // 跟随鼠标的逼近时间常数(ms)
+  const TAU_ROAM = 150;      // 漫游时的逼近时间常数(ms)
+  const IDLE_MS = 1200;      // 指针停下多久后重新漫游
+  const MAX_STEP = 42;       // 漫游时单帧最大位移(px)
+  const MAX_STEP_FOLLOW = 180; // 跟随鼠标时放宽: 光斑要能跟上一次大跳
+  const R_BASE = 320, R_MIN = 270, R_MAX = 380, R_TAU = 260;
+  const HIDDEN_ROUTES = ['chat', 'trace', 'auth'];
   const root = () => document.documentElement;
+  const vw = () => window.innerWidth || 1440, vh = () => window.innerHeight || 900;
+
+  // 随机设计一条闭合曲线, 并按视口长宽比铺满(留 3% 边)
+  const design = () => {
+    const hs = [];
+    for (let k = 1; k <= HARMONICS; k++) {
+      const a = k === 1 ? 0.30 + Math.random() * 0.22 : (0.05 + Math.random() * 0.24) / k;
+      hs.push([k, a, Math.random() * Math.PI * 2]);
+    }
+    let lo = Infinity, hi = -Infinity;
+    for (let i = 0; i < 96; i++) {
+      const th = (i / 96) * Math.PI * 2;
+      let r = 1;
+      for (const [k, a, p] of hs) r += a * Math.cos(k * th + p);
+      lo = Math.min(lo, r); hi = Math.max(hi, r);
+    }
+    const d = (hi - lo) / (hi + lo);
+    const c = { hs, sx: 0.97 * 48 / (1 + d), sy: 0.97 * 44 / (1 + d) };
+    // 保底: 中心包围盒至少 64% x 58%, 不会抽到一条只在中间打转的窄曲线
+    let bx0 = 1e9, bx1 = -1e9, by0 = 1e9, by1 = -1e9;
+    const p = {};
+    for (let i = 0; i < 96; i++) {
+      at(c, (i / 96) * Math.PI * 2, p);
+      bx0 = Math.min(bx0, p.x); bx1 = Math.max(bx1, p.x);
+      by0 = Math.min(by0, p.y); by1 = Math.max(by1, p.y);
+    }
+    c.sx *= Math.max(1, 64 / Math.max(bx1 - bx0, 0.01));
+    c.sy *= Math.max(1, 58 / Math.max(by1 - by0, 0.01));
+    return c;
+  };
+  const at = (c, th, out) => {
+    let r = 1;
+    for (const [k, a, p] of c.hs) r += a * Math.cos(k * th + p);
+    out.x = 50 + c.sx * r * Math.cos(th);
+    out.y = 50 + c.sy * r * Math.sin(th);
+    return out;
+  };
+
+  let cur = design(), next = null, crossAt = 0, curveId = 0;
+  const pos = { x: 62, y: 32 };
+  let rad = R_BASE;
+  const mouse = { x: 50, y: 50, inside: false, at: -1e9, px: 0, py: 0, pt: 0, v: 0 };
+  const a1 = {}, a2 = {};
+
   const paint = () => {
-    const c = Math.cos(t), sn = Math.sin(t);
-    const x = 50 + AX * c * TC - AY * sn * TS;
-    const y = 46 + AX * c * TS + AY * sn * TC;
-    const r = 215 + 40 * Math.sin(t + 0.7);
     const s = root().style;
-    s.setProperty('--dy-dot-x', x.toFixed(2) + '%');
-    s.setProperty('--dy-dot-y', y.toFixed(2) + '%');
-    s.setProperty('--dy-dot-r', Math.round(r) + 'px');
+    s.setProperty('--dy-dot-x', pos.x.toFixed(2) + '%');
+    s.setProperty('--dy-dot-y', pos.y.toFixed(2) + '%');
+    s.setProperty('--dy-dot-r', Math.round(rad) + 'px');
   };
   const step = now => {
     if (!live) return;
-    // 帧间时间封顶: 切回标签页时不会因为一大跳时间把圆瞬移过去
     const dt = last ? Math.min(now - last, 120) : 16;
-    // 轨迹本身按真实时间推进, 但遮罩重绘限到约 30fps —— 这么慢的移动看不出差别,
-    // 全屏遮罩却少刷一半(每帧都要重算整块点阵层的合成)
-    t = (t + (dt / PERIOD) * Math.PI * 2) % (Math.PI * 2);
-    if (!last || now - lastPaint >= 32) { paint(); lastPaint = now; }
     last = now;
+    t += (dt / PERIOD) * Math.PI * 2;
+    // 走满 LOOPS 圈: 设计下一条, 从此刻起在新旧两条曲线上插值
+    if (!next && t >= LOOPS * Math.PI * 2) { next = design(); crossAt = now; }
+
+    at(cur, t, a1);
+    let tx = a1.x, ty = a1.y;
+    if (next) {
+      at(next, t, a2);
+      const k = Math.min(1, (now - crossAt) / CROSS_MS);
+      const s = k * k * (3 - 2 * k);            // smoothstep: 起止都不带速度
+      tx = a1.x + (a2.x - a1.x) * s;
+      ty = a1.y + (a2.y - a1.y) * s;
+      // t 已比新曲线多走了一段, 按比例折回去, 接上时相位是连续的
+      if (k >= 1) { cur = next; next = null; t = t % (Math.PI * 2); curveId++; }
+    }
+    const following = mouse.inside && now - mouse.at < IDLE_MS;
+    if (following) { tx = mouse.x; ty = mouse.y; }
+
+    // 逼近: 时间常数换算成每帧系数(与帧率无关); 单帧位移封顶, 任何跳变都过不去
+    const W = vw(), H = vh();
+    let dx = tx - pos.x, dy = ty - pos.y;
+    const len = Math.hypot(dx * W / 100, dy * H / 100);
+    const cap = following ? MAX_STEP_FOLLOW : MAX_STEP;
+    if (len > cap) { const k = cap / len; dx *= k; dy *= k; }
+    const ease = 1 - Math.exp(-dt / (following ? TAU_FOLLOW : TAU_ROAM));
+    pos.x += dx * ease; pos.y += dy * ease;
+
+    // 半径: 鼠标越快收得越窄, 更聚焦
+    const rt = (R_BASE + 24 * Math.sin(t + 0.7)) * (following ? Math.max(0.68, 1 - mouse.v / 2600) : 1);
+    rad += (Math.min(R_MAX, Math.max(R_MIN, rt)) - rad) * (1 - Math.exp(-dt / R_TAU));
+
+    if (now - lastPaint >= 32) {
+      paint(); lastPaint = now;
+      if (document.body.dataset.dotglowCurve !== String(curveId))
+        document.body.dataset.dotglowCurve = String(curveId);
+    }
     frame = requestAnimationFrame(step);
   };
-  const stop = () => { live = false; last = 0; lastPaint = 0; if (frame) cancelAnimationFrame(frame); frame = 0; };
-  // 由 app.js 在每次渲染后调用: 主题/减少动效任一变化都重新对表
+  const stop = () => {
+    live = false; last = 0; lastPaint = 0;
+    if (frame) cancelAnimationFrame(frame);
+    frame = 0;
+    const s = root().style;                     // 停在固定位置, 与 css 的静态规则一致
+    s.setProperty('--dy-dot-x', '62%'); s.setProperty('--dy-dot-y', '32%');
+    s.setProperty('--dy-dot-r', '210px');
+  };
+  const hiddenRoute = () => HIDDEN_ROUTES.includes(CS.ui && CS.ui.route);
+  // 由 app.js 在每次渲染后调用: 主题/动效/路由任一变化都重新对表
   const sync = () => {
     if (typeof window === 'undefined' || typeof document === 'undefined' || !window.requestAnimationFrame) return;
-    // 系统级"减少动态效果"同样视为关闭(与 css/app.css 的 prefers-reduced-motion 规矩一致)
     const systemCalm = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const on = CS.dotGlowEnabled !== false && CS.themeId() === 'duanyan'
-      && !CS.state.settings.reducedMotion && !systemCalm;
-    document.body.dataset.dotglow = on ? 'on' : 'off';
-    if (!on) { stop(); return; }
+    const theme = CS.themeId() === 'duanyan' && CS.dotGlowEnabled !== false;
+    const calm = CS.state.settings.reducedMotion || systemCalm;
+    const mode = !theme || hiddenRoute() ? 'hidden' : calm ? 'off' : 'on';
+    document.body.dataset.dotglow = mode;
+    if (mode !== 'on') { stop(); return; }
     if (live) return;
     live = true;
     paint();
     frame = requestAnimationFrame(step);
   };
-  // 标签页隐藏时停摆(省电), 回来继续
   if (typeof document !== 'undefined' && document.addEventListener) {
+    // 指针: 跟随; 离开页面、失焦或按键(打字)都回到漫游
+    document.addEventListener('pointermove', e => {
+      const now = performance.now();
+      const dtm = now - mouse.pt;
+      if (mouse.pt && dtm > 0 && dtm < 400) {
+        const d = Math.hypot(e.clientX - mouse.px, e.clientY - mouse.py);
+        mouse.v = 0.7 * mouse.v + 0.3 * (d / dtm) * 1000;      // 平滑速度 px/s
+      }
+      mouse.px = e.clientX; mouse.py = e.clientY; mouse.pt = now;
+      mouse.x = (e.clientX / vw()) * 100; mouse.y = (e.clientY / vh()) * 100;
+      mouse.inside = true; mouse.at = now;
+    }, { passive: true });
+    document.addEventListener('pointerleave', () => { mouse.inside = false; }, { passive: true });
+    window.addEventListener('blur', () => { mouse.inside = false; });
+    document.addEventListener('keydown', () => { mouse.at = -1e9; }, true);
+    // 标签页隐藏时停摆(省电), 回来继续
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) stop();
       else sync();
