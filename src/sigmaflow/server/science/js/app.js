@@ -22,13 +22,18 @@
     if (seg === 'flow') return { route: 'flow', id: id || null };
     if (seg === 'tracing') return { route: 'tracing', id: id || null };
     if (seg === 'trace') return { route: 'trace', id: id || null };
-    return { route: allowedRoutes.includes(value) ? value : 'home', id: null };
+    // 关闭的虚拟页不只从侧栏去掉: 直接访问 #/cell 之类也落回 home(并提示去设置打开)
+    const raw = allowedRoutes.includes(value) ? value : 'home';
+    const gated = !!(CS.virtualNav && CS.virtualNav.some(([id]) => id === raw) && !CS.navVirtualOn(raw));
+    return { route: gated ? 'home' : raw, id: null, gated: gated ? raw : null };
   };
   const readRoute = () => parseHash().route;
   // 本次会话已回源刷新过的 run: 避免反复拉取(导航来回点也只拉一次)
   const refreshedRuns = new Set();
   const applyRoute = () => {
-    const { route, id } = parseHash();
+    const { route, id, gated } = parseHash();
+    if (gated) { const label = (CS.virtualNav.find(([x]) => x === gated) || [])[1] || gated;
+      CS.toast(`「${label}」已在 设置 → 外观与交互 → 侧栏虚拟页面 中关闭。`, 'error'); }
     if (route === 'tracing') CS.ui.tracingId = id || null;
     if ((route === 'chat' || route === 'trace') && id) {
       const run = CS.state.runs.find(r => r.id === id);
@@ -4324,10 +4329,13 @@ CS.liveBlocks = {
   };
   CS.agent.loadProjects = async () => {
     try {
+      // 服务端是这个账号项目的唯一权威。列表为空(新账号)时只种内置演示项目,
+      // 绝不把本机缓存里的项目 POST 上去 —— 同一浏览器换账号时, 上一个账号的项目
+      // (含虚拟患者/虚拟病原体等环境项目)会被写进新账号的存储(实测串号)。
       let data = await CS.api.modelCall('project.list', 'GET', '/projects');
-      if (!data.projects?.length && CS.state.projects.length) {
-        for (const p of CS.state.projects.filter(x => !x.archived)) {
-          await CS.api.modelCall('project.save', 'POST', '/projects', { id: p.id, name: p.name, description: p.description || '', tags: p.tags || [], icon: p.icon || 'folder', remote: p.remote || null }).catch(() => {});
+      if (!data.projects?.length) {
+        for (const p of CS.defaults().projects) {
+          await CS.api.modelCall('project.save', 'POST', '/projects', { id: p.id, name: p.name, description: p.description || '', tags: p.tags || [], icon: p.icon || 'folder' }).catch(() => {});
         }
         data = await CS.api.modelCall('project.list', 'GET', '/projects');
       }
@@ -4541,6 +4549,19 @@ CS.liveBlocks = {
     clearTimeout(CS._authGuard);
     CS._authGuard = setTimeout(() => { if (CS._authPending) { CS._authPending = false; CS.render(); } }, 2500);
     try { CS.state.me = await CS.api.request('/auth/me', { method: 'GET' }); } catch { CS.state.me = null; }
+    // 本机缓存不按账号区分: 登录身份变了就丢掉上一位用户留下的项目/会话,
+    // 换回演示默认值(项目列表以服务端为准, 由 loadProjects 覆盖)
+    try {
+      const uname = (CS.state.me && CS.state.me.user && CS.state.me.user.name) || '';
+      if ((CS.state.cacheUser || '') !== uname) {
+        CS.state.cacheUser = uname;
+        CS.state.projects = CS.defaults().projects;
+        CS.state.projectId = CS.state.projects[0] ? CS.state.projects[0].id : null;
+        CS.state.runs = []; CS.state.currentRunId = null;
+        CS.ui.conversations = []; CS.ui.expandedProjects.clear();
+        CS.save();
+      }
+    } catch (e) { /* 缓存归属只是防串号, 失败不挡启动 */ }
     clearTimeout(CS._authGuard);
     CS._authPending = false;
     CS.api.request('/auth/wechat/config').then(cfg => {
