@@ -4335,13 +4335,8 @@ CS.liveBlocks = {
       // 服务端是这个账号项目的唯一权威。列表为空(新账号)时只种内置演示项目,
       // 绝不把本机缓存里的项目 POST 上去 —— 同一浏览器换账号时, 上一个账号的项目
       // (含虚拟患者/虚拟病原体等环境项目)会被写进新账号的存储(实测串号)。
-      let data = await CS.api.modelCall('project.list', 'GET', '/projects');
-      if (!data.projects?.length) {
-        for (const p of CS.defaults().projects) {
-          await CS.api.modelCall('project.save', 'POST', '/projects', { id: p.id, name: p.name, description: p.description || '', tags: p.tags || [], icon: p.icon || 'folder' }).catch(() => {});
-        }
-        data = await CS.api.modelCall('project.list', 'GET', '/projects');
-      }
+      // 新账号项目列表为空就保持空白, 不再预置/回填任何项目
+      const data = await CS.api.modelCall('project.list', 'GET', '/projects');
       CS.state.projects = (data.projects || []).map(p => ({ ...p, created: p.createdAt ? new Date(p.createdAt).toISOString().slice(0, 10) : CS.today(), updated: p.updatedAt ? new Date(p.updatedAt).toISOString().slice(0, 10) : CS.today(), archived: false }));
       if (CS.state.projects.length && !CS.state.projects.some(p => p.id === CS.state.projectId)) CS.state.projectId = CS.state.projects[0].id;
       CS.save(); CS.emit('render');

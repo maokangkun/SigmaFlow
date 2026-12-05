@@ -618,8 +618,10 @@ CS.virtualNav = [
 // 某一项当前是否显示: settings.navVirtual 是 { id: true/false } 的稀疏表, 缺省即关闭
 CS.navVirtualOn = id => !!(CS.state.settings.navVirtual && CS.state.settings.navVirtual[id]);
 CS.defaults = () => ({
-    version: 1, projects: clone(CS.data.projects), datasets: clone(CS.data.datasets), runs: [],
-    bookmarks: [], notes: {}, projectId: 'pr-pbmc', currentRunId: null,
+    // 新账号不预置任何项目: 首次进入就是空白, 由用户自建。
+    // (演示项目仍在 CS.data.projects 里作为演示模板, 但不再写进新账号的默认状态)
+    version: 1, projects: [], datasets: clone(CS.data.datasets), runs: [],
+    bookmarks: [], notes: {}, projectId: null, currentRunId: null,
     settings: { persist: true, contrast: false, reducedMotion: false, theme: 'neumorph', mode: 'local', endpoint: '/sigmaflow/api', inspector: true, model: 'openrouter/free', modelId: null, apiKey: '', lastTest: null, notifySound: true, soundVolume: 1, enterSend: true, autoScroll: true, toolGroupsOpen: {}, uiScale: 100, terminalTheme: 'monokai', navVirtual: {} },
     cacheUser: '',
     username: '',
@@ -634,7 +636,7 @@ CS.defaults = () => ({
     for (const field of ['projects', 'datasets', 'runs', 'bookmarks']) if (Array.isArray(st[field])) CS.state[field] = st[field];
     if (st.settings && typeof st.settings === 'object') Object.assign(CS.state.settings, st.settings);
     if (st.notes && typeof st.notes === 'object') CS.state.notes = st.notes;
-    CS.state.projectId = st.projectId || 'pr-pbmc'; CS.state.currentRunId = st.currentRunId || null;
+    CS.state.projectId = st.projectId || null; CS.state.currentRunId = st.currentRunId || null;
   };
   CS.applyStored = applyStored;
   applyStored(stored);
