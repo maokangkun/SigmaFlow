@@ -109,14 +109,19 @@ CS.dotGlow = (() => {
   const mouse = { x: 50, y: 50, inside: false, at: -1e9, px: 0, py: 0, pt: 0, v: 0 };
   const a1 = {}, a2 = {};
   const ripples = [];
-  for (let i = 0; i < RIPPLE_LAYERS; i++) {
-    const el = document.createElement('div');
-    el.className = 'dy-ripple';
-    el.dataset.ripple = String(i);
-    document.body.appendChild(el);
-    ripples.push({ el, t0: -1 });
-  }
   let rippleSeq = 0;
+  // 涟漪层延时建: core.js 会被无 DOM 的环境单独求值(语法检查),
+  // 顶层直接 createElement 会在那里抛 ReferenceError
+  const ensureRipples = () => {
+    if (ripples.length || typeof document === 'undefined' || !document.body) return;
+    for (let i = 0; i < RIPPLE_LAYERS; i++) {
+      const el = document.createElement('div');
+      el.className = 'dy-ripple';
+      el.dataset.ripple = String(i);
+      document.body.appendChild(el);
+      ripples.push({ el, t0: -1 });
+    }
+  };
 
   const paint = () => {
     const s = root().style;
@@ -183,6 +188,7 @@ CS.dotGlow = (() => {
     }
   };
   const burst = (xPct, yPct) => {
+    ensureRipples();
     rippleSeq++;
     rippleSeq %= 1e6;
     const now = performance.now();
@@ -216,6 +222,7 @@ CS.dotGlow = (() => {
     const mode = !theme || hiddenRoute() ? 'hidden' : calm ? 'off' : 'on';
     document.body.dataset.dotglow = mode;
     if (mode !== 'on') { stop(); return; }
+    ensureRipples();
     if (live) return;
     live = true;
     paint();
