@@ -597,10 +597,21 @@ CS.markdown = text => {
     { id: 'duanyan', name: '书生端砚', desc: '参照书生·端砚：纸白底、墨青字、蓝色点缀、点阵纸面。', swatch: { bg: '#fdfcf8', sidebar: '#fbfaf6', surface: '#ffffff', accent: '#0d53de', ink: '#1a2332', line: '#e8e4d9', radius: '12px', shadow: '0 2px 6px #0f1c2e14', panelLine: '#ece8dd', dots: '#d8d3c6' } },
   ];
   CS.themeId = () => (CS.themes.some(t => t.id === CS.state.settings.theme) ? CS.state.settings.theme : 'neumorph');
-  CS.defaults = () => ({
+  // 侧栏里可选的"虚拟"页面: 默认不在导航显示, 由 设置 -> 外观与交互 逐个打开。
+// 只影响侧栏入口, 路由本身照旧可达(#/cell 等深链不拦)。
+CS.virtualNav = [
+  ['cell', '虚拟细胞'],
+  ['patient', '虚拟患者'],
+  ['pathogen', '虚拟病原体'],
+  ['plague', '虚拟疫情'],
+  ['fly', '虚拟果蝇'],
+];
+// 某一项当前是否显示: settings.navVirtual 是 { id: true/false } 的稀疏表, 缺省即关闭
+CS.navVirtualOn = id => !!(CS.state.settings.navVirtual && CS.state.settings.navVirtual[id]);
+CS.defaults = () => ({
     version: 1, projects: clone(CS.data.projects), datasets: clone(CS.data.datasets), runs: [],
     bookmarks: [], notes: {}, projectId: 'pr-pbmc', currentRunId: null,
-    settings: { persist: true, contrast: false, reducedMotion: false, theme: 'neumorph', mode: 'local', endpoint: '/sigmaflow/api', inspector: true, model: 'openrouter/free', modelId: null, apiKey: '', lastTest: null, notifySound: true, soundVolume: 1, enterSend: true, autoScroll: true, toolGroupsOpen: {}, uiScale: 100, terminalTheme: 'monokai' },
+    settings: { persist: true, contrast: false, reducedMotion: false, theme: 'neumorph', mode: 'local', endpoint: '/sigmaflow/api', inspector: true, model: 'openrouter/free', modelId: null, apiKey: '', lastTest: null, notifySound: true, soundVolume: 1, enterSend: true, autoScroll: true, toolGroupsOpen: {}, uiScale: 100, terminalTheme: 'monokai', navVirtual: {} },
     username: '',
     me: null
   });

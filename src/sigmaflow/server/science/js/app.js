@@ -3941,6 +3941,8 @@ CS.liveBlocks = {
     'compute-sequence': () => { CS.ui.sequence=document.getElementById('sequence-input').value; try { CS.ui.sequenceResult=CS.sequenceStats(CS.ui.sequence); CS.render(); CS.toast('已完成本地序列统计。'); } catch(error) { CS.ui.sequenceResult=null; CS.render(); CS.toast(error.message,'error'); } },
     'export-sequence': () => CS.download('sequence_statistics.json',JSON.stringify({source:'local-browser-calculation',gcDenominator:'A+C+G+T',results:CS.ui.sequenceResult},null,2),'application/json'),
     'setting-toggle': id => { CS.state.settings[id]=!CS.state.settings[id]; emitRender(); },
+    // 侧栏虚拟页开关: 写进 settings.navVirtual 稀疏表(缺省关闭), 深链不受影响
+    'nav-virtual-toggle': id => { const nv = CS.state.settings.navVirtual || (CS.state.settings.navVirtual = {}); nv[id] = !nv[id]; emitRender(); },
     // 页面主题风格: 换 <html data-theme>(css/themes.css 据此覆盖设计令牌), 随工作空间保存
     'pick-theme': id => { if (!CS.themes.some(t => t.id === id)) return; CS.state.settings.theme = id; CS.save(); emitRender(); },
     'sound-preview': () => CS.audio.playDone(true),
