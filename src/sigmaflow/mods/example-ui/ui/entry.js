@@ -2,20 +2,24 @@
  *
  * 可用 API 见 js/sfm.js: registerView / registerCard / registerSetting /
  * call(path, opts) / on(event, fn)。
+ * 样式约定: 视图挂在 .sfm-view-host 里, 页头/列表行/状态徽标的样式由
+ * app.css 的 .sfm-view-host 段提供(颜色走设计令牌, 随页面主题切换);
+ * 这里只写结构, 不要内联颜色。
  */
 const state = { note: '未加载' };
 
 async function renderOverview(el) {
-  el.innerHTML = '<h1>Mod 速览</h1><p class="small muted mb-20">本视图由 example-ui mod 在运行时注入(未参与前端构建)。</p><div class="panel" id="sfm-demo-list">加载中…</div>';
+  el.innerHTML = '<div class="panel"><div class="setting-row no-divider" id="sfm-demo-list"><p class="tiny muted">加载中…</p></div></div>';
   try {
     const d = await SFM.call('/mods');
+    const badge = m => '<span class="sfm-state" data-state="' + m.state + '">' + m.state + (m.stateReason ? ' · ' + m.stateReason : '') + '</span>';
     const rows = (d.mods || []).map(m =>
-      `<div class="setting-row compact"><div><h3>${m.name} <span class="tiny muted">v${m.version} · ${m.id}</span></h3><p class="tiny muted">${m.state}${m.stateReason ? ' · ' + m.stateReason : ''}</p></div></div>`).join('');
+      '<div class="setting-row compact"><div><h3>' + m.name + ' <span class="sfm-id tiny">v' + m.version + ' · ' + m.id + '</span></h3></div>' + badge(m) + '</div>').join('');
     const list = el.querySelector('#sfm-demo-list');
-    if (list) list.innerHTML = `<p class="small muted mb-20">epoch ${d.epoch} · 共 ${d.mods.length} 个</p>${rows}`;
+    if (list) list.outerHTML = '<div class="sfm-list-head"><h2>已装载</h2><span class="count">epoch ' + d.epoch + ' · 共 ' + d.mods.length + ' 个</span></div>' + rows;
   } catch (err) {
     const list = el.querySelector('#sfm-demo-list');
-    if (list) list.innerHTML = `<p class="small">加载失败: ${err && err.message || err}</p>`;
+    if (list) list.textContent = '加载失败: ' + (err && err.message || err);
   }
 }
 

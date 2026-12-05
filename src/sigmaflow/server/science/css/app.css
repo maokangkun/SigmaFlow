@@ -1169,3 +1169,22 @@ html[data-motion="reduced"] #anchor-tip{display:none}
 .theme-swatch .ts-btn{display:block;align-self:flex-end;width:26px;height:12px;border-radius:6px;background:var(--t-accent);margin-top:2px}
 .theme-card h4{font-size:12px;font-weight:600;color:var(--ink-strong);margin:0}
 .theme-card p{font-size:10.5px;color:var(--muted);margin:0;line-height:1.6}
+
+/* ===== sfm-view-host: UI mod(如 example-ui)运行时注入的视图 =====
+   mod 不参与前端构建, 无法参与哈希/缓存分化, 样式必须自足; 这里给宿主提供
+   页头/列表行/状态徽标的完整视觉, 颜色一律走设计令牌(随主题切换), 并把
+   setting-row 在 settings 页语境下的残留(浅分隔线、小字号)改为页面级观感。 */
+.sfm-view-host h1{font-size:22px;letter-spacing:-.6px;line-height:1.4;font-weight:630;color:var(--ink-strong)}
+.sfm-view-host .page-header{display:flex;justify-content:space-between;align-items:center;gap:20px;margin-bottom:28px}
+.sfm-view-host .page-header .eyebrow{font-size:10px;letter-spacing:1.3px;color:var(--faint);margin-bottom:5px}
+.sfm-view-host .page-header p{color:var(--muted);font-size:12px;margin-top:7px}
+.sfm-view-host .setting-row{gap:20px;border-bottom:1px solid var(--panel-line)}
+.sfm-view-host .setting-row:last-child{border-bottom:1px solid var(--panel-line);padding-bottom:20px}
+.sfm-view-host .setting-row h3{font-size:12.5px;color:var(--ink-strong)}
+.sfm-view-host .setting-row p{color:var(--muted)}
+.sfm-view-host .sfm-list-head{display:flex;align-items:center;justify-content:space-between;gap:14px;margin:2px 0 4px}
+.sfm-view-host .sfm-list-head .count{font-size:11px;color:var(--faint);font-variant-numeric:tabular-nums}
+.sfm-view-host .sfm-state{display:inline-block;padding:2px 8px;border-radius:5px;background:var(--green-bg);color:var(--green);font-size:10px;font-weight:550}
+.sfm-view-host .sfm-state[data-state='disabled'],.sfm-view-host .sfm-state[data-state='error']{background:var(--red-bg);color:var(--red)}
+.sfm-view-host .sfm-state[data-state='partially-enabled'],.sfm-view-host .sfm-state[data-state='loading']{background:var(--amber-bg);color:var(--amber)}
+.sfm-view-host .sfm-id{color:var(--faint)}
