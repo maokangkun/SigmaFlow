@@ -7,6 +7,15 @@
   if (typeof history !== 'undefined' && 'scrollRestoration' in history) history.scrollRestoration = 'manual';
   if (typeof window !== 'undefined' && window.scrollTo) window.scrollTo(0, 0);
   const key = 'sigmaflow-science.workspace.v1';
+  // 本地缓存按账号隔离: 每个账号一个桶(key.<slug>), 而 key 本身只存
+  // "上一位使用者"的指针。否则同一浏览器换账号会继承上一位用户的设置、
+  // 侧栏开关与项目缓存(实测过项目串号)。身份确认前只读指针桶、不写盘。
+  const slugOf = u => String(u || '').trim().toLowerCase().replace(/[^a-z0-9_.-]+/g, '_').slice(0, 48) || 'anon';
+  const keyFor = u => key + '.' + slugOf(u);
+  let pointerUser = '';
+  try { pointerUser = localStorage.getItem(key + '.last') || ''; } catch {}
+  let bucketKey = keyFor(pointerUser);
+  CS.bucketKey = () => keyFor(CS.state.cacheUser);
   const clone = x => JSON.parse(JSON.stringify(x));
   CS.escape = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   CS.uid = (prefix = 'id') => prefix + '-' + (globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + Math.random().toString(36).slice(2, 9));
@@ -617,15 +626,19 @@ CS.defaults = () => ({
     me: null
   });
   let stored;
-  try { stored = JSON.parse(localStorage.getItem(key) || 'null'); } catch { CS.storageUnavailable = true; }
+  try { stored = JSON.parse(localStorage.getItem(bucketKey) || 'null'); } catch { CS.storageUnavailable = true; }
   CS.state = CS.defaults();
-  if (stored?.version === 1) {
-    for (const field of ['projects', 'datasets', 'runs', 'bookmarks']) if (Array.isArray(stored[field])) CS.state[field] = stored[field];
-    if (stored.settings && typeof stored.settings === 'object') Object.assign(CS.state.settings, stored.settings);
-    if (stored.notes && typeof stored.notes === 'object') CS.state.notes = stored.notes;
-    CS.state.projectId = stored.projectId || 'pr-pbmc'; CS.state.currentRunId = stored.currentRunId || null;
-  }
-  try { if (localStorage.getItem(key + '.persist') === 'false') CS.state.settings.persist = false; } catch {}
+  // 把一个桶里的存档套到当前 state 上(启动时读指针桶, 身份确认后读自己的桶)
+  const applyStored = st => {
+    if (!st || st.version !== 1) return;
+    for (const field of ['projects', 'datasets', 'runs', 'bookmarks']) if (Array.isArray(st[field])) CS.state[field] = st[field];
+    if (st.settings && typeof st.settings === 'object') Object.assign(CS.state.settings, st.settings);
+    if (st.notes && typeof st.notes === 'object') CS.state.notes = st.notes;
+    CS.state.projectId = st.projectId || 'pr-pbmc'; CS.state.currentRunId = st.currentRunId || null;
+  };
+  CS.applyStored = applyStored;
+  applyStored(stored);
+  try { if (localStorage.getItem(bucketKey + '.persist') === 'false') CS.state.settings.persist = false; } catch {}
   // A browser refresh must not silently restart an execution.
   CS.state.runs.forEach(run => { if (['running', 'connecting'].includes(run.status)) { run.status = run.transport === 'remote' ? 'error' : 'paused'; run.reloaded = true; if (run.transport === 'remote') run.error = '页面已重新加载；服务端任务可能继续运行。请重连以同步状态。'; } });
   // 清除刷新前残留的流式标记: 消息以 streaming:true 落盘后, 若中途刷新页面,
@@ -642,38 +655,89 @@ CS.defaults = () => ({
     workflowId: 'singlecell', workflowCategory: 'all', datasetId: 'ds-pbmc', organism: 'Homo sapiens', advanced: false,
     minGenes: 200, maxMito: 20, activeTool: 'sequence', sequence: CS.data.sampleFASTA, sequenceResult: null,
     modal: null, expandedLogs: new Set(), selectedCell: null, note: '', apiHealth: null,
-    userMenu: false, authTab: 'login', modelMenu: false, projectMenu: false, projectSettingsMenu: null, expandedProjects: new Set(), conversations: [], settingsTab: (() => { try { const t = localStorage.getItem('sf:settingsTab'); return ['general','appearance','usage','privacy','agent','tools','skills','mcp','mods','keys','sysprompt','context'].includes(t) ? t : 'general'; } catch { return 'general'; } })(), models: [], providers: [], edit: null, providerModels: null, draftModelName: '', draftProviderId: null, dropdown: null, pendingDelete: null, modelsLoaded: false, thinkingOpen: false, thinkingText: '', toolsOpen: false, blockOpen: {}, askOpen: {}, planMode: false, canJumpLatest: false, contextInfo: null, contextMenu: false, agentTools: null, toolDraft: null,  agentSkills: null, skillDraft: null, mcpServers: null, mcpDraft: null, systemPrompt: null, syspromptDraft: null, tokens: null, tokensDraft: null, fsCollapsed: false, fs: null, terminal: { open: false, cols: 0, rows: 0 }, compactCollapsedSet: new Set()
+    userMenu: false, authTab: 'login', modelMenu: false, projectMenu: false, projectSettingsMenu: null, expandedProjects: new Set(), conversations: [], settingsTab: (() => { try { const t = localStorage.getItem(bucketKey + '.settingsTab'); return ['general','appearance','usage','privacy','agent','tools','skills','mcp','mods','keys','sysprompt','context'].includes(t) ? t : 'general'; } catch { return 'general'; } })(), models: [], providers: [], edit: null, providerModels: null, draftModelName: '', draftProviderId: null, dropdown: null, pendingDelete: null, modelsLoaded: false, thinkingOpen: false, thinkingText: '', toolsOpen: false, blockOpen: {}, askOpen: {}, planMode: false, canJumpLatest: false, contextInfo: null, contextMenu: false, agentTools: null, toolDraft: null,  agentSkills: null, skillDraft: null, mcpServers: null, mcpDraft: null, systemPrompt: null, syspromptDraft: null, tokens: null, tokensDraft: null, fsCollapsed: false, fs: null, terminal: { open: false, cols: 0, rows: 0 }, compactCollapsedSet: new Set()
   };
   // 侧栏项目折叠状态持久化: 记录用户显式展开的项目, 刷新后保持一致。
-  try { const fold = JSON.parse(localStorage.getItem(key + '.fold') || 'null'); if (Array.isArray(fold)) CS.ui.expandedProjects = new Set(fold.map(String)); } catch {}
-  CS.persistFold = () => { try { localStorage.setItem(key + '.fold', JSON.stringify([...CS.ui.expandedProjects])); } catch {} };
+  try { const fold = JSON.parse(localStorage.getItem(bucketKey + '.fold') || 'null'); if (Array.isArray(fold)) CS.ui.expandedProjects = new Set(fold.map(String)); } catch {}
+  CS.persistFold = () => { try { localStorage.setItem(bucketKey + '.fold', JSON.stringify([...CS.ui.expandedProjects])); } catch {} };
   CS.expandProject = id => { if (id && !CS.ui.expandedProjects.has(id)) { CS.ui.expandedProjects.add(id); CS.persistFold(); } };
   // 侧栏「项目」大类的整体折叠: 隐藏全部项目行与会话列表, 新建入口保留。
   try {
-    CS.ui.projectsCollapsed = localStorage.getItem(key + '.foldProj') === '1';
-    CS.ui.unassignedCollapsed = localStorage.getItem(key + '.foldLoose') === '1';
+    CS.ui.projectsCollapsed = localStorage.getItem(bucketKey + '.foldProj') === '1';
+    CS.ui.unassignedCollapsed = localStorage.getItem(bucketKey + '.foldLoose') === '1';
   } catch {}
-  CS.persistFoldSection = () => { try { localStorage.setItem(key + '.foldProj', CS.ui.projectsCollapsed ? '1' : '0'); } catch {} };
-  CS.persistFoldLoose = () => { try { localStorage.setItem(key + '.foldLoose', CS.ui.unassignedCollapsed ? '1' : '0'); } catch {} };
-  CS.ui.fsCollapsed = localStorage.getItem(key + '.foldFs') === '1';
-  CS.ui.sidebarFolded = localStorage.getItem(key + '.foldBar') === '1';
+  CS.persistFoldSection = () => { try { localStorage.setItem(bucketKey + '.foldProj', CS.ui.projectsCollapsed ? '1' : '0'); } catch {} };
+  CS.persistFoldLoose = () => { try { localStorage.setItem(bucketKey + '.foldLoose', CS.ui.unassignedCollapsed ? '1' : '0'); } catch {} };
+  CS.ui.fsCollapsed = localStorage.getItem(bucketKey + '.foldFs') === '1';
+  CS.ui.sidebarFolded = localStorage.getItem(bucketKey + '.foldBar') === '1';
   // 虚拟细胞页状态: 当前模型(4 类, 默认动物)与自动旋转开关(会话内, 不持久化)
   CS.ui.cellModel = 'animal';
   CS.ui.cellAutoRotate = true;
-  CS.persistFoldBar = () => { try { localStorage.setItem(key + '.foldBar', CS.ui.sidebarFolded ? '1' : '0'); } catch {} };
-  CS.ui.terminal.width = Number(localStorage.getItem(key + '.termW')) || 480;
-  CS.persistTermWidth = () => { try { localStorage.setItem(key + '.termW', String(CS.ui.terminal.width)); } catch {} };
-  CS.persistFoldFs = () => { try { localStorage.setItem(key + '.foldFs', CS.ui.fsCollapsed ? '1' : '0'); } catch {} };
+  CS.persistFoldBar = () => { try { localStorage.setItem(bucketKey + '.foldBar', CS.ui.sidebarFolded ? '1' : '0'); } catch {} };
+  CS.ui.terminal.width = Number(localStorage.getItem(bucketKey + '.termW')) || 480;
+  CS.persistTermWidth = () => { try { localStorage.setItem(bucketKey + '.termW', String(CS.ui.terminal.width)); } catch {} };
+  CS.persistFoldFs = () => { try { localStorage.setItem(bucketKey + '.foldFs', CS.ui.fsCollapsed ? '1' : '0'); } catch {} };
   CS.files = new Map(); // File objects only live in memory; raw file bytes never enter localStorage.
   CS.save = () => {
     try {
-      localStorage.setItem(key + '.persist', String(CS.state.settings.persist));
-      if (!CS.state.settings.persist) { localStorage.removeItem(key); return; }
+      // 身份确认前一律不写: 否则"上一位用户的指针桶"会被当前这次登录的数据覆盖
+      if (!CS.state.identityResolved) return;
+      const bk = CS.bucketKey();
+      localStorage.setItem(bk + '.persist', String(CS.state.settings.persist));
+      if (!CS.state.settings.persist) { localStorage.removeItem(bk); return; }
       const state = { ...CS.state, runs: CS.state.runs.slice(-40) };
-      localStorage.setItem(key, JSON.stringify(state));
+      localStorage.setItem(bk, JSON.stringify(state));
     } catch { CS.storageUnavailable = true; }
   };
-  CS.reset = () => { try { localStorage.removeItem(key); localStorage.removeItem(key + '.persist'); } catch {} CS.state = CS.defaults(); CS.files.clear(); CS.ui.attachments = []; CS.ui.datasetSelection.clear(); CS.save(); };
+  // 归零只清当前账号的桶(不碰其他账号)。登出时不调它:
+  // 那会把该用户的偏好也清掉。
+  CS.reset = () => {
+    // 只清当前账号的桶; 身份归属(cacheUser/identityResolved)必须保留 ——
+    // 否则之后的 save() 会把默认值写进 anon 桶, 而不是该用户的桶
+    const bk = CS.bucketKey();
+    const keepUser = CS.state.cacheUser, keepResolved = CS.state.identityResolved;
+    try { for (const suf of ['', '.persist', '.fold', '.foldProj', '.foldLoose', '.foldFs', '.foldBar', '.termW', '.settingsTab']) localStorage.removeItem(bk + suf); } catch {}
+    CS.state = CS.defaults();
+    CS.state.cacheUser = keepUser; CS.state.identityResolved = keepResolved;
+    CS.files.clear(); CS.ui.attachments = []; CS.ui.datasetSelection.clear(); CS.save();
+  };
+  // 确认当前账号后切换到它自己的桶: 换账号不继承上一位用户的
+  // 设置/项目/侧栏开关。返回 true 表示真的换了桶(需重新渲染)。
+  CS.adoptUser = uname => {
+    const u = String(uname || '');
+    const changed = !CS.state.identityResolved || CS.state.cacheUser !== u;
+    CS.state.identityResolved = true;
+    CS.state.cacheUser = u;
+    try { localStorage.setItem(key + '.last', u); } catch {}
+    if (!changed) return false;
+    const keepEndpoint = CS.state.settings.endpoint;
+    const keepMe = CS.state.me, keepUsername = CS.state.username;
+    let raw = null;
+    try { raw = JSON.parse(localStorage.getItem(keyFor(u)) || 'null'); } catch {}
+    CS.state = CS.defaults();
+    // me/登录名不属于本地缓存: 重置 state 后必须原样放回,
+    // 否则调用方之后读 CS.state.me 得到 null(界面掉登录态、桶键变 anon)
+    CS.state.me = keepMe; CS.state.username = keepUsername;
+    CS.state.settings.endpoint = keepEndpoint;
+    CS.state.cacheUser = u; CS.state.identityResolved = true;
+    applyStored(raw);
+    try { if (localStorage.getItem(keyFor(u) + '.persist') === 'false') CS.state.settings.persist = false; } catch {}
+    // 旁路键(折叠/终端宽/设置页标签)同样按账号重读
+    try {
+      const fold = JSON.parse(localStorage.getItem(keyFor(u) + '.fold') || 'null');
+      CS.ui.expandedProjects = new Set(Array.isArray(fold) ? fold.map(String) : []);
+      CS.ui.projectsCollapsed = localStorage.getItem(keyFor(u) + '.foldProj') === '1';
+      CS.ui.unassignedCollapsed = localStorage.getItem(keyFor(u) + '.foldLoose') === '1';
+      CS.ui.fsCollapsed = localStorage.getItem(keyFor(u) + '.foldFs') === '1';
+      CS.ui.sidebarFolded = localStorage.getItem(keyFor(u) + '.foldBar') === '1';
+      const tw = Number(localStorage.getItem(keyFor(u) + '.termW'));
+      if (tw) CS.ui.terminal.width = tw;
+      const tab = localStorage.getItem(keyFor(u) + '.settingsTab');
+      if (tab !== null) CS.ui.settingsTab = tab;
+    } catch {}
+    bucketKey = keyFor(u);
+    return true;
+  };
   CS.currentRun = () => CS.state.runs.find(r => r.id === CS.state.currentRunId);
   CS.currentProject = () => CS.state.projects.find(p => p.id === CS.state.projectId) || CS.state.projects[0];
   CS.workflow = id => CS.data.workflows.find(w => w.id === id) || CS.data.workflows[0];

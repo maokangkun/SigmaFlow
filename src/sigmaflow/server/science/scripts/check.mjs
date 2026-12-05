@@ -24,15 +24,37 @@ assert.throws(()=>CS.sequenceStats('MALFORMED123'));
 assert.throws(()=>CS.sequenceStats(''));
 assert.ok(CS.csvCell('=SUM(A1:A2)').startsWith('"\''));
 console.log('PASS: HTML escaping, CSV parsing/limits, DNA statistics, invalid input, CSV formula escaping.');
+// 存盘前必须先确认身份: 未确认时 save() 不写盘(避免覆盖上一位用户的桶)
 CS.state.projects.push({id:'unit-test',name:'Persistence check'});
 CS.save();
-assert.ok(local.get('sigmaflow-science.workspace.v1').includes('unit-test'));
+assert.equal(local.has('sigmaflow-science.workspace.v1.alice'),false);
+CS.adoptUser('alice');
+CS.state.projects.push({id:'unit-test',name:'Persistence check'});
+CS.save();
+assert.ok(local.get('sigmaflow-science.workspace.v1.alice').includes('unit-test'));
+assert.equal(local.get('sigmaflow-science.workspace.v1.last'),'alice');
 CS.state.settings.persist=false; CS.save();
-assert.equal(local.has('sigmaflow-science.workspace.v1'),false);
-assert.equal(local.get('sigmaflow-science.workspace.v1.persist'),'false');
+assert.equal(local.has('sigmaflow-science.workspace.v1.alice'),false);
+assert.equal(local.get('sigmaflow-science.workspace.v1.alice.persist'),'false');
 CS.reset();
 assert.equal(CS.state.projects.some(p=>p.id==='unit-test'),false);
-console.log('PASS: state saving, persistence opt-out, and reset.');
+// 账号隔离: bob 只看到自己的存档, 不继承 alice 的偏好与项目
+assert.equal(CS.state.cacheUser,'alice');   // reset 不能把账号归属丢成 anon
+CS.state.settings.persist=true; CS.save();
+CS.state.settings.theme='dark'; CS.state.projects.push({id:'alice-proj',name:'A'}); CS.save();
+assert.ok(local.get('sigmaflow-science.workspace.v1.alice').includes('alice-proj'));
+assert.equal(CS.adoptUser('bob'),true);
+assert.equal(CS.state.settings.theme,'neumorph');
+assert.equal(CS.state.projects.some(p=>p.id==='alice-proj'),false);
+assert.equal((CS.state.settings.navVirtual||{}).cell,undefined);
+CS.state.settings.navVirtual={cell:true}; CS.save();
+assert.equal(JSON.parse(local.get('sigmaflow-science.workspace.v1.bob')).settings.theme,'neumorph');
+assert.equal(CS.adoptUser('alice'),true);
+assert.equal(CS.state.settings.theme,'dark');
+assert.ok(CS.state.projects.some(p=>p.id==='alice-proj'));
+assert.equal(CS.navVirtualOn('cell'),false);
+assert.equal(JSON.parse(local.get('sigmaflow-science.workspace.v1.bob')).settings.navVirtual.cell,true);
+console.log('PASS: state saving, persistence opt-out, reset, and per-account isolation.');
 // 主题风格目录(core.js CS.themes)与 css/themes.css 一一对应: id 唯一、默认主题合法、
 // 非默认主题都有 :root[data-theme=<id>] 覆盖块(漏写会切成"默认风格但名字变了")
 {

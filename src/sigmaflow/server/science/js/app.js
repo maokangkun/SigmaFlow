@@ -2326,6 +2326,9 @@ CS.liveBlocks = {
     CS.reset();
     CS.state.settings.endpoint = keepEndpoint;
     CS.state.me = out;
+    // 登录的账号可能有自己的本地桶: 装回它的偏好, 而不是用默认值顶掉
+    CS.adoptUser((out && out.user && out.user.name) || '');
+    CS.state.me = out;
     CS.ui.composer = ''; CS.ui.attachments = []; CS.save();
     CS.navigate('home');
     // 登录是 SPA 内切换(不刷新页面): 重新引导 UI mod —— 未登录期间注册表拉取
@@ -3197,7 +3200,7 @@ CS.liveBlocks = {
     // 设置 → Mod: 打开某个 UI mod 注入的视图(记来源页, 视图内"返回"走 sfm-back)
     'sfm-open-view': id => { if (CS.sfm) CS.sfm.openView(id); },
     'sfm-back': () => { const back = (CS.sfm && CS.sfm._returnRoute) || 'settings'; CS.sfm._returnRoute = null; CS.navigate(back); if (back === 'settings') setTimeout(() => { try { actions['settings-tab']('mods'); } catch (e) {} }, 0); },
-    'settings-tab': id => { CS.ui.settingsTab = id; try { localStorage.setItem('sf:settingsTab', id); } catch {} CS.render(); if (id === 'tools') { CS.loadAgentTools(); CS.loadAgentTokens(); } if (id === 'skills') CS.loadAgentSkills(); if (id === 'mcp') CS.loadAgentMcp(); if (id === 'mods') CS.loadMods(); if (id === 'keys') CS.loadAgentTokens(); if (id === 'privacy') CS.loadToolLimit(); if (id === 'sysprompt') CS.loadSystemPrompt(); if (id === 'context') CS.loadAgentCompaction(); if (id === 'usage') CS.loadUsage(); },
+    'settings-tab': id => { CS.ui.settingsTab = id; try { localStorage.setItem(CS.bucketKey() + '.settingsTab', id); } catch {} CS.render(); if (id === 'tools') { CS.loadAgentTools(); CS.loadAgentTokens(); } if (id === 'skills') CS.loadAgentSkills(); if (id === 'mcp') CS.loadAgentMcp(); if (id === 'mods') CS.loadMods(); if (id === 'keys') CS.loadAgentTokens(); if (id === 'privacy') CS.loadToolLimit(); if (id === 'sysprompt') CS.loadSystemPrompt(); if (id === 'context') CS.loadAgentCompaction(); if (id === 'usage') CS.loadUsage(); },
     'usage-gran': id => { CS.ui.usageGran = id; CS.render(); },
     'reload-usage': () => { CS.ui.usage = null; CS.loadUsage(true); },
     'configure-model': () => { CS.ui.modelMenu = false; CS.ui.settingsTab = 'agent'; CS.navigate('settings'); },
@@ -4549,19 +4552,12 @@ CS.liveBlocks = {
     clearTimeout(CS._authGuard);
     CS._authGuard = setTimeout(() => { if (CS._authPending) { CS._authPending = false; CS.render(); } }, 2500);
     try { CS.state.me = await CS.api.request('/auth/me', { method: 'GET' }); } catch { CS.state.me = null; }
-    // 本机缓存不按账号区分: 登录身份变了就丢掉上一位用户留下的项目/会话,
-    // 换回演示默认值(项目列表以服务端为准, 由 loadProjects 覆盖)
+    // 身份已知: 切到该账号自己的本地缓存桶(换账号不继承上一位用户)
     try {
       const uname = (CS.state.me && CS.state.me.user && CS.state.me.user.name) || '';
-      if ((CS.state.cacheUser || '') !== uname) {
-        CS.state.cacheUser = uname;
-        CS.state.projects = CS.defaults().projects;
-        CS.state.projectId = CS.state.projects[0] ? CS.state.projects[0].id : null;
-        CS.state.runs = []; CS.state.currentRunId = null;
-        CS.ui.conversations = []; CS.ui.expandedProjects.clear();
-        CS.save();
-      }
-    } catch (e) { /* 缓存归属只是防串号, 失败不挡启动 */ }
+      if (CS.adoptUser(uname)) CS.ui.conversations = [];
+    } catch (e) { /* 缓存隔离失败不挡启动 */ }
+
     clearTimeout(CS._authGuard);
     CS._authPending = false;
     CS.api.request('/auth/wechat/config').then(cfg => {
