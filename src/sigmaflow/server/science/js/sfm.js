@@ -25,13 +25,21 @@
   }
 
   const SFM = {
-    /* 注册侧栏视图: {id, title, icon?, order?, mount(el), unmount?} */
+    /* 注册视图: {id, title, icon?, order?, nav?, mount(el), unmount?}
+     * nav=false 的视图不进侧栏(如"Mod 速览"这类管理入口), 由设置 → Mod 打开:
+     * SFM.openView(id) 把当前路由切过去, 视图内"返回"(sfm-back)走来源页。 */
     registerView(v) {
       if (!v || !v.id || typeof v.mount !== 'function') throw new Error('registerView 需要 {id, mount}');
       state.views[v.id] = v;
       if (!state.order.includes(v.id)) state.order.push(v.id);
-      if (!CS.views[v.id]) CS.views[v.id] = () => `<section class="page"><div id="sfm-view-${v.id}" class="sfm-view-host"></div></section>`;
+      if (!CS.views[v.id]) CS.views[v.id] = () => `<section class="page"><div class="row-between mb-20"><button type="button" class="text-button" data-action="sfm-back">&larr; 返回</button><span class="tiny muted">来自 UI mod</span></div><div id="sfm-view-${v.id}" class="sfm-view-host"></div></section>`;
       try { CS.render(); } catch (e) { /* 渲染期注册时防递归 */ }
+    },
+    /* 打开一个(未入栏的)mod 视图; 记住来源页, sfm-back 返回 */
+    openView(id) {
+      if (!state.views[id]) return;
+      this._returnRoute = CS.ui.route === id ? (this._returnRoute || 'settings') : CS.ui.route;
+      CS.navigate(id);
     },
     /* 注册消息卡渲染器: render(el, payload) */
     registerCard(type, renderer) { state.cards[type] = renderer; },
@@ -44,6 +52,12 @@
     emit(event, data) { (state.listeners?.[event] || []).forEach(fn => { try { fn(data); } catch (e) { console.warn('[sfm]', e); } }); },
     /* 内部: 侧栏导航条目(views.js 消费) */
     navItems() {
+      return state.order.slice().sort((a, b) => (state.views[a].order ?? 500) - (state.views[b].order ?? 500))
+        .filter(id => state.views[id].nav !== false)
+        .map(id => ({ id, icon: state.views[id].icon || 'grid', title: state.views[id].title || id }));
+    },
+    /* 全部 mod 视图(设置 → Mod 里逐个给入口, nav=false 的也有处可去) */
+    allViews() {
       return state.order.slice().sort((a, b) => (state.views[a].order ?? 500) - (state.views[b].order ?? 500))
         .map(id => ({ id, icon: state.views[id].icon || 'grid', title: state.views[id].title || id }));
     },

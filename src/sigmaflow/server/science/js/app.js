@@ -3187,6 +3187,9 @@ CS.liveBlocks = {
     },
     'connect-project': () => { CS.ui.projectMenu = false; CS.showModal('remote-project'); },
     'submit-remote-project': () => {},
+    // 设置 → Mod: 打开某个 UI mod 注入的视图(记来源页, 视图内"返回"走 sfm-back)
+    'sfm-open-view': id => { if (CS.sfm) CS.sfm.openView(id); },
+    'sfm-back': () => { const back = (CS.sfm && CS.sfm._returnRoute) || 'settings'; CS.sfm._returnRoute = null; CS.navigate(back); if (back === 'settings') setTimeout(() => { try { actions['settings-tab']('mods'); } catch (e) {} }, 0); },
     'settings-tab': id => { CS.ui.settingsTab = id; try { localStorage.setItem('sf:settingsTab', id); } catch {} CS.render(); if (id === 'tools') { CS.loadAgentTools(); CS.loadAgentTokens(); } if (id === 'skills') CS.loadAgentSkills(); if (id === 'mcp') CS.loadAgentMcp(); if (id === 'mods') CS.loadMods(); if (id === 'keys') CS.loadAgentTokens(); if (id === 'privacy') CS.loadToolLimit(); if (id === 'sysprompt') CS.loadSystemPrompt(); if (id === 'context') CS.loadAgentCompaction(); if (id === 'usage') CS.loadUsage(); },
     'usage-gran': id => { CS.ui.usageGran = id; CS.render(); },
     'reload-usage': () => { CS.ui.usage = null; CS.loadUsage(true); },

@@ -28,6 +28,7 @@ SFM.registerView({
   title: 'Mod 速览',
   icon: 'grid',
   order: 600,
+  nav: false, // 不进侧栏; 入口在 设置 → Mod(见 views.js 的 viewLinks)
   mount: renderOverview,
   unmount() { state.note = '已卸载'; },
 });
