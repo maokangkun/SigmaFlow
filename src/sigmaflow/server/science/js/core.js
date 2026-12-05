@@ -45,11 +45,11 @@ CS.ensureLazySeq = async (...keys) => { for (const k of keys) await CS.ensureLaz
 // 只写 CSS 变量、不碰布局; 主题不是端砚或"减少动态效果"时指针就停在原地。
 CS.dotGlow = (() => {
   let frame = 0, live = false, t = 0, last = 0, lastPaint = 0;
-  const PERIOD = 96000;                 // 走完一条闭合轨迹约 96s, 慢到不会抢注意力
+  const PERIOD = 32000;                 // 一圈约 32s: 慢, 但肉眼能看出它在走
   const root = () => document.documentElement;
   const paint = () => {
-    const x = 50 + 32 * Math.sin(t * 1.0) + 9 * Math.sin(t * 2.7 + 1.1);
-    const y = 46 + 27 * Math.sin(t * 1.618 + 0.6) + 7 * Math.cos(t * 3.3);
+    const x = 50 + 28 * Math.sin(t * 1.0) + 8 * Math.sin(t * 2.7 + 1.1);
+    const y = 48 + 24 * Math.sin(t * 1.618 + 0.6) + 6 * Math.cos(t * 3.3);
     const r = 210 + 46 * Math.sin(t * 0.83 + 2.1);
     const s = root().style;
     s.setProperty('--dy-dot-x', x.toFixed(2) + '%');

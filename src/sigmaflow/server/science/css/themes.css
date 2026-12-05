@@ -228,7 +228,8 @@
    自然接回底纸点阵。遮罩圆心由 js/core.js 的点阵光斑缓慢游走, 侧栏与登录页保持素色。 */
 :root[data-theme="duanyan"] {
   --dy-dot-soft: #d8d3c6;
-  --dy-dot-strong: #8b95a5;
+  --dy-dot-strong: #5d6675; /* 光斑内点色: 比底纸点深一档的墨青 */
+  --dy-dot-size: 2.4px;     /* 光斑内点径(底纸点是 1px) */
 }
 :root[data-theme="duanyan"] body::before {
   content: "";
@@ -236,7 +237,7 @@
   inset: 0;
   z-index: 0;
   pointer-events: none;
-  background-image: radial-gradient(var(--dy-dot-strong) 1px, transparent 1.3px);
+  background-image: radial-gradient(var(--dy-dot-strong) var(--dy-dot-size, 1.9px), transparent calc(var(--dy-dot-size, 1.9px) + .35px));
   background-size: 22px 22px;
   -webkit-mask-image: radial-gradient(
     circle var(--dy-dot-r, 210px) at var(--dy-dot-x, 50%) var(--dy-dot-y, 38%),
