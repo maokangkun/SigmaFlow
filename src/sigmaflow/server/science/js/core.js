@@ -57,8 +57,13 @@ CS.dotGlow = (() => {
   const IDLE_MS = 1200;      // 指针停下多久后重新漫游
   const MAX_STEP = 42;       // 漫游时单帧最大位移(px)
   const MAX_STEP_FOLLOW = 180; // 跟随鼠标时放宽: 光斑要能跟上一次大跳
-  const R_BASE = 320, R_MIN = 270, R_MAX = 380, R_TAU = 260;
+  const R_BASE = 240, R_MIN = 190, R_MAX = 290, R_TAU = 260;
   const HIDDEN_ROUTES = ['chat', 'trace', 'auth'];
+  // 涟漪(点击): 每次点击向外散出 3 道环, 程序生成并复用
+  const RIPPLE_LAYERS = 3;
+  const RIPPLE_LIFE = 1400;     // ms
+  const RIPPLE_SPAN = 300;      // 每道环最终半径(像素)
+  const RIPPLE_GAP = 160;       // 各道环的出发延迟(ms)
   const root = () => document.documentElement;
   const vw = () => window.innerWidth || 1440, vh = () => window.innerHeight || 900;
 
@@ -103,6 +108,15 @@ CS.dotGlow = (() => {
   let rad = R_BASE;
   const mouse = { x: 50, y: 50, inside: false, at: -1e9, px: 0, py: 0, pt: 0, v: 0 };
   const a1 = {}, a2 = {};
+  const ripples = [];
+  for (let i = 0; i < RIPPLE_LAYERS; i++) {
+    const el = document.createElement('div');
+    el.className = 'dy-ripple';
+    el.dataset.ripple = String(i);
+    document.body.appendChild(el);
+    ripples.push({ el, t0: -1 });
+  }
+  let rippleSeq = 0;
 
   const paint = () => {
     const s = root().style;
@@ -142,15 +156,46 @@ CS.dotGlow = (() => {
     pos.x += dx * ease; pos.y += dy * ease;
 
     // 半径: 鼠标越快收得越窄, 更聚焦
-    const rt = (R_BASE + 24 * Math.sin(t + 0.7)) * (following ? Math.max(0.68, 1 - mouse.v / 2600) : 1);
+    const rt = (R_BASE + 18 * Math.sin(t + 0.7)) * (following ? Math.max(0.72, 1 - mouse.v / 2600) : 1);
     rad += (Math.min(R_MAX, Math.max(R_MIN, rt)) - rad) * (1 - Math.exp(-dt / R_TAU));
 
     if (now - lastPaint >= 32) {
-      paint(); lastPaint = now;
+      paint(); paintRipples(now); lastPaint = now;
       if (document.body.dataset.dotglowCurve !== String(curveId))
         document.body.dataset.dotglowCurve = String(curveId);
     }
     frame = requestAnimationFrame(step);
+  };
+  // 涟漪: 半径用缓出曲线扩散, 透明度四分之三处前保持, 之后渐隐
+  const paintRipples = now => {
+    for (let i = 0; i < ripples.length; i++) {
+      const r = ripples[i];
+      if (r.t0 < 0) continue;
+      const age = now - r.t0 - i * RIPPLE_GAP;
+      if (age < 0) { r.el.style.display = 'none'; continue; }
+      const k = age / RIPPLE_LIFE;
+      if (k >= 1) { r.t0 = -1; r.el.style.display = 'none'; r.el.style.opacity = '0'; continue; }
+      const ease = 1 - Math.pow(1 - k, 2.2);              // 先快后慢, 像水面
+      const st = r.el.style;
+      st.display = 'block';
+      st.setProperty('--dy-ripple-r', Math.round(10 + ease * RIPPLE_SPAN) + 'px');
+      st.opacity = String(k < 0.35 ? 1 : Math.pow(1 - (k - 0.35) / 0.65, 0.85));
+    }
+  };
+  const burst = (xPct, yPct) => {
+    rippleSeq++;
+    rippleSeq %= 1e6;
+    const now = performance.now();
+    for (const r of ripples) {
+      r.t0 = now;
+      const st = r.el.style;
+      st.display = 'block';
+      st.setProperty('--dy-ripple-x', xPct.toFixed(2) + '%');
+      st.setProperty('--dy-ripple-y', yPct.toFixed(2) + '%');
+      st.setProperty('--dy-ripple-r', '10px');
+      st.opacity = '1';
+    }
+    document.body.dataset.dotglowRipple = String(rippleSeq);
   };
   const stop = () => {
     live = false; last = 0; lastPaint = 0;
@@ -158,7 +203,8 @@ CS.dotGlow = (() => {
     frame = 0;
     const s = root().style;                     // 停在固定位置, 与 css 的静态规则一致
     s.setProperty('--dy-dot-x', '62%'); s.setProperty('--dy-dot-y', '32%');
-    s.setProperty('--dy-dot-r', '210px');
+    s.setProperty('--dy-dot-r', '200px');
+    for (const r of ripples) { r.t0 = -1; r.el.style.display = 'none'; }
   };
   const hiddenRoute = () => HIDDEN_ROUTES.includes(CS.ui && CS.ui.route);
   // 由 app.js 在每次渲染后调用: 主题/动效/路由任一变化都重新对表
@@ -190,6 +236,11 @@ CS.dotGlow = (() => {
     }, { passive: true });
     document.addEventListener('pointerleave', () => { mouse.inside = false; }, { passive: true });
     window.addEventListener('blur', () => { mouse.inside = false; });
+    // 点击(左键/触控): 在指针处放一次涟漪; 右键菜单与滚动不算
+    document.addEventListener('pointerdown', e => {
+      if (e.button !== 0 || document.body.dataset.dotglow !== 'on') return;
+      burst((e.clientX / vw()) * 100, (e.clientY / vh()) * 100);
+    }, { passive: true });
     document.addEventListener('keydown', () => { mouse.at = -1e9; }, true);
     // 标签页隐藏时停摆(省电), 回来继续
     document.addEventListener('visibilitychange', () => {

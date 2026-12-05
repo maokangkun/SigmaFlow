@@ -230,6 +230,8 @@
   --dy-dot-soft: #d8d3c6;
   --dy-dot-strong: #5d6675; /* 光斑内点色: 比底纸点深一档的墨青 */
   --dy-dot-size: 2.4px;     /* 光斑内点径(底纸点是 1px) */
+  --dy-dot-ripple: #3b4553;  /* 涟漪环点色: 比光斑内更深一档 */
+  --dy-dot-ripple-size: 2.6px;
 }
 :root[data-theme="duanyan"] body::before {
   content: "";
@@ -240,7 +242,7 @@
   background-image: radial-gradient(var(--dy-dot-strong) var(--dy-dot-size, 1.9px), transparent calc(var(--dy-dot-size, 1.9px) + .35px));
   background-size: 22px 22px;
   -webkit-mask-image: radial-gradient(
-    circle var(--dy-dot-r, 320px) at var(--dy-dot-x, 50%) var(--dy-dot-y, 38%),
+    circle var(--dy-dot-r, 240px) at var(--dy-dot-x, 50%) var(--dy-dot-y, 38%),
     #000 0%,
     rgba(0, 0, 0, 0.9) 14%,
     rgba(0, 0, 0, 0.62) 34%,
@@ -249,7 +251,7 @@
     transparent 94%
   );
   mask-image: radial-gradient(
-    circle var(--dy-dot-r, 320px) at var(--dy-dot-x, 50%) var(--dy-dot-y, 38%),
+    circle var(--dy-dot-r, 240px) at var(--dy-dot-x, 50%) var(--dy-dot-y, 38%),
     #000 0%,
     rgba(0, 0, 0, 0.9) 14%,
     rgba(0, 0, 0, 0.62) 34%,
@@ -272,6 +274,29 @@
 :root[data-theme="duanyan"] .main-shell {
   z-index: 1;
 }
+/* 点击涟漪: 与底纸点阵同栅格的一圈深墨点, 由 js/core.js 按半径与透明度驱动；
+   每层只显示一条环带(遮罩中心透明, 到半径处最深), 多层叠出石子落水的一圈圈波纹 */
+:root[data-theme="duanyan"] .dy-ripple {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  display: none;
+  background-image: radial-gradient(var(--dy-dot-ripple) var(--dy-dot-ripple-size, 2.6px), transparent calc(var(--dy-dot-ripple-size, 2.6px) + .35px));
+  background-size: 22px 22px;
+  -webkit-mask-image: radial-gradient(
+    circle var(--dy-ripple-r, 0px) at var(--dy-ripple-x, 50%) var(--dy-ripple-y, 50%),
+    transparent calc(var(--dy-ripple-r, 0px) - 56px),
+    rgba(0, 0, 0, 0.95) var(--dy-ripple-r, 0px),
+    transparent calc(var(--dy-ripple-r, 0px) + 16px)
+  );
+  mask-image: radial-gradient(
+    circle var(--dy-ripple-r, 0px) at var(--dy-ripple-x, 50%) var(--dy-ripple-y, 50%),
+    transparent calc(var(--dy-ripple-r, 0px) - 56px),
+    rgba(0, 0, 0, 0.95) var(--dy-ripple-r, 0px),
+    transparent calc(var(--dy-ripple-r, 0px) + 16px)
+  );
+}
 /* 聊天/追踪/登录页: 整层隐藏(底纸点阵在 body 上, 不受影响) */
 :root[data-theme="duanyan"] body[data-dotglow="hidden"]::before {
   display: none;
@@ -280,10 +305,12 @@
 :root[data-theme="duanyan"] body[data-dotglow="off"]::before {
   --dy-dot-x: 62%;
   --dy-dot-y: 32%;
+  --dy-dot-r: 200px;
 }
 :root[data-theme="duanyan"][data-motion="reduced"] body::before {
   --dy-dot-x: 62%;
   --dy-dot-y: 32%;
+  --dy-dot-r: 200px;
 }
 :root[data-theme="duanyan"] .brand-title {
   font-family: var(--heading-font);
