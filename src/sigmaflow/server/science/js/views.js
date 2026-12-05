@@ -1044,6 +1044,7 @@ V.ctxRing = () => {
     const st = CS.ui.fs;
     const project = CS.state.projects.find(p => p.id === CS.state.projectId);
     if (!project) return '<div class="fs-empty small muted">未关联项目，先在输入框选择项目即可浏览其目录。</div>';
+    if (!String(project.dir || '').trim()) return '<div class="fs-empty small muted">该项目未关联本地目录(如固定环境项目)，暂无可浏览的文件。</div>';
     if (!st || st.projectId !== project.id || (st.loading && !Array.isArray(st.root))) {
       CS.ui.fs = { projectId: project.id, expanded: st?.expanded && st.projectId === project.id ? st.expanded : new Set(), children: {}, git: {}, root: null, loading: true };
       CS.agent?.loadFsDir?.('');
