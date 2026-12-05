@@ -1,0 +1,493 @@
+"""Science 管理后台: 数据看板 / 用户管理 / 项目与会话 / 系统与模型.
+
+与旧 ComfyUI 时代的 /admin/api 无关 —— 那套是 pipeline 追踪后台, 已随前端下线。
+本模块只服务 science 自己的管理页 (#/admin), 数据全部来自 science 的存储:
+<science_dir>/users.json 与 users/<name>/{projects,models,...}.json。
+
+鉴权: 管理员白名单, 环境变量 ``SIGMAFLOW_ADMIN_USERS``(逗号分隔)或
+<science_dir>/admin.json 的 ``users`` 数组; 单用户模式下默认放行。
+白名单外的登录用户一律 403 —— 管理页能看见所有用户的数据, 不能只靠前端隐藏。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import shutil
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel
+
+from .science_auth import (
+    _USER_REGISTRY_LOCK,
+    _cookie_user,
+    _hash_password,
+    _load_users,
+    _save_users,
+)
+from .science_common import _multi_user, _science_data_root
+
+
+# ---------------------------------------------------------------- 白名单
+
+def _admin_config_path() -> str:
+    return os.path.join(_science_data_root(), "admin.json")
+
+
+def _admin_whitelist() -> List[str]:
+    """管理员名单: 环境变量优先, 其次 admin.json, 都没有时单用户模式放行."""
+    raw = os.environ.get("SIGMAFLOW_ADMIN_USERS", "")
+    names = [x.strip() for x in re.split(r"[,\s]+", raw) if x.strip()]
+    if not names:
+        try:
+            with open(_admin_config_path(), encoding="utf-8") as fh:
+                cfg = json.load(fh)
+            if isinstance(cfg, dict):
+                names = [str(x).strip() for x in (cfg.get("users") or []) if str(x).strip()]
+        except Exception:
+            names = []
+    return names
+
+
+def _is_admin(user: str) -> bool:
+    if not _multi_user():
+        return True          # 单用户模式: 跑服务的人就是管理员
+    names = _admin_whitelist()
+    if not names:
+        # 多用户但没配白名单: 不让任何人进, 避免"默认全开"的管理面
+        return False
+    return user in names
+
+
+class _AdminGate:
+    """FastAPI 依赖: 解析会话用户并要求其在白名单内."""
+
+    def __call__(self, request: Request) -> str:
+        user = _cookie_user(request)
+        if not user:
+            raise HTTPException(status_code=401, detail="未登录")
+        if not _is_admin(user):
+            raise HTTPException(status_code=403, detail="当前账号不是管理员")
+        return user
+
+
+admin_gate = _AdminGate()
+
+
+# ---------------------------------------------------------------- 用户目录
+
+def _user_root(name: str) -> str:
+    if _multi_user():
+        return os.path.join(_science_data_root(), "users", str(name)[:64])
+    return _science_data_root()
+
+
+def _read_json(path: str) -> dict:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _dir_bytes(path: str) -> tuple:
+    """目录占用(字节, 文件数). 大目录不遍历子项之外的链接."""
+    total = 0
+    files = 0
+    try:
+        for root, _dirs, names in os.walk(path):
+            for n in names:
+                try:
+                    st = os.stat(os.path.join(root, n))
+                except OSError:
+                    continue
+                total += st.st_size
+                files += 1
+    except Exception:
+        pass
+    return total, files
+
+
+# ---------------------------------------------------------------- 用量聚合
+
+def _msg_ms(value) -> int:
+    """会话消息时间戳归一为 epoch 毫秒(历史数据有 ISO/秒/毫秒多种形态)."""
+    from datetime import datetime
+
+    if isinstance(value, (int, float)) and value > 0:
+        return int(value) if value > 1e11 else int(value * 1000)
+    if isinstance(value, str) and value:
+        if value.isdigit():
+            iv = int(value)
+            return iv if iv > 1e11 else iv * 1000
+        try:
+            return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000)
+        except Exception:
+            return 0
+    return 0
+
+
+def _user_stats(name: str) -> Dict[str, Any]:
+    """一个用户的项目/会话/Token/工具调用汇总."""
+    root = _user_root(name)
+    store = _read_json(os.path.join(root, "projects.json"))
+    convs = store.get("conversations") or {}
+    projects = store.get("projects") or {}
+
+    tokens_in = tokens_out = 0
+    messages = 0
+    tool_calls = 0
+    models: Dict[str, int] = {}
+    last_active = 0
+    for conv in convs.values():
+        for msg in conv.get("content") or []:
+            if not isinstance(msg, dict):
+                continue
+            at = _msg_ms(msg.get("at"))
+            if at > last_active:
+                last_active = at
+            if msg.get("role") != "assistant":
+                continue
+            messages += 1
+            tokens_in += int(msg.get("promptTokens") or 0)
+            tokens_out += int(msg.get("tokens") or 0)
+            tools = msg.get("tools") or []
+            if isinstance(tools, list):
+                tool_calls += len(tools)
+            model = str(msg.get("model") or "").strip()
+            if model:
+                models[model] = models.get(model, 0) + 1
+
+    size, files = _dir_bytes(root)
+    return {
+        "name": name,
+        "projects": len(projects),
+        "conversations": len(convs),
+        "messages": messages,
+        "toolCalls": tool_calls,
+        "tokensIn": tokens_in,
+        "tokensOut": tokens_out,
+        "tokens": tokens_in + tokens_out,
+        "models": models,
+        "storageBytes": size,
+        "storageFiles": files,
+        "lastActive": last_active,
+    }
+
+
+def _day_key(ms: int) -> str:
+    if not ms:
+        return ""
+    return time.strftime("%Y-%m-%d", time.localtime(ms / 1000))
+
+
+def _all_user_names() -> List[str]:
+    users = list(_load_users().keys())
+    if _multi_user():
+        root = os.path.join(_science_data_root(), "users")
+        try:
+            for entry in os.listdir(root):
+                if os.path.isdir(os.path.join(root, entry)) and entry not in users:
+                    users.append(entry)
+        except OSError:
+            pass
+    return sorted(set(users))
+
+
+def _series(days: int = 30) -> Dict[str, Any]:
+    """近 N 天的时间序列: 会话新增、消息数、Token、工具调用."""
+    from collections import OrderedDict
+
+    today = time.time()
+    buckets: "OrderedDict[str, dict]" = OrderedDict()
+    for i in range(days - 1, -1, -1):
+        key = time.strftime("%Y-%m-%d", time.localtime(today - i * 86400))
+        buckets[key] = {"date": key, "conversations": 0, "messages": 0, "tokens": 0, "toolCalls": 0}
+
+    for name in _all_user_names():
+        store = _read_json(os.path.join(_user_root(name), "projects.json"))
+        for conv in (store.get("conversations") or {}).values():
+            key = _day_key(_msg_ms(conv.get("createdAt")))
+            if key in buckets:
+                buckets[key]["conversations"] += 1
+            for msg in conv.get("content") or []:
+                if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                    continue
+                key = _day_key(_msg_ms(msg.get("at")))
+                if key not in buckets:
+                    continue
+                buckets[key]["messages"] += 1
+                buckets[key]["tokens"] += int(msg.get("promptTokens") or 0) + int(msg.get("tokens") or 0)
+                tools = msg.get("tools") or []
+                if isinstance(tools, list):
+                    buckets[key]["toolCalls"] += len(tools)
+    return {"days": days, "series": list(buckets.values())}
+
+
+# ---------------------------------------------------------------- 路由
+
+class _CreateUser(BaseModel):
+    username: str
+    password: str
+
+
+class _ResetPassword(BaseModel):
+    password: str
+
+
+def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
+    """挂载管理接口. ``ensure_user_data`` 由 science.py 传入(建号后种子化用户目录)."""
+
+    @router.get("/overview")
+    async def overview(request: Request):
+        """数据看板: 总量 + 近 30 天趋势 + 模型/工具分布."""
+        names = _all_user_names()
+        rows = [_user_stats(n) for n in names]
+        models: Dict[str, int] = {}
+        for row in rows:
+            for model, count in row["models"].items():
+                models[model] = models.get(model, 0) + count
+        totals = {
+            "users": len(names),
+            "projects": sum(r["projects"] for r in rows),
+            "conversations": sum(r["conversations"] for r in rows),
+            "messages": sum(r["messages"] for r in rows),
+            "toolCalls": sum(r["toolCalls"] for r in rows),
+            "tokensIn": sum(r["tokensIn"] for r in rows),
+            "tokensOut": sum(r["tokensOut"] for r in rows),
+            "storageBytes": sum(r["storageBytes"] for r in rows),
+        }
+        series = _series(30)
+        top = sorted(rows, key=lambda r: r["tokens"], reverse=True)[:8]
+        return {
+            "totals": totals,
+            "series": series["series"],
+            "models": sorted(
+                [{"model": k, "messages": v} for k, v in models.items()],
+                key=lambda x: x["messages"], reverse=True,
+            )[:12],
+            "users": top,
+            "multiUser": _multi_user(),
+        }
+
+    @router.get("/users")
+    async def list_users(request: Request):
+        registry = _load_users()
+        rows = []
+        for name in _all_user_names():
+            stats = _user_stats(name)
+            entry = registry.get(name) or {}
+            stats["createdAt"] = entry.get("createdAt") or ""
+            stats["hasPassword"] = bool(entry.get("hash"))
+            stats["admin"] = _is_admin(name)
+            rows.append(stats)
+        rows.sort(key=lambda r: r["lastActive"], reverse=True)
+        return {"users": rows, "adminUsers": _admin_whitelist()}
+
+    @router.post("/users")
+    async def create_user(payload: _CreateUser, request: Request):
+        name = str(payload.username or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{2,31}", name):
+            raise HTTPException(status_code=400, detail="用户名需 3-32 位字母、数字、- 或 _ 开头字母")
+        password = str(payload.password or "")
+        if len(password) < 6:
+            raise HTTPException(status_code=400, detail="密码至少 6 位")
+        salt = secrets.token_bytes(16)
+        with _USER_REGISTRY_LOCK:
+            users = _load_users()
+            if name in users:
+                raise HTTPException(status_code=409, detail="用户名已存在")
+            users[name] = {
+                "salt": salt.hex(),
+                "hash": _hash_password(password, salt),
+                "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            }
+            _save_users(users)
+        if ensure_user_data:
+            try:
+                ensure_user_data(name)
+            except Exception:
+                pass
+        return {"user": {"name": name}}
+
+    @router.post("/users/{name}/password")
+    async def reset_password(name: str, payload: _ResetPassword, request: Request):
+        password = str(payload.password or "")
+        if len(password) < 6:
+            raise HTTPException(status_code=400, detail="密码至少 6 位")
+        salt = secrets.token_bytes(16)
+        with _USER_REGISTRY_LOCK:
+            users = _load_users()
+            if name not in users:
+                raise HTTPException(status_code=404, detail="用户不存在")
+            users[name]["salt"] = salt.hex()
+            users[name]["hash"] = _hash_password(password, salt)
+            _save_users(users)
+        return {"ok": True}
+
+    @router.delete("/users/{name}")
+    async def delete_user(name: str, request: Request, purge: bool = False):
+        """删除账号. ``purge=true`` 同时删除其数据目录(默认保留, 便于误删恢复)."""
+        if _is_admin(name) and _is_admin(_cookie_user(request) or ""):
+            raise HTTPException(status_code=400, detail="不能删除管理员账号")
+        with _USER_REGISTRY_LOCK:
+            users = _load_users()
+            if name not in users:
+                raise HTTPException(status_code=404, detail="用户不存在")
+            users.pop(name, None)
+            _save_users(users)
+        if purge:
+            root = _user_root(name)
+            data_dir = os.path.join(_science_data_root(), "users")
+            if _multi_user() and os.path.isdir(root) and os.path.realpath(root).startswith(os.path.realpath(data_dir)):
+                shutil.rmtree(root, ignore_errors=True)
+        return {"ok": True, "purged": bool(purge)}
+
+    # ------------------------------------------------------------ 项目与会话
+
+    @router.get("/projects")
+    async def list_projects(request: Request, q: str = "", limit: int = 200):
+        rows = []
+        needle = (q or "").strip().lower()
+        for name in _all_user_names():
+            store = _read_json(os.path.join(_user_root(name), "projects.json"))
+            convs = store.get("conversations") or {}
+            for pid, proj in (store.get("projects") or {}).items():
+                if not isinstance(proj, dict):
+                    continue
+                label = str(proj.get("name") or "")
+                if needle and needle not in (label + " " + pid).lower():
+                    continue
+                own = [c for c in convs.values() if c.get("projectId") == pid]
+                rows.append({
+                    "user": name,
+                    "id": pid,
+                    "name": label,
+                    "description": str(proj.get("description") or ""),
+                    "conversations": len(own),
+                    "updatedAt": proj.get("updatedAt") or 0,
+                    "createdAt": proj.get("createdAt") or 0,
+                })
+        rows.sort(key=lambda r: r["updatedAt"] or 0, reverse=True)
+        return {"projects": rows[: max(1, min(limit, 1000))]}
+
+    @router.delete("/projects/{user}/{project_id}")
+    async def delete_project(user: str, project_id: str, request: Request):
+        path = os.path.join(_user_root(user), "projects.json")
+        store = _read_json(path)
+        projects = store.get("projects") or {}
+        if project_id not in projects:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        projects.pop(project_id, None)
+        for conv in (store.get("conversations") or {}).values():
+            if conv.get("projectId") == project_id:
+                conv["projectId"] = None
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(store, fh, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except Exception as err:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"写入失败: {err}")
+        return {"ok": True}
+
+    @router.get("/conversations")
+    async def list_conversations(request: Request, q: str = "", user: str = "", limit: int = 200):
+        needle = (q or "").strip().lower()
+        rows = []
+        names = [user] if user else _all_user_names()
+        for name in names:
+            store = _read_json(os.path.join(_user_root(name), "projects.json"))
+            projects = store.get("projects") or {}
+            for cid, conv in (store.get("conversations") or {}).items():
+                if not isinstance(conv, dict):
+                    continue
+                title = str(conv.get("title") or "")
+                if needle and needle not in (title + " " + cid).lower():
+                    continue
+                msgs = conv.get("content") or []
+                rows.append({
+                    "user": name,
+                    "id": cid,
+                    "title": title,
+                    "projectId": conv.get("projectId"),
+                    "projectName": str((projects.get(conv.get("projectId")) or {}).get("name") or ""),
+                    "messages": len(msgs) if isinstance(msgs, list) else 0,
+                    "pinned": bool(conv.get("pinned")),
+                    "archived": bool(conv.get("archived")),
+                    "status": conv.get("status") or "done",
+                    "createdAt": conv.get("createdAt") or 0,
+                    "updatedAt": conv.get("updatedAt") or 0,
+                })
+        rows.sort(key=lambda r: r["updatedAt"] or 0, reverse=True)
+        return {"conversations": rows[: max(1, min(limit, 1000))], "total": len(rows)}
+
+    # ------------------------------------------------------------ 系统与模型
+
+    @router.get("/system")
+    async def system(request: Request):
+        root = _science_data_root()
+        root_size, root_files = _dir_bytes(root)
+        users = _load_users()
+        rows = []
+        for name in _all_user_names():
+            store = _read_json(os.path.join(_user_root(name), "models.json"))
+            # models.json 落盘形态是 {providers: {id: {...}}, models: {id: {...}}};
+            # 兼容历史/异常的数组形态
+            providers = store.get("providers") or {}
+            models = store.get("models") or {}
+            if isinstance(providers, list):
+                providers = {str(i): p for i, p in enumerate(providers)}
+            if isinstance(models, list):
+                models = {str(i): m for i, m in enumerate(models)}
+            providers = [p for p in providers.values() if isinstance(p, dict)]
+            models = [m for m in models.values() if isinstance(m, dict)]
+            if not providers and not models:
+                continue
+            rows.append({
+                "user": name,
+                "providers": [
+                    {"id": p.get("id"), "name": p.get("name"), "baseUrl": p.get("baseUrl"), "source": p.get("source")}
+                    for p in providers if isinstance(p, dict)
+                ],
+                "models": [
+                    {"id": m.get("id"), "model": m.get("model"), "providerId": m.get("providerId")}
+                    for m in models if isinstance(m, dict)
+                ],
+            })
+        from .science_common import _os_user
+
+        return {
+            "dataRoot": root,
+            "storageBytes": root_size,
+            "storageFiles": root_files,
+            "accounts": len(users),
+            "dataDirs": len([n for n in _all_user_names() if os.path.isdir(_user_root(n))]),
+            "serviceUser": _os_user(),
+            "multiUser": _multi_user(),
+            "adminUsers": _admin_whitelist(),
+            "adminConfigPath": _admin_config_path(),
+            "modelStores": rows,
+            "pythonFiles": sorted(
+                [p.name for p in Path(os.path.dirname(__file__)).glob("science*.py")]
+            ),
+        }
+
+    # ------------------------------------------------------------ 管理身份
+
+    @router.get("/me")
+    async def me(request: Request):
+        user = _cookie_user(request) or ""
+        return {
+            "user": user,
+            "admin": _is_admin(user),
+            "multiUser": _multi_user(),
+            "whitelist": _admin_whitelist(),
+            "configPath": _admin_config_path(),
+        }

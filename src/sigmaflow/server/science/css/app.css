@@ -1195,3 +1195,25 @@ html[data-motion="reduced"] #anchor-tip{display:none}
 .composer-submit .model-select{max-width:190px;min-width:0}
 .composer-submit .model-select-btn{min-width:0;max-width:100%}
 .composer-submit .model-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex-shrink:1;min-width:0}
+
+/* ---------- 管理后台 (#/admin) ---------- */
+/* 信息密度比科研页高: 统计卡一行排开, 图表用纯 CSS 柱状, 表格贴满容器宽度 */
+.admin-page .toolbar{margin-bottom:14px}
+.admin-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
+.admin-stats .stat-card{padding:14px 16px}
+.admin-grid{display:grid;grid-template-columns:1.6fr 1fr;gap:14px;margin-top:20px}
+@media(max-width:1100px){.admin-grid{grid-template-columns:1fr}}
+.admin-bars{display:flex;align-items:flex-end;gap:3px;height:120px;margin-top:14px}
+.admin-bar{flex:1;min-width:3px;display:flex;align-items:flex-end;height:100%}
+.admin-bar span{display:block;width:100%;background:var(--accent);opacity:.55;border-radius:2px 2px 0 0;transition:opacity .15s}
+.admin-bar:hover span{opacity:1}
+.admin-axis{display:flex;justify-content:space-between;margin-top:6px;font-size:11px;color:var(--faint)}
+.admin-row{display:flex;align-items:center;gap:10px;padding:5px 0;font-size:12px}
+.admin-row-name{flex:0 0 42%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
+.admin-meter{flex:1;height:6px;border-radius:3px;background:var(--inset);overflow:hidden}
+.admin-meter span{display:block;height:100%;background:var(--accent);opacity:.6}
+.admin-row-val{flex:0 0 auto;font-variant-numeric:tabular-nums;color:var(--muted);min-width:44px;text-align:right}
+.admin-search{max-width:260px;height:32px}
+.admin-page table td .sub.block{display:block;margin-top:2px}
+.admin-page .name-cell .workspace-monogram{width:28px;height:28px;font-size:11px}
+.admin-page .chip{display:inline-block;padding:1px 7px;border-radius:6px;background:var(--chip-bg);color:var(--muted);font-size:11px}

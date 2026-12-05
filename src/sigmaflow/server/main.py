@@ -170,6 +170,7 @@ class PipelineServer:
         self.app.include_router(science.ws_router)
         self.app.include_router(science.mcp_router)
         self.app.include_router(science.auth_router)
+        self.app.include_router(science.admin_router)
         self.app.include_router(mods_api())
 
         web_root = Path(f"{__file__[: __file__.rindex('/')]}/website/dist/")

@@ -1009,7 +1009,8 @@
 
   window.addEventListener('hashchange', () => {
     CS.ui.route = applyRoute(); CS.ui.mobileSidebar = false; CS.closeModal(); if (CS.ui.route === 'workflows') CS.loadFlows?.(); CS.render(); window.scrollTo(0, 0);
-    document.title = 'SigmaFlow Science · ' + ({ home: '科研工作空间', chat: 'Agent 对话', trace: '会话 Trace', tracing: '执行追踪', data: '数据集', projects: '项目', workflows: '工作流', results: '分析结果', literature: '文献', tools: '生物工具', tasks: '任务队列', settings: '设置', help: '帮助', patient: '虚拟患者', plague: '虚拟疫情', flow: '流程编辑' }[CS.ui.route] || '工作空间');
+    if (CS.ui.route === 'admin') CS.admin.load();
+    document.title = 'SigmaFlow Science · ' + ({ home: '科研工作空间', chat: 'Agent 对话', trace: '会话 Trace', tracing: '执行追踪', data: '数据集', projects: '项目', workflows: '工作流', results: '分析结果', literature: '文献', tools: '生物工具', tasks: '任务队列', settings: '设置', help: '帮助', admin: '管理后台', patient: '虚拟患者', plague: '虚拟疫情', flow: '流程编辑' }[CS.ui.route] || '工作空间');
   });
 
   // WS 断线自动重连成功后: 拉取受影响会话的最新存档(静默换新),
@@ -2657,6 +2658,61 @@ CS.liveBlocks = {
     if (!block || block.type !== 'ask') return null;
     return { run, block };
   };
+
+  // ===== 管理后台数据层 (#/admin) =====
+  // 接口在 /admin/* 下(与科研接口同一个 /api 前缀); 403 即"不是管理员"。
+  CS.admin = {
+    state() {
+      if (!CS.ui.admin) CS.ui.admin = { tab: 'overview', data: null, loading: false, denied: false, notice: '', contentFilter: '', configPath: '' };
+      return CS.ui.admin;
+    },
+    async probe() {
+      // 启动时探一次身份: 决定侧栏是否出现"管理后台"入口
+      try {
+        const me = await CS.api.request('/admin/me');
+        CS.ui.isAdmin = !!me.admin;
+        this.state().configPath = me.configPath || '';
+      } catch (e) { CS.ui.isAdmin = false; }
+      return CS.ui.isAdmin;
+    },
+    async load() {
+      const A = this.state();
+      A.loading = true;
+      try {
+        const me = await CS.api.request('/admin/me').catch(err => {
+          if (/不是管理员|403/.test(String(err.message))) return { admin: false, configPath: '' };
+          throw err;
+        });
+        A.denied = !me.admin; A.configPath = me.configPath || '';
+        CS.ui.isAdmin = !!me.admin;
+        if (A.denied) { A.loading = false; CS.render(); return; }
+        const prev = A.data || {};
+        const needContent = A.tab === 'content' || !A.data;
+        const [overview, users, projects, conversations, system] = await Promise.all([
+          CS.api.request('/admin/overview').catch(() => prev.overview),
+          CS.api.request('/admin/users').catch(() => null),
+          needContent ? CS.api.request('/admin/projects').catch(() => ({ projects: [] })) : Promise.resolve(null),
+          needContent ? CS.api.request('/admin/conversations').catch(() => ({ conversations: [] })) : Promise.resolve(null),
+          CS.api.request('/admin/system').catch(() => prev.system),
+        ]);
+        A.data = {
+          overview: overview || prev.overview,
+          users: users ? users.users : prev.users,
+          adminUsers: users ? users.adminUsers : prev.adminUsers,
+          projects: projects ? projects.projects : prev.projects,
+          conversations: conversations ? conversations.conversations : prev.conversations,
+          system: system || prev.system,
+        };
+        A.notice = '';
+      } catch (err) {
+        A.notice = '读取失败: ' + CS.api.friendlyError(err);
+      } finally {
+        A.loading = false;
+        CS.render();
+      }
+    },
+  };
+
   const actions = {
     // 微信扫码登录: 服务端拿跳转地址并弹窗, 回跳页交换会话后发 message
     'wechat-login': async () => {
@@ -3711,6 +3767,51 @@ CS.liveBlocks = {
       } catch (error) { CS.toast('测试失败：' + CS.api.friendlyError(error), 'error'); }
       finally { CS.ui.testing = false; CS.render(); }
     },
+
+    // ---------------------------------------------------------- 管理后台
+    'admin-tab': id => { const A = CS.admin.state(); A.tab = id; CS.render(); if (!A.data || id === 'content') CS.admin.load(); },
+    'admin-refresh': () => { CS.admin.state().data = null; CS.admin.load(); },
+    'admin-goto-users': () => { const A = CS.admin.state(); A.tab = 'users'; CS.render(); if (!A.data) CS.admin.load(); },
+    'admin-create-user': async () => {
+      const name = (document.getElementById('admin-new-name')?.value || '').trim();
+      const pass = document.getElementById('admin-new-pass')?.value || '';
+      if (!name || !pass) { CS.toast('请填写用户名与初始密码。', 'error'); return; }
+      try {
+        await CS.api.request('/admin/users', { method: 'POST', body: JSON.stringify({ username: name, password: pass }) });
+        CS.toast('已创建用户 ' + name + '。');
+        CS.admin.load();
+      } catch (err) { CS.toast('创建失败: ' + CS.api.friendlyError(err), 'error'); }
+    },
+    'admin-reset-password': async id => {
+      const pass = window.prompt('为 ' + id + ' 设置新密码(至少 6 位):', '');
+      if (!pass) return;
+      try {
+        await CS.api.request('/admin/users/' + encodeURIComponent(id) + '/password', { method: 'POST', body: JSON.stringify({ password: pass }) });
+        CS.toast('已重置 ' + id + ' 的密码。');
+      } catch (err) { CS.toast('重置失败: ' + CS.api.friendlyError(err), 'error'); }
+    },
+    'admin-delete-user': id => {
+      CS.showModal('confirm', { title: '删除账号？', message: '将删除账号「' + id + '」的登录凭据。其数据目录(项目/会话/模型配置)默认保留, 便于恢复。', confirmAction: 'confirm-admin-delete-user', confirmLabel: '删除账号', danger: true, adminTarget: id });
+    },
+    'confirm-admin-delete-user': async () => {
+      const id = CS.ui.modal?.adminTarget; if (!id) return;
+      try {
+        await CS.api.request('/admin/users/' + encodeURIComponent(id), { method: 'DELETE' });
+        CS.closeModal(); CS.toast('账号已删除。'); CS.admin.load();
+      } catch (err) { CS.toast('删除失败: ' + CS.api.friendlyError(err), 'error'); }
+    },
+    'admin-delete-project': key => {
+      const [user, id] = String(key).split('|');
+      CS.showModal('confirm', { title: '删除项目？', message: '将删除 ' + user + ' 的项目「' + id + '」。该项目下的会话保留, 转为未归属。', confirmAction: 'confirm-admin-delete-project', confirmLabel: '删除项目', danger: true, adminTarget: key });
+    },
+    'confirm-admin-delete-project': async () => {
+      const key = CS.ui.modal?.adminTarget; if (!key) return;
+      const [user, id] = String(key).split('|');
+      try {
+        await CS.api.request('/admin/projects/' + encodeURIComponent(user) + '/' + encodeURIComponent(id), { method: 'DELETE' });
+        CS.closeModal(); CS.toast('项目已删除。'); CS.admin.load();
+      } catch (err) { CS.toast('删除失败: ' + CS.api.friendlyError(err), 'error'); }
+    },
     'logout': () => {
       CS.ui.userMenu = false;
       if (CS.state.me && CS.state.me.mode === 'multi') {
@@ -4572,6 +4673,8 @@ CS.liveBlocks = {
     }
     if (ssoWelcome && me && me.user && me.user.name) CS.toast(ssoWelcome);
     CS.agent.loadModels();
+    // 管理员身份探一次: 决定侧栏是否出现入口; 在 #/admin 时直接拉数据
+    CS.admin.probe().then(ok => { CS.render(); if (ok && CS.ui.route === 'admin') CS.admin.load(); });
     CS.agent.loadProjects().then(() => CS.agent.loadConversations());
   });
   if(CS.storageUnavailable)CS.toast('浏览器存储不可用，当前仅在内存运行。','error');

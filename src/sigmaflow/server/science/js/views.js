@@ -236,6 +236,8 @@
     const active = CS.ui.route;
     // 虚拟页(cell/patient/pathogen/plague/fly)默认不进侧栏, 由 设置 -> 外观与交互 逐个打开
     const nav = [ ['home','message','新对话'], ['literature','book','文献'], ['data','database','数据集'], ['workflows','workflow','工作流'], ['results','chart','分析结果'], ['tools','grid','生物工具'], ['tasks','queue','任务队列'], ['cell','cells','虚拟细胞'], ['patient','patient','虚拟患者'], ['pathogen','virus','虚拟病原体'], ['plague','globe','虚拟疫情'], ['fly','network','虚拟果蝇'] ].filter(([r]) => !CS.virtualNav.some(([id]) => id === r) || CS.navVirtualOn(r));
+    // 管理后台入口: 只有服务端确认过身份(CS.ui.isAdmin)才出现
+    if (CS.ui.isAdmin) nav.push(['admin', 'shield', '管理后台']);
     // SFM(P3): UI mod 注册的动态视图并入主导航(排在核心视图之后)
     const modNav = (CS.sfm ? CS.sfm.navItems() : []).map(v => [v.id, v.icon, v.title]);
     const running = CS.state.runs.filter(r => ['running','paused','awaiting','connecting'].includes(r.status)).length;
@@ -1834,5 +1836,92 @@ ${meta}
 </section>`;
   };
 
+
+  // ===== 管理后台 (#/admin) =====
+  // 与旧 ComfyUI 时代的 /admin 无关: 这里只看 science 自己的用户、项目与用量。
+  // 数据全部来自 /api/admin/*, 服务端按 SIGMAFLOW_ADMIN_USERS 白名单鉴权;
+  // 前端只负责没权限时把入口藏起来。
+  const adminNum = n => (Number(n) || 0).toLocaleString('zh-CN');
+  const adminBytes = n => CS.formatBytes(Number(n) || 0);
+  const adminAgo = ms => (ms ? CS.relative(new Date(ms).toISOString()) : '—');
+  V.admin = () => {
+    const A = CS.ui.admin;
+    const tabs = [['overview', 'chart', '数据看板'], ['users', 'patient', '用户管理'], ['content', 'folder', '项目与会话'], ['system', 'settings', '系统与模型']];
+    const tab = A.tab;
+    const body = A.denied
+      ? `<div class="panel panel-pad">${empty('lock', '当前账号不是管理员', '把账号加入 SIGMAFLOW_ADMIN_USERS(逗号分隔)或 ' + (A.configPath || 'admin.json') + ' 的 users 数组, 重启服务后可见。')}</div>`
+      : (A.loading && !A.data ? '<div class="panel panel-pad small muted">正在读取…</div>' : V.adminBody());
+    return `<section class="page admin-page">${header('ADMIN', '管理后台', '用户、内容与运行状态。仅管理员可见; 数字取自本地存储的实时统计。')}
+      <div class="toolbar"><div class="tabs">${tabs.map(([id, icon, label]) => `<button type="button" class="tab ${tab === id ? 'active' : ''}" data-action="admin-tab" data-id="${id}">${i(icon, '', 14)}${label}</button>`).join('')}</div>
+        <span class="row gap-6">${A.notice ? `<span class="small muted">${e(A.notice)}</span>` : ''}${btn('admin-refresh', '刷新', 'refresh', 'small-btn flat')}</span></div>
+      <div id="admin-body">${body}</div></section>`;
+  };
+  V.adminBody = () => {
+    const A = CS.ui.admin, d = A.data || {};
+    if (A.tab === 'users') return V.adminUsers(d.users);
+    if (A.tab === 'content') return V.adminContent(d.projects, d.conversations);
+    if (A.tab === 'system') return V.adminSystem(d.system);
+    return V.adminOverview(d.overview);
+  };
+  V.adminOverview = o => {
+    if (!o) return '<div class="panel panel-pad small muted">暂无数据</div>';
+    const t = o.totals || {};
+    const stat = (label, value, sub) => `<div class="panel stat-card"><div><div class="stat-number">${value}</div><div class="stat-label">${e(label)}</div>${sub ? `<div class="tiny muted mt-6">${e(sub)}</div>` : ''}</div></div>`;
+    const series = o.series || [];
+    const peak = Math.max(1, ...series.map(s => Math.max(s.messages, s.tokens / 1000)));
+    const bar = series.map(s => {
+      const h = Math.round((Math.max(s.messages, s.tokens / 1000) / peak) * 100);
+      return `<div class="admin-bar" title="${e(s.date)} · 消息 ${s.messages} · Token ${adminNum(s.tokens)} · 工具 ${s.toolCalls}"><span style="height:${Math.max(2, h)}%"></span></div>`;
+    }).join('');
+    const modelMax = Math.max(1, ...(o.models || []).map(m => m.messages));
+    const models = (o.models || []).length ? o.models.map(m => `<div class="admin-row"><span class="admin-row-name" title="${e(m.model)}">${e(m.model)}</span><span class="admin-meter"><span style="width:${Math.round((m.messages / modelMax) * 100)}%"></span></span><span class="admin-row-val">${adminNum(m.messages)}</span></div>`).join('')
+      : '<p class="small muted">还没有带模型标记的回复。</p>';
+    const top = (o.users || []).length ? `<div class="table-wrap"><table><thead><tr><th>用户</th><th class="right">Token</th><th class="right">会话</th><th class="right">工具调用</th><th>最近活跃</th></tr></thead><tbody>
+      ${o.users.map(u => `<tr class="row-hover"><td>${e(u.name)}</td><td class="right mono">${adminNum(u.tokens)}</td><td class="right mono">${adminNum(u.conversations)}</td><td class="right mono">${adminNum(u.toolCalls)}</td><td class="muted">${adminAgo(u.lastActive)}</td></tr>`).join('')}
+      </tbody></table></div>` : '<p class="small muted">还没有用户数据。</p>';
+    return `<div class="admin-stats">${stat('用户', adminNum(t.users), o.multiUser ? '多用户模式' : '单用户模式')}${stat('项目', adminNum(t.projects))}${stat('会话', adminNum(t.conversations))}${stat('消息', adminNum(t.messages))}${stat('工具调用', adminNum(t.toolCalls))}${stat('Token (入 / 出)', adminNum(t.tokensIn) + ' / ' + adminNum(t.tokensOut))}${stat('存储占用', adminBytes(t.storageBytes))}</div>
+      <div class="admin-grid">
+        <div class="panel panel-pad"><div class="row-between"><h3>近 30 天</h3><span class="small muted">柱高 = 当日消息与 Token(千)取大者</span></div><div class="admin-bars">${bar || '<span class="small muted">暂无数据</span>'}</div>
+          <div class="admin-axis"><span>${e((series[0] || {}).date || '')}</span><span>${e((series[series.length - 1] || {}).date || '')}</span></div></div>
+        <div class="panel panel-pad"><h3>模型分布</h3><p class="small muted mb-12">按带模型标记的助手回复计数。</p>${models}</div>
+      </div>
+      <div class="panel panel-pad mt-20"><div class="row-between"><h3>Token 消耗 Top</h3>${btn('admin-goto-users', '查看全部用户', 'arrow', 'small-btn flat')}</div>${top}</div>`;
+  };
+  V.adminUsers = rows => {
+    if (!rows || !rows.length) return `<div class="panel panel-pad">${empty('patient', '还没有用户', '用户注册后出现在这里。')}</div>`;
+    return `<div class="panel"><div class="table-wrap"><table><thead><tr><th>用户</th><th>注册时间</th><th class="right">项目</th><th class="right">会话</th><th class="right">消息</th><th class="right">Token</th><th class="right">存储</th><th>最近活跃</th><th class="right">操作</th></tr></thead><tbody>
+      ${rows.map(u => `<tr class="row-hover"><td><div class="name-cell"><span class="workspace-monogram">${e((u.name || '?').slice(0, 2).toUpperCase())}</span><div><strong>${e(u.name)}</strong><span class="sub">${u.admin ? '管理员' : (u.hasPassword ? '密码登录' : '第三方登录')}</span></div></div></td>
+        <td class="muted">${e((u.createdAt || '').replace('T', ' '))}</td><td class="right mono">${adminNum(u.projects)}</td><td class="right mono">${adminNum(u.conversations)}</td><td class="right mono">${adminNum(u.messages)}</td><td class="right mono">${adminNum(u.tokens)}</td><td class="right mono">${adminBytes(u.storageBytes)}</td><td class="muted">${adminAgo(u.lastActive)}</td>
+        <td class="right">${iconBtn('admin-reset-password', 'lock', '重置密码', `data-id="${e(u.name)}"`)}${u.admin ? '' : iconBtn('admin-delete-user', 'trash', '删除账号', `data-id="${e(u.name)}"`)}</td></tr>`).join('')}
+      </tbody></table></div></div>
+      <div class="panel panel-pad mt-20"><h3>新建用户</h3><p class="small muted mb-12">账号写入 users.json; 新用户首次登录时自动建立其数据目录。</p>
+        <div class="row gap-8 wrap"><input id="admin-new-name" class="token-input" placeholder="用户名(3-32 位字母数字)" autocomplete="off"><input id="admin-new-pass" class="token-input" type="password" placeholder="初始密码(至少 6 位)" autocomplete="new-password">${btn('admin-create-user', '创建', 'plus', 'primary')}</div></div>`;
+  };
+  V.adminContent = (projects, conversations) => {
+    const f = (CS.ui.admin.contentFilter || '').trim();
+    const list = (projects || []).filter(p => !f || (p.name + ' ' + p.user).toLowerCase().includes(f.toLowerCase()));
+    const convs = (conversations || []).slice(0, 60);
+    return `<div class="panel panel-pad"><div class="row-between"><h3>项目 <span class="small muted">(${adminNum((projects || []).length)} 个, 跨全部用户)</span></h3><input class="token-input admin-search" id="admin-content-filter" placeholder="按项目名或用户名筛选" value="${e(f)}"></div>
+      ${list.length ? `<div class="table-wrap mt-12"><table><thead><tr><th>项目</th><th>所属用户</th><th class="right">会话</th><th>更新时间</th><th class="right">操作</th></tr></thead><tbody>
+        ${list.slice(0, 200).map(p => `<tr class="row-hover"><td><strong>${e(p.name || p.id)}</strong><span class="block tiny muted">${e(p.description || '')}</span></td><td>${e(p.user)}</td><td class="right mono">${adminNum(p.conversations)}</td><td class="muted">${adminAgo(p.updatedAt)}</td><td class="right">${iconBtn('admin-delete-project', 'trash', '删除项目(会话保留为未归属)', `data-id="${e(p.user)}|${e(p.id)}"`)}</td></tr>`).join('')}
+      </tbody></table></div>` : '<p class="small muted mt-12">没有匹配的项目。</p>'}</div>
+      <div class="panel panel-pad mt-20"><div class="row-between"><h3>最近会话 <span class="small muted">(最近 60 条)</span></h3></div>
+      ${convs.length ? `<div class="table-wrap mt-12"><table><thead><tr><th>标题</th><th>用户</th><th>项目</th><th class="right">消息</th><th>状态</th><th>更新时间</th></tr></thead><tbody>
+        ${convs.map(c => `<tr class="row-hover"><td>${e(c.title || c.id)}</td><td>${e(c.user)}</td><td class="muted">${e(c.projectName || '未归属')}</td><td class="right mono">${adminNum(c.messages)}</td><td>${c.archived ? '<span class="chip">已归档</span>' : e(c.status)}</td><td class="muted">${adminAgo(c.updatedAt)}</td></tr>`).join('')}
+      </tbody></table></div>` : '<p class="small muted mt-12">还没有会话。</p>'}</div>`;
+  };
+  V.adminSystem = s => {
+    if (!s) return '<div class="panel panel-pad small muted">暂无数据</div>';
+    const kv = (k, v) => `<div class="setting-row no-divider compact"><div><h3>${e(k)}</h3></div><span class="mono small">${e(String(v))}</span></div>`;
+    const stores = (s.modelStores || []).length ? s.modelStores.map(row => `<div class="setting-row no-divider compact"><div><h3>${e(row.user)}</h3><p class="small muted">${row.providers.length} 个服务商 · ${row.models.length} 个模型</p></div><span class="small muted">${e(row.providers.map(p => p.name).filter(Boolean).slice(0, 4).join('、'))}</span></div>`).join('')
+      : '<p class="small muted">还没有用户配置模型服务商。</p>';
+    return `<div class="admin-grid">
+      <div class="panel panel-pad"><h3>运行环境</h3>
+        ${kv('数据根目录', s.dataRoot)}${kv('占用', adminBytes(s.storageBytes) + ' / ' + adminNum(s.storageFiles) + ' 个文件')}${kv('账号数', s.accounts)}${kv('数据目录数', s.dataDirs)}${kv('模式', s.multiUser ? '多用户' : '单用户')}${kv('服务运行账号', s.serviceUser)}</div>
+      <div class="panel panel-pad"><h3>管理员</h3>
+        <p class="small muted mb-12">白名单来自环境变量 SIGMAFLOW_ADMIN_USERS, 或 ${e(s.adminConfigPath)} 的 users 数组; 改动需重启服务。</p>
+        ${(s.adminUsers || []).length ? s.adminUsers.map(n => `<div class="admin-row"><span class="admin-row-name">${e(n)}</span><span class="chip">管理员</span></div>`).join('') : '<p class="small muted">未配置白名单: 多用户模式下管理页对所有人关闭(单用户模式自动放行)。</p>'}</div></div>
+      <div class="panel panel-pad mt-20"><h3>模型服务商(各用户)</h3>${stores}</div>`;
+  };
   V.help = () => `<section class="page">${header('GUIDE','从问题，到可追溯的过程','这个工作空间怎么用，哪些是真实功能，哪些是演示。')}<div class="help-grid"><article class="panel"><h3>体验一个完整任务</h3><ol><li>首页点击“单细胞分析”，或输入研究问题。</li><li>查看 Agent 计划，点击“确认并执行”。</li><li>观察每一步的状态，尝试暂停、继续与展开日志。</li><li>完成后查看合成图表，导出 SVG 或分析记录。</li></ol><div class="mt-20">${btn('demo-start','开始示例','play','primary')}</div></article><article class="panel"><h3>快捷键</h3><div class="shortcut-list"><div><span>发送问题</span><kbd>Enter</kbd></div><div><span>在问题中换行</span><kbd>Shift + Enter</kbd></div><div><span>开始新对话</span><kbd>Alt + N</kbd></div><div><span>关闭对话框 / 菜单</span><kbd>Esc</kbd></div></div></article><article class="panel"><h3>这些功能可以真实使用</h3><p>本地文件导入和文本预览；DNA 长度与 GC 比例统计；项目增改和归档；文献收藏与笔记；本地搜索、图表交互和文件导出。</p><p class="mt-12">文件始终由你选择后才读取，且不会由演示任务自动上传。</p></article><article class="panel"><h3>这些内容是明确的演示</h3><p>Agent 对话、分析进度、单细胞数据图表、表达量与分析记录均为预设演示。当前版本没有执行真实模型、Scanpy、差异分析或实验操作。</p><p class="mt-12">生产集成说明与接口协议见源码包 README.md 和 API.md。</p></article></div><div class="mt-28">${notice('本工具不提供临床结论。科研分析必须使用经过验证的数据、方法与真实执行环境，并进行人工复核。')}</div></section>`;
 })();

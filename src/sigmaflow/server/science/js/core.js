@@ -651,7 +651,7 @@ CS.defaults = () => ({
   // 压缩等待消息若因刷新中断, 直接丢弃(id 无主的占位卡没有意义)
   CS.state.runs.forEach(run => { (run.messages || []).forEach(m => { if (m.compactPending) { (run.messages || []).splice(run.messages.indexOf(m), 1); } }); });
   CS.ui = {
-    route: 'home', mobileSidebar: false, composer: '', attachments: [],
+    route: 'home', admin: null, isAdmin: false, mobileSidebar: false, composer: '', attachments: [],
     filters: { data: '', dataTab: 'all', project: '', projectTab: 'active', literature: '', paperTab: 'all', tools: '', toolTab: 'all' },
     datasetSelection: new Set(), resultTab: 'overview', markerSearch: '', group: 'all', zoom: 1,
     workflowId: 'singlecell', workflowCategory: 'all', datasetId: 'ds-pbmc', organism: 'Homo sapiens', advanced: false,

@@ -1492,6 +1492,16 @@ class ScienceAPI:
         # 且 WS 端点内部已手动做同源与会话校验。
         ws_router = APIRouter(prefix="/api")
         auth_router = APIRouter(prefix="/api/auth")
+        # 管理后台(与旧 ComfyUI 的 /admin/api 无关): 白名单鉴权在模块内
+        from fastapi import Depends as _Depends
+
+        from .science_admin_api import admin_gate as _admin_gate
+        from .science_admin_api import register_admin_routes as _register_admin
+
+        admin_router = APIRouter(
+            prefix="/api/admin", dependencies=[_Depends(_admin_gate)]
+        )
+        _register_admin(admin_router, ensure_user_data=_ensure_user_data)
         # MCP 入口给工具客户端用(服务进程内直连 127.0.0.1), 不带 cookie 依赖;
         # 端点内部自己做本机来源校验。
         mcp_router = APIRouter(prefix="/api")
@@ -1500,6 +1510,7 @@ class ScienceAPI:
 
         self.ws_router = ws_router
         self.auth_router = auth_router
+        self.admin_router = admin_router
         self.mcp_router = mcp_router
 
         self._register_system_routes(router)
