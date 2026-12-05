@@ -35,6 +35,7 @@ from .science_common import _multi_user, _science_data_root
 
 # ---------------------------------------------------------------- 白名单
 
+
 def _admin_config_path() -> str:
     return os.path.join(_science_data_root(), "admin.json")
 
@@ -48,7 +49,9 @@ def _admin_whitelist() -> List[str]:
             with open(_admin_config_path(), encoding="utf-8") as fh:
                 cfg = json.load(fh)
             if isinstance(cfg, dict):
-                names = [str(x).strip() for x in (cfg.get("users") or []) if str(x).strip()]
+                names = [
+                    str(x).strip() for x in (cfg.get("users") or []) if str(x).strip()
+                ]
         except Exception:
             names = []
     return names
@@ -56,7 +59,7 @@ def _admin_whitelist() -> List[str]:
 
 def _is_admin(user: str) -> bool:
     if not _multi_user():
-        return True          # 单用户模式: 跑服务的人就是管理员
+        return True  # 单用户模式: 跑服务的人就是管理员
     names = _admin_whitelist()
     if not names:
         # 多用户但没配白名单: 不让任何人进, 避免"默认全开"的管理面
@@ -80,6 +83,7 @@ admin_gate = _AdminGate()
 
 
 # ---------------------------------------------------------------- 用户目录
+
 
 def _user_root(name: str) -> str:
     if _multi_user():
@@ -116,6 +120,7 @@ def _dir_bytes(path: str) -> tuple:
 
 # ---------------------------------------------------------------- 用量聚合
 
+
 def _msg_ms(value) -> int:
     """会话消息时间戳归一为 epoch 毫秒(历史数据有 ISO/秒/毫秒多种形态)."""
     from datetime import datetime
@@ -127,7 +132,9 @@ def _msg_ms(value) -> int:
             iv = int(value)
             return iv if iv > 1e11 else iv * 1000
         try:
-            return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000)
+            return int(
+                datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000
+            )
         except Exception:
             return 0
     return 0
@@ -208,7 +215,13 @@ def _series(days: int = 30) -> Dict[str, Any]:
     buckets: "OrderedDict[str, dict]" = OrderedDict()
     for i in range(days - 1, -1, -1):
         key = time.strftime("%Y-%m-%d", time.localtime(today - i * 86400))
-        buckets[key] = {"date": key, "conversations": 0, "messages": 0, "tokens": 0, "toolCalls": 0}
+        buckets[key] = {
+            "date": key,
+            "conversations": 0,
+            "messages": 0,
+            "tokens": 0,
+            "toolCalls": 0,
+        }
 
     for name in _all_user_names():
         store = _read_json(os.path.join(_user_root(name), "projects.json"))
@@ -223,7 +236,9 @@ def _series(days: int = 30) -> Dict[str, Any]:
                 if key not in buckets:
                     continue
                 buckets[key]["messages"] += 1
-                buckets[key]["tokens"] += int(msg.get("promptTokens") or 0) + int(msg.get("tokens") or 0)
+                buckets[key]["tokens"] += int(msg.get("promptTokens") or 0) + int(
+                    msg.get("tokens") or 0
+                )
                 tools = msg.get("tools") or []
                 if isinstance(tools, list):
                     buckets[key]["toolCalls"] += len(tools)
@@ -231,6 +246,7 @@ def _series(days: int = 30) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------- 路由
+
 
 class _CreateUser(BaseModel):
     username: str
@@ -270,7 +286,8 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
             "series": series["series"],
             "models": sorted(
                 [{"model": k, "messages": v} for k, v in models.items()],
-                key=lambda x: x["messages"], reverse=True,
+                key=lambda x: x["messages"],
+                reverse=True,
             )[:12],
             "users": top,
             "multiUser": _multi_user(),
@@ -294,7 +311,9 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
     async def create_user(payload: _CreateUser, request: Request):
         name = str(payload.username or "").strip()
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{2,31}", name):
-            raise HTTPException(status_code=400, detail="用户名需 3-32 位字母、数字、- 或 _ 开头字母")
+            raise HTTPException(
+                status_code=400, detail="用户名需 3-32 位字母、数字、- 或 _ 开头字母"
+            )
         password = str(payload.password or "")
         if len(password) < 6:
             raise HTTPException(status_code=400, detail="密码至少 6 位")
@@ -345,7 +364,11 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
         if purge:
             root = _user_root(name)
             data_dir = os.path.join(_science_data_root(), "users")
-            if _multi_user() and os.path.isdir(root) and os.path.realpath(root).startswith(os.path.realpath(data_dir)):
+            if (
+                _multi_user()
+                and os.path.isdir(root)
+                and os.path.realpath(root).startswith(os.path.realpath(data_dir))
+            ):
                 shutil.rmtree(root, ignore_errors=True)
         return {"ok": True, "purged": bool(purge)}
 
@@ -365,15 +388,17 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
                 if needle and needle not in (label + " " + pid).lower():
                     continue
                 own = [c for c in convs.values() if c.get("projectId") == pid]
-                rows.append({
-                    "user": name,
-                    "id": pid,
-                    "name": label,
-                    "description": str(proj.get("description") or ""),
-                    "conversations": len(own),
-                    "updatedAt": proj.get("updatedAt") or 0,
-                    "createdAt": proj.get("createdAt") or 0,
-                })
+                rows.append(
+                    {
+                        "user": name,
+                        "id": pid,
+                        "name": label,
+                        "description": str(proj.get("description") or ""),
+                        "conversations": len(own),
+                        "updatedAt": proj.get("updatedAt") or 0,
+                        "createdAt": proj.get("createdAt") or 0,
+                    }
+                )
         rows.sort(key=lambda r: r["updatedAt"] or 0, reverse=True)
         return {"projects": rows[: max(1, min(limit, 1000))]}
 
@@ -398,7 +423,9 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
         return {"ok": True}
 
     @router.get("/conversations")
-    async def list_conversations(request: Request, q: str = "", user: str = "", limit: int = 200):
+    async def list_conversations(
+        request: Request, q: str = "", user: str = "", limit: int = 200
+    ):
         needle = (q or "").strip().lower()
         rows = []
         names = [user] if user else _all_user_names()
@@ -412,19 +439,24 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
                 if needle and needle not in (title + " " + cid).lower():
                     continue
                 msgs = conv.get("content") or []
-                rows.append({
-                    "user": name,
-                    "id": cid,
-                    "title": title,
-                    "projectId": conv.get("projectId"),
-                    "projectName": str((projects.get(conv.get("projectId")) or {}).get("name") or ""),
-                    "messages": len(msgs) if isinstance(msgs, list) else 0,
-                    "pinned": bool(conv.get("pinned")),
-                    "archived": bool(conv.get("archived")),
-                    "status": conv.get("status") or "done",
-                    "createdAt": conv.get("createdAt") or 0,
-                    "updatedAt": conv.get("updatedAt") or 0,
-                })
+                rows.append(
+                    {
+                        "user": name,
+                        "id": cid,
+                        "title": title,
+                        "projectId": conv.get("projectId"),
+                        "projectName": str(
+                            (projects.get(conv.get("projectId")) or {}).get("name")
+                            or ""
+                        ),
+                        "messages": len(msgs) if isinstance(msgs, list) else 0,
+                        "pinned": bool(conv.get("pinned")),
+                        "archived": bool(conv.get("archived")),
+                        "status": conv.get("status") or "done",
+                        "createdAt": conv.get("createdAt") or 0,
+                        "updatedAt": conv.get("updatedAt") or 0,
+                    }
+                )
         rows.sort(key=lambda r: r["updatedAt"] or 0, reverse=True)
         return {"conversations": rows[: max(1, min(limit, 1000))], "total": len(rows)}
 
@@ -450,17 +482,30 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
             models = [m for m in models.values() if isinstance(m, dict)]
             if not providers and not models:
                 continue
-            rows.append({
-                "user": name,
-                "providers": [
-                    {"id": p.get("id"), "name": p.get("name"), "baseUrl": p.get("baseUrl"), "source": p.get("source")}
-                    for p in providers if isinstance(p, dict)
-                ],
-                "models": [
-                    {"id": m.get("id"), "model": m.get("model"), "providerId": m.get("providerId")}
-                    for m in models if isinstance(m, dict)
-                ],
-            })
+            rows.append(
+                {
+                    "user": name,
+                    "providers": [
+                        {
+                            "id": p.get("id"),
+                            "name": p.get("name"),
+                            "baseUrl": p.get("baseUrl"),
+                            "source": p.get("source"),
+                        }
+                        for p in providers
+                        if isinstance(p, dict)
+                    ],
+                    "models": [
+                        {
+                            "id": m.get("id"),
+                            "model": m.get("model"),
+                            "providerId": m.get("providerId"),
+                        }
+                        for m in models
+                        if isinstance(m, dict)
+                    ],
+                }
+            )
         from .science_common import _os_user
 
         return {
@@ -468,7 +513,9 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
             "storageBytes": root_size,
             "storageFiles": root_files,
             "accounts": len(users),
-            "dataDirs": len([n for n in _all_user_names() if os.path.isdir(_user_root(n))]),
+            "dataDirs": len(
+                [n for n in _all_user_names() if os.path.isdir(_user_root(n))]
+            ),
             "serviceUser": _os_user(),
             "multiUser": _multi_user(),
             "adminUsers": _admin_whitelist(),

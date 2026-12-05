@@ -36,7 +36,14 @@ def env(monkeypatch, tmp_path):
     _write(
         tmp_path / "users" / "alice" / "projects.json",
         {
-            "projects": {"pr-a": {"id": "pr-a", "name": "alice 项目", "createdAt": now, "updatedAt": now}},
+            "projects": {
+                "pr-a": {
+                    "id": "pr-a",
+                    "name": "alice 项目",
+                    "createdAt": now,
+                    "updatedAt": now,
+                }
+            },
             "conversations": {
                 "run-a": {
                     "id": "run-a",
@@ -62,7 +69,16 @@ def env(monkeypatch, tmp_path):
     )
     _write(
         tmp_path / "users" / "alice" / "models.json",
-        {"providers": {"pv1": {"id": "pv1", "name": "本地网关", "baseUrl": "http://127.0.0.1:1/v1"}}, "models": {}},
+        {
+            "providers": {
+                "pv1": {
+                    "id": "pv1",
+                    "name": "本地网关",
+                    "baseUrl": "http://127.0.0.1:1/v1",
+                }
+            },
+            "models": {},
+        },
     )
 
     api = FastAPI()
@@ -92,8 +108,13 @@ def test_non_admin_forbidden(env):
     r = client.get("/api/admin/me")
     assert r.status_code == 403
     assert "不是管理员" in r.text
-    for path in ("/api/admin/overview", "/api/admin/users", "/api/admin/projects",
-                 "/api/admin/conversations", "/api/admin/system"):
+    for path in (
+        "/api/admin/overview",
+        "/api/admin/users",
+        "/api/admin/projects",
+        "/api/admin/conversations",
+        "/api/admin/system",
+    ):
         assert client.get(path).status_code == 403, path
 
 
@@ -125,16 +146,38 @@ def test_users_list_and_lifecycle(env):
     assert next(r for r in rows if r["name"] == "boss")["admin"] is True
 
     # 新建
-    r = client.post("/api/admin/users", json={"username": "bob", "password": "secret123"})
+    r = client.post(
+        "/api/admin/users", json={"username": "bob", "password": "secret123"}
+    )
     assert r.status_code == 200, r.text
     assert "bob" in json.loads((env[1] / "users.json").read_text(encoding="utf-8"))
     # 重名
-    assert client.post("/api/admin/users", json={"username": "bob", "password": "secret123"}).status_code == 409
+    assert (
+        client.post(
+            "/api/admin/users", json={"username": "bob", "password": "secret123"}
+        ).status_code
+        == 409
+    )
     # 非法
-    assert client.post("/api/admin/users", json={"username": "x", "password": "secret123"}).status_code == 400
-    assert client.post("/api/admin/users", json={"username": "bob2", "password": "12"}).status_code == 400
+    assert (
+        client.post(
+            "/api/admin/users", json={"username": "x", "password": "secret123"}
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/api/admin/users", json={"username": "bob2", "password": "12"}
+        ).status_code
+        == 400
+    )
     # 改密
-    assert client.post("/api/admin/users/bob/password", json={"password": "another123"}).status_code == 200
+    assert (
+        client.post(
+            "/api/admin/users/bob/password", json={"password": "another123"}
+        ).status_code
+        == 200
+    )
     users = json.loads((env[1] / "users.json").read_text(encoding="utf-8"))
     assert users["bob"]["hash"] != users["bob"].get("old")
     # 管理员账号不能删
@@ -151,16 +194,25 @@ def test_projects_and_conversations_browse(env):
     projects = client.get("/api/admin/projects").json()["projects"]
     assert [p["id"] for p in projects] == ["pr-a"]
     assert projects[0]["user"] == "alice" and projects[0]["conversations"] == 1
-    assert client.get("/api/admin/projects", params={"q": "不存在"}).json()["projects"] == []
+    assert (
+        client.get("/api/admin/projects", params={"q": "不存在"}).json()["projects"]
+        == []
+    )
 
     convs = client.get("/api/admin/conversations").json()
     assert convs["total"] == 1
     row = convs["conversations"][0]
-    assert row["user"] == "alice" and row["projectName"] == "alice 项目" and row["messages"] == 2
+    assert (
+        row["user"] == "alice"
+        and row["projectName"] == "alice 项目"
+        and row["messages"] == 2
+    )
 
     # 删除项目: 会话保留并转为未归属
     assert client.delete("/api/admin/projects/alice/pr-a").status_code == 200
-    store = json.loads((env[1] / "users" / "alice" / "projects.json").read_text(encoding="utf-8"))
+    store = json.loads(
+        (env[1] / "users" / "alice" / "projects.json").read_text(encoding="utf-8")
+    )
     assert store["projects"] == {}
     assert store["conversations"]["run-a"]["projectId"] is None
     assert client.delete("/api/admin/projects/alice/pr-a").status_code == 404
