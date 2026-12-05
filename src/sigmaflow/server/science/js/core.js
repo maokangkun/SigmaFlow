@@ -40,6 +40,58 @@ CS.ensureLazy = (...keys) => {
 };
 // 串行版: 有依赖顺序的脚本(先 xterm 再 fit 插件)按序注入
 CS.ensureLazySeq = async (...keys) => { for (const k of keys) await CS.ensureLazy(k); return true; };
+// ---- 端砚点阵光斑: 点阵纸面上一个看不见的圆, 圆内的点更深、越靠圆心越实, 圆外渐隐回浅点;
+// 圆沿慢速李萨如轨迹在纸面上游走(css/themes.css 里 body::before 的 mask 读这几个变量)。
+// 只写 CSS 变量、不碰布局; 主题不是端砚或"减少动态效果"时指针就停在原地。
+CS.dotGlow = (() => {
+  let frame = 0, live = false, t = 0, last = 0, lastPaint = 0;
+  const PERIOD = 96000;                 // 走完一条闭合轨迹约 96s, 慢到不会抢注意力
+  const root = () => document.documentElement;
+  const paint = () => {
+    const x = 50 + 32 * Math.sin(t * 1.0) + 9 * Math.sin(t * 2.7 + 1.1);
+    const y = 46 + 27 * Math.sin(t * 1.618 + 0.6) + 7 * Math.cos(t * 3.3);
+    const r = 210 + 46 * Math.sin(t * 0.83 + 2.1);
+    const s = root().style;
+    s.setProperty('--dy-dot-x', x.toFixed(2) + '%');
+    s.setProperty('--dy-dot-y', y.toFixed(2) + '%');
+    s.setProperty('--dy-dot-r', Math.round(r) + 'px');
+  };
+  const step = now => {
+    if (!live) return;
+    // 帧间时间封顶: 切回标签页时不会因为一大跳时间把圆瞬移过去
+    const dt = last ? Math.min(now - last, 120) : 16;
+    // 轨迹本身按真实时间推进, 但遮罩重绘限到约 30fps —— 这么慢的移动看不出差别,
+    // 全屏遮罩却少刷一半(每帧都要重算整块点阵层的合成)
+    t = (t + (dt / PERIOD) * Math.PI * 2) % (Math.PI * 2);
+    if (!last || now - lastPaint >= 32) { paint(); lastPaint = now; }
+    last = now;
+    frame = requestAnimationFrame(step);
+  };
+  const stop = () => { live = false; last = 0; lastPaint = 0; if (frame) cancelAnimationFrame(frame); frame = 0; };
+  // 由 app.js 在每次渲染后调用: 主题/减少动效任一变化都重新对表
+  const sync = () => {
+    if (typeof window === 'undefined' || typeof document === 'undefined' || !window.requestAnimationFrame) return;
+    // 系统级"减少动态效果"同样视为关闭(与 css/app.css 的 prefers-reduced-motion 规矩一致)
+    const systemCalm = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const on = CS.dotGlowEnabled !== false && CS.themeId() === 'duanyan'
+      && !CS.state.settings.reducedMotion && !systemCalm;
+    document.body.dataset.dotglow = on ? 'on' : 'off';
+    if (!on) { stop(); return; }
+    if (live) return;
+    live = true;
+    if (!t) t = 0.9;                     // 起始相位错开默认停点, 首帧就落在主区而不是侧栏
+    paint();
+    frame = requestAnimationFrame(step);
+  };
+  // 标签页隐藏时停摆(省电), 回来继续
+  if (typeof document !== 'undefined' && document.addEventListener) {
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) stop();
+      else sync();
+    });
+  }
+  return { sync, stop };
+})();
 CS.elapsedMs = ms => {
   // 不足一秒时用 ms 呈现, 避免 trace 里常见的小耗时被整成 0s
   const n = Math.max(0, Number(ms) || 0);

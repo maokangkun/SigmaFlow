@@ -223,14 +223,58 @@
   --scrollbar-thumb-active: #aba38f;
   --scrollbar-border: #fdfcf8;
 }
-/* 端砚主区的点阵纸面; 侧栏与登录页保持素色 */
-:root[data-theme="duanyan"] body {
-  background-image: radial-gradient(#d8d3c6 1px, transparent 1.3px);
+/* 端砚主区的点阵纸面: 底纸点阵照旧画在 body 上(比原来淡一档), 另起一层"加深的点"
+   盖在同一栅格上、用圆形径向遮罩只露出一块 —— 圆心的点更深、越往外越淡, 到圆边
+   自然接回底纸点阵。遮罩圆心由 js/core.js 的点阵光斑缓慢游走, 侧栏与登录页保持素色。 */
+:root[data-theme="duanyan"] {
+  --dy-dot-soft: #d8d3c6;
+  --dy-dot-strong: #8b95a5;
+}
+:root[data-theme="duanyan"] body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-image: radial-gradient(var(--dy-dot-strong) 1px, transparent 1.3px);
   background-size: 22px 22px;
+  -webkit-mask-image: radial-gradient(
+    circle var(--dy-dot-r, 210px) at var(--dy-dot-x, 50%) var(--dy-dot-y, 38%),
+    #000 0%,
+    rgba(0, 0, 0, 0.82) 30%,
+    rgba(0, 0, 0, 0.38) 60%,
+    transparent 88%
+  );
+  mask-image: radial-gradient(
+    circle var(--dy-dot-r, 210px) at var(--dy-dot-x, 50%) var(--dy-dot-y, 38%),
+    #000 0%,
+    rgba(0, 0, 0, 0.82) 30%,
+    rgba(0, 0, 0, 0.38) 60%,
+    transparent 88%
+  );
+}
+/* 底纸点阵: 仍在 body 上, 圆外看到的就是它, 与改动前一致 */
+:root[data-theme="duanyan"] body {
+  background-image: radial-gradient(var(--dy-dot-soft) 1px, transparent 1.3px);
+  background-size: 22px 22px;
+  background-color: var(--bg);
 }
 :root[data-theme="duanyan"] .sidebar,
 :root[data-theme="duanyan"] .auth-page {
   background-image: none;
+}
+/* 加深层是 fixed + z-index:0, 主区要抬到它之上; 侧栏自带 z-index:40 且底色不透明, 本就盖住点阵 */
+:root[data-theme="duanyan"] .main-shell {
+  z-index: 1;
+}
+/* 减少动态效果 / 光斑关闭: 保留点阵, 圆停在固定位置不再游走 */
+:root[data-theme="duanyan"] body[data-dotglow="off"]::before {
+  --dy-dot-x: 62%;
+  --dy-dot-y: 32%;
+}
+:root[data-theme="duanyan"][data-motion="reduced"] body::before {
+  --dy-dot-x: 62%;
+  --dy-dot-y: 32%;
 }
 :root[data-theme="duanyan"] .brand-title {
   font-family: var(--heading-font);

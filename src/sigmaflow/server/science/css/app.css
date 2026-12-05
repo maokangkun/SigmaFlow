@@ -1192,6 +1192,6 @@ html[data-motion="reduced"] #anchor-tip{display:none}
 /* 输入框右下的模型选择按钮: 长模型名会挤压/越过发送按钮 —— 限制宽度、
    名字单行省略; 只作用于输入框(.composer-submit)内, 设置页的 dd-toggle
    复用了 .model-select-btn, 不能一并收紧 */
-.composer-submit .model-select{max-width:210px;min-width:0}
+.composer-submit .model-select{max-width:190px;min-width:0}
 .composer-submit .model-select-btn{min-width:0;max-width:100%}
 .composer-submit .model-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex-shrink:1;min-width:0}
