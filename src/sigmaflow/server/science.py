@@ -1514,15 +1514,13 @@ class ScienceAPI:
         ws_router = APIRouter(prefix="/api")
         auth_router = APIRouter(prefix="/api/auth")
         # 管理后台(与旧 ComfyUI 的 /admin/api 无关): 白名单鉴权在模块内
-        from fastapi import Depends as _Depends
+        from .science_admin_api import build_admin_router as _build_admin_router
 
-        from .science_admin_api import admin_gate as _admin_gate
-        from .science_admin_api import register_admin_routes as _register_admin
-
-        admin_router = APIRouter(
-            prefix="/api/admin", dependencies=[_Depends(_admin_gate)]
+        # 装配集中在 build_admin_router: 白名单鉴权 + 用户名参数校验(路由级依赖,
+        # 对每个端点生效) + 同源校验。这里的端点含删用户/改密码/删项目, 全是写操作。
+        admin_router = _build_admin_router(
+            ensure_user_data=_ensure_user_data, origin_check=_check_origin
         )
-        _register_admin(admin_router, ensure_user_data=_ensure_user_data)
         # MCP 入口给工具客户端用(服务进程内直连 127.0.0.1), 不带 cookie 依赖;
         # 端点内部自己做本机来源校验。
         mcp_router = APIRouter(prefix="/api")

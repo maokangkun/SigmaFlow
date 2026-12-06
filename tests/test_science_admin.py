@@ -9,10 +9,10 @@ import json
 import time
 
 import pytest
-from fastapi import APIRouter, Depends, FastAPI
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from sigmaflow.server.science_admin_api import admin_gate, register_admin_routes
+from sigmaflow.server.science_admin_api import build_admin_router
 
 
 def _write(path, data):
@@ -82,9 +82,10 @@ def env(monkeypatch, tmp_path):
     )
 
     api = FastAPI()
-    router = APIRouter(prefix="/api/admin", dependencies=[Depends(admin_gate)])
-    register_admin_routes(router)
-    api.include_router(router)
+    # 与服务端同一个装配点(白名单鉴权 + 用户名参数校验), 免得测试守的契约
+    # 与真实部署的依赖集合不一致。origin 校验由 science.py 注入, 这里是纯测试
+    # 客户端(无 Origin 头), 不挂。
+    api.include_router(build_admin_router())
     return TestClient(api), tmp_path
 
 
@@ -246,9 +247,7 @@ def test_whitelist_from_config_file(monkeypatch, tmp_path):
     _write(tmp_path / "users.json", {"boss": {"salt": "00", "hash": "aa"}})
 
     api = FastAPI()
-    router = APIRouter(prefix="/api/admin", dependencies=[Depends(admin_gate)])
-    register_admin_routes(router)
-    api.include_router(router)
+    api.include_router(build_admin_router())
     client = TestClient(api)
 
     _login(client, "boss")
@@ -417,9 +416,12 @@ def test_username_path_param_cannot_escape_users_dir(env):
     )
     before = root_store.read_text(encoding="utf-8")
 
+    statuses = set()
     for evil in ("..%2F", "%2E%2E%2F", "..%2F..%2F"):
         r = client.delete(f"/api/admin/projects/{evil}keep")
-        assert r.status_code in (200, 404), r.text[:120]
+        # 单段的 .. 由入口校验拒(400); 解码后带斜杠的多段由路由拒(404)。
+        assert r.status_code in (400, 404), r.text[:120]
+        statuses.add(r.status_code)
 
     assert root_store.read_text(encoding="utf-8") == before, (
         "越界请求改写了管理端 projects.json"
@@ -430,3 +432,50 @@ def test_username_path_param_cannot_escape_users_dir(env):
 
     assert _user_root("alice") == str(tmp / "users" / "alice")
     assert _user_root("aGArxo_") == str(tmp / "users" / "aGArxo_")
+
+
+def test_bad_user_param_rejected_at_the_route(env):
+    """用户名参数在路由入口就拒掉(路径与查询两条路), 不落到拼路径的地方。
+
+    上游校验的意义: 端点就算忘了转义, 越界名也到不了 _user_root。这里既要
+    确认拒绝, 也要确认合法名照常工作 —— 校验放宽/收紧都会在这里显形。
+    """
+    client, tmp = env
+    _login(client, "boss")
+    root_store = tmp / "projects.json"
+    _write(
+        root_store,
+        {"projects": {"keep": {"id": "keep", "name": "根项目"}}, "conversations": {}},
+    )
+    before = root_store.read_text(encoding="utf-8")
+
+    # 路径参数: 编码后的 ../ 与点开头。单段由入口校验拦(400), 解码后带斜杠的
+    # 多段由路由匹配拒绝(404) —— 两条路都不会到拼路径的地方。
+    path_statuses = set()
+    for evil in ("..%2F", "%2E%2E%2F", "..%2F..%2F", ".%2F"):
+        r = client.delete(f"/api/admin/projects/{evil}keep")
+        assert r.status_code in (400, 404), (evil, r.status_code, r.text[:120])
+        path_statuses.add(r.status_code)
+    assert 400 in path_statuses, "入口校验没有生效(全靠路由 404 挡不算)"
+    # 查询参数
+    for evil in ("..", "../..", "/etc", "a/../b"):
+        r = client.get("/api/admin/conversations", params={"user": evil})
+        assert r.status_code == 400, (evil, r.status_code, r.text[:120])
+    # 用户管理端点的 {name}(单段 .. 才会进到校验; 带斜杠的形态被路由/客户端
+    # 归一化后连端点都到不了)
+    assert client.delete("/api/admin/users/%2E%2E").status_code == 400
+    r = client.post("/api/admin/users/%2E%2E/password", json={"password": "abcdef"})
+    assert r.status_code == 400, r.text[:120]
+
+    assert root_store.read_text(encoding="utf-8") == before, "越界请求改写了管理端数据"
+
+    # 合法名字不受影响(含尾随下划线与短横线)
+    assert (
+        client.get("/api/admin/conversations", params={"user": "alice"}).status_code
+        == 200
+    )
+    assert (
+        client.get("/api/admin/conversations", params={"user": "alice"}).json()["total"]
+        == 1
+    )
+    assert client.delete("/api/admin/projects/alice/pr-a").status_code == 200

@@ -88,19 +88,28 @@ admin_gate = _AdminGate()
 
 _SAFE_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
+# 账号名是注册时就定死的形态(本地注册与 SSO 派生都落在这一组字符里);
+# 管理接口里出现的用户名字段一律要满足它。
+_ACCOUNT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{2,31}")
+
+
+def _reject_bad_name(name: Any) -> None:
+    """账号名字段校验: 不合法就 400, 不静默替换。
+
+    越界的用户名不该被"修"成一个别的目录 —— 那会让一次错的请求安静地落到
+    某个合法用户身上。合法账号名必须原样通过, 所以这里只做拒绝。
+    """
+    if not isinstance(name, str) or not _ACCOUNT_NAME.fullmatch(name):
+        raise HTTPException(status_code=400, detail="用户名不合法")
+
 
 def _safe_user_seg(name: str) -> str:
-    """把用户名字段压成 users/ 下的单段目录名(只改不合法形态)。
+    """把用户名字段压成 users/ 下的单段目录名(兜底规范化)。
 
-    ``name`` 可能来自 URL 路径(如 DELETE /api/admin/projects/{user}/{id})。
-    Starlette 的 ``{user}`` 是 str 转换器, 能收到 ``..`` —— 实测 ``..%2F`` 解码后
-    即落到 data_root 本身, 直接 join 会越出 users/ 去改写管理端的 projects.json。
-
-    已有账号(本地注册 ``^[A-Za-z0-9][A-Za-z0-9_-]{2,31}$`` 与 SSO 派生同型)
-    必须原样通过, 否则会找不到既有数据; 所以先判合法即返回, 只对不合法形态做
-    替换。这里不复用 science_deployment._safe_segment: 它会把连续的 ``_`` 折叠、
-    并 strip 首尾的 ``._``, 合法账号 ``aGArxo_`` 会被改成 ``aGArxo``(实测), 属于
-    静默改址。
+    入口已经过 ``_validate_user_params``: 走路由的请求不会带着 ``..`` 到这里。
+    但这条函数是最后的防线(例如将来有人新增端点忘了带依赖), 所以仍然只改
+    不合法形态、合法名原样返回 —— 已有账号 ``aGArxo_`` 不能被改成 ``aGArxo``
+    (实测 science_deployment._safe_segment 会这么干, 属于静默改址)。
     """
     text = str(name or "")
     if _SAFE_NAME.fullmatch(text):
@@ -108,6 +117,42 @@ def _safe_user_seg(name: str) -> str:
     seg = "".join("_" if ch in "/\\" else ch for ch in text if ch.isprintable())
     seg = seg.replace(".", "_")  # 编码后的 .. 已还原成点, 连同点开头一并拆掉
     return seg[:64] or "user"
+
+
+def _validate_user_params(request: Request) -> None:
+    """路由级依赖: 一次校验请求里所有用户名参数(路径与查询)。
+
+    管理端每个"按用户名取数据"的端点都靠它把关, 而不是各自在拼路径时记得
+    转义 —— 那样漏一处就整条链失守。名字再来历不明, 也到不了 _user_root。
+    """
+    params = request.path_params if hasattr(request, "path_params") else {}
+    query = request.query_params if hasattr(request, "query_params") else {}
+    for key in ("user", "name"):
+        if key in params:
+            _reject_bad_name(params[key])
+    if "user" in query:
+        _reject_bad_name(query["user"])
+
+
+def build_admin_router(*, ensure_user_data=None, origin_check=None) -> APIRouter:
+    """管理后台路由的唯一装配点: 鉴权 + 用户名参数校验 + 端点注册。
+
+    路由级依赖对下面的每个端点生效(含将来新加的), 调用方不必记得给单个
+    端点挂校验。服务端与测试都从这里取, 免得两处的依赖集合悄悄长成两样 ——
+    测试若漏了某项依赖, 它守的契约就与实际部署不再一致。
+
+    ``origin_check`` 由调用方注入(同源校验在 science.py, 本模块导入它会成环)。
+    """
+    from fastapi import Depends as _Depends
+
+    router = APIRouter(
+        prefix="/api/admin",
+        dependencies=[_Depends(admin_gate), _Depends(_validate_user_params)],
+    )
+    if origin_check is not None:
+        router.dependencies.append(_Depends(origin_check))
+    register_admin_routes(router, ensure_user_data=ensure_user_data)
+    return router
 
 
 def _user_root(name: str) -> str:
@@ -430,7 +475,7 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
     @router.post("/users")
     async def create_user(payload: _CreateUser, request: Request):
         name = str(payload.username or "").strip()
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{2,31}", name):
+        if not _ACCOUNT_NAME.fullmatch(name):
             raise HTTPException(
                 status_code=400, detail="用户名需 3-32 位字母、数字、- 或 _ 开头字母"
             )
