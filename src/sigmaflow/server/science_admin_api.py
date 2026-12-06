@@ -86,9 +86,33 @@ admin_gate = _AdminGate()
 # ---------------------------------------------------------------- 用户目录
 
 
+_SAFE_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _safe_user_seg(name: str) -> str:
+    """把用户名字段压成 users/ 下的单段目录名(只改不合法形态)。
+
+    ``name`` 可能来自 URL 路径(如 DELETE /api/admin/projects/{user}/{id})。
+    Starlette 的 ``{user}`` 是 str 转换器, 能收到 ``..`` —— 实测 ``..%2F`` 解码后
+    即落到 data_root 本身, 直接 join 会越出 users/ 去改写管理端的 projects.json。
+
+    已有账号(本地注册 ``^[A-Za-z0-9][A-Za-z0-9_-]{2,31}$`` 与 SSO 派生同型)
+    必须原样通过, 否则会找不到既有数据; 所以先判合法即返回, 只对不合法形态做
+    替换。这里不复用 science_deployment._safe_segment: 它会把连续的 ``_`` 折叠、
+    并 strip 首尾的 ``._``, 合法账号 ``aGArxo_`` 会被改成 ``aGArxo``(实测), 属于
+    静默改址。
+    """
+    text = str(name or "")
+    if _SAFE_NAME.fullmatch(text):
+        return text
+    seg = "".join("_" if ch in "/\\" else ch for ch in text if ch.isprintable())
+    seg = seg.replace(".", "_")  # 编码后的 .. 已还原成点, 连同点开头一并拆掉
+    return seg[:64] or "user"
+
+
 def _user_root(name: str) -> str:
     if _multi_user():
-        return os.path.join(_science_data_root(), "users", str(name)[:64])
+        return os.path.join(_science_data_root(), "users", _safe_user_seg(name))
     return _science_data_root()
 
 

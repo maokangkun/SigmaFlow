@@ -399,3 +399,34 @@ def test_registration_series_today(tmp_path, monkeypatch):
     reg = _registration_series(30)
     assert reg["series"][-1]["count"] == 1
     assert reg["newInWindow"] == 1 and reg["peak"] == 1
+
+
+def test_username_path_param_cannot_escape_users_dir(env):
+    """{user} 来自 URL 路径, 编码后的 .. 不能越出 users/ 改写管理端数据。
+
+    Starlette 的 {user} 是 str 转换器: 实测 /projects/..%2Fp1/... 解码后 user="..",
+    早先 _user_root 直接 join, 读写的就成了 data_root 下的 projects.json。
+    """
+    client, tmp = env
+    _login(client, "boss")
+    # 管理端自己的 projects.json(不在 users/ 下), 穿越会改到它
+    root_store = tmp / "projects.json"
+    _write(
+        root_store,
+        {"projects": {"keep": {"id": "keep", "name": "根项目"}}, "conversations": {}},
+    )
+    before = root_store.read_text(encoding="utf-8")
+
+    for evil in ("..%2F", "%2E%2E%2F", "..%2F..%2F"):
+        r = client.delete(f"/api/admin/projects/{evil}keep")
+        assert r.status_code in (200, 404), r.text[:120]
+
+    assert root_store.read_text(encoding="utf-8") == before, (
+        "越界请求改写了管理端 projects.json"
+    )
+
+    # 合法账号名仍按原名映射(不能被"安全化"改址, 否则找不到既有数据)
+    from sigmaflow.server.science_admin_api import _user_root
+
+    assert _user_root("alice") == str(tmp / "users" / "alice")
+    assert _user_root("aGArxo_") == str(tmp / "users" / "aGArxo_")
