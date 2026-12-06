@@ -54,6 +54,13 @@ assert.equal(CS.state.settings.theme,'dark');
 assert.ok(CS.state.projects.some(p=>p.id==='alice-proj'));
 assert.equal(CS.navVirtualOn('cell'),false);
 assert.equal(JSON.parse(local.get('sigmaflow-science.workspace.v1.bob')).settings.navVirtual.cell,true);
+// 输入框"当前项目"取值: 已归档/已删除的项目不算(否则按钮会显示下拉里选不到的旧名字)
+CS.state.projects = [{id:'p-arch',name:'虚拟患者',archived:true},{id:'p-live',name:'在用项目',archived:false}];
+CS.state.projectId = 'p-arch'; assert.equal(CS.activeProject(), null);
+CS.state.projectId = 'p-live'; assert.equal(CS.activeProject().name, '在用项目');
+CS.state.projectId = 'p-gone'; assert.equal(CS.activeProject(), null);
+CS.state.projectId = null;     assert.equal(CS.activeProject(), null);
+console.log('PASS: active project ignores archived/deleted projects.');
 console.log('PASS: state saving, persistence opt-out, reset, and per-account isolation.');
 // 主题风格目录(core.js CS.themes)与 css/themes.css 一一对应: id 唯一、默认主题合法、
 // 非默认主题都有 :root[data-theme=<id>] 覆盖块(漏写会切成"默认风格但名字变了")

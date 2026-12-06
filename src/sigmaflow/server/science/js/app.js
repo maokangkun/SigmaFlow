@@ -52,7 +52,7 @@
       const needsSync = (!streaming && !refreshedRuns.has(id)) || (staleLocal && !streaming);
       if (CS.state.currentRunId !== id || needsSync) {
         CS.state.currentRunId = id;
-        if (run?.projectId) CS.state.projectId = run.projectId;
+        if (run?.projectId && CS.canTargetProject(run.projectId)) CS.state.projectId = run.projectId;
         if (needsSync) { refreshedRuns.add(id); loadRemoteConversation(id); }
       }
     }
@@ -1085,7 +1085,7 @@
         const oldIdx2 = CS.state.runs.findIndex(r => r.id === id);
         if (oldIdx2 >= 0) CS.state.runs[oldIdx2] = run;
         else CS.state.runs.push(run);
-        if (data.projectId) CS.state.projectId = data.projectId;
+        if (data.projectId && CS.canTargetProject(data.projectId)) CS.state.projectId = data.projectId;
         // 只换数据不拽视图: 加载期间用户可能已切到别的会话, 强制 navigate 会把
         // 用户硬拉回来(表现为"切换不过去/又被拽回"); currentRunId 只归 applyRoute 管
         CS.save();
@@ -1217,7 +1217,7 @@
           CS.state.runs[oldIdx] = run;
         }
         else CS.state.runs.push(run);
-        if (data.projectId) CS.state.projectId = data.projectId;
+        if (data.projectId && CS.canTargetProject(data.projectId)) CS.state.projectId = data.projectId;
         CS.save();   // 同上: 数据换新即可, 不导航不夺视图
         CS.render();
         if (first.length) CS.toast('已从服务端同步该会话内容。', 'info');
@@ -4476,7 +4476,10 @@ CS.liveBlocks = {
       // 新账号项目列表为空就保持空白, 不再预置/回填任何项目
       const data = await CS.api.modelCall('project.list', 'GET', '/projects');
       CS.state.projects = (data.projects || []).map(p => ({ ...p, created: p.createdAt ? new Date(p.createdAt).toISOString().slice(0, 10) : CS.today(), updated: p.updatedAt ? new Date(p.updatedAt).toISOString().slice(0, 10) : CS.today(), archived: !!p.archived }));
-      if (CS.state.projects.length && !CS.state.projects.some(p => p.id === CS.state.projectId)) CS.state.projectId = CS.state.projects[0].id;
+      // 只自动绑定"未归档"的项目: 服务端可能只剩已归档的内置环境项目,
+      // 以前会绑到 projects[0](已归档), 于是按钮显示一个下拉里选不到的名字。
+      const active = CS.state.projects.filter(p => !p.archived);
+      if (!active.some(p => p.id === CS.state.projectId)) CS.state.projectId = active.length ? active[0].id : null;
       CS.save(); CS.emit('render');
     } catch (error) { /* 服务器不可用时保持本地项目列表 */ }
   };

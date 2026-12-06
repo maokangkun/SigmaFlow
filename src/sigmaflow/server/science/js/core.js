@@ -671,6 +671,19 @@ CS.navVirtualOn = id => {
   if ((DEPLOY.hiddenNav || []).indexOf(id) >= 0) return false;
   return !!(CS.state.settings.navVirtual && CS.state.settings.navVirtual[id]);
 };
+// 能否把会话关联到该项目: 已归档的不行(归档 = 不再往里写), 未知项目放行
+// (项目列表可能还没拉回来, 不能因为"没查到"就丢掉会话的归属)。
+CS.canTargetProject = id => {
+  const p = ((CS.state || {}).projects || []).find(x => x.id === id);
+  return !p || !p.archived;
+};
+// 当前关联项目: 已归档或已删除的不算。否则输入框会显示一个下拉里根本选不到的
+// 项目名(实测: 只剩已归档的内置环境项目时, 按钮显示"虚拟患者", 列表却是空的)。
+CS.activeProject = () => {
+  const st = CS.state || {};
+  if (!st.projectId) return null;
+  return (st.projects || []).find(p => p.id === st.projectId && !p.archived) || null;
+};
 CS.defaults = () => ({
     // 新账号不预置任何项目: 首次进入就是空白, 由用户自建。
     // (演示项目仍在 CS.data.projects 里作为演示模板, 但不再写进新账号的默认状态)
