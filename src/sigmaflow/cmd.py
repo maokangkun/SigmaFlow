@@ -56,6 +56,12 @@ def setup_args():
     serve_parser = subparsers.add_parser("serve", help="Server mode (website & API)")
     serve_parser.add_argument("--port", type=int, help="specify the server port")
     serve_parser.add_argument(
+        "--config",
+        type=str,
+        default=None,
+        help="部署配置文件(JSON): 品牌标题/开放页面/默认值/系统提示词; 不指定则用内置默认",
+    )
+    serve_parser.add_argument(
         "--reload",
         action="store_true",
         default=False,
@@ -172,6 +178,11 @@ def build_server(args=None):
         data = json.loads(os.getenv("SIGMAFLOW_CMD_ARGS", "{}"))
     except Exception:
         data = {}
+    # 部署配置要在任何 API 构造之前装载: 提示词/标题/前缀在初始化时就被读取
+    from .server import science_deployment
+
+    _cfg = getattr(args, "config", None) or data.get("config")
+    science_deployment.load(_cfg)
 
     if args is None:
 
@@ -180,7 +191,7 @@ def build_server(args=None):
 
         args = Dummy()
 
-    for key in ["mode", "llm", "rag", "pipeline_dir", "prompt"]:
+    for key in ["mode", "llm", "rag", "pipeline_dir", "prompt", "config"]:
         if not hasattr(args, key):
             setattr(args, key, data.get(key))
     # serve 是常驻 API 服务: /api/run 走 async 引擎, 管线缺省必须建成 async 模式,
@@ -233,6 +244,9 @@ def main():
             import uvicorn
 
             port = args.port or int(os.getenv("PORT", 8000))
+            # reload 模式下 build_server 由 uvicorn 另外导入, 只能经环境变量传配置
+            if getattr(args, "config", None):
+                os.environ["SIGMAFLOW_DEPLOYMENT"] = str(args.config)
             reload_dirs = [str(Path(__file__).resolve().parents[1])]
             uvicorn.run(
                 "sigmaflow.cmd:build_server" if args.reload else build_server(args),

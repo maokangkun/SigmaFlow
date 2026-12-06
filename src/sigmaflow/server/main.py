@@ -231,6 +231,38 @@ class PipelineServer:
                 name="SigmaFlow Workspace",
             )
 
+        # 部署配置注入: dist 是共享产物(同一份要同时服务不同部署), 不能编进构建产物,
+        # 所以在返回 index.html 时才拼上本进程的配置(标题/默认主题/隐藏页面/功能开关)。
+        from .science_deployment import current as _deploy_cfg
+
+        async def _science_index():
+            import json as _json
+
+            from fastapi import HTTPException as _HE
+            from fastapi.responses import HTMLResponse
+
+            try:
+                html = (sci_root / "index.html").read_text(encoding="utf-8")
+            except OSError:
+                raise _HE(status_code=404, detail="science dist not built")
+            cfg = _deploy_cfg().public()
+            inject = (
+                "<script>window.__DEPLOY="
+                + _json.dumps(cfg, ensure_ascii=False)
+                + ";window.__API_BASE="
+                + _json.dumps(cfg.get("apiBase") or "", ensure_ascii=False)
+                + ";</script>"
+            )
+            import re as _re
+
+            html = _re.sub(r'<title>.*?</title>', '<title>' + _re.sub(r'[<>]', '', cfg['title']) + '</title>', html, count=1, flags=_re.S)
+            html = html.replace('</head>', inject + '</head>', 1)
+            return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
+
+        if sci_root.exists():
+            for _p in ("/science", "/science/", "/science/index.html"):
+                self.app.add_api_route(_p, _science_index, methods=["GET"])
+
         # Science workspace
         if sci_root.exists():
             self.app.mount(

@@ -9,6 +9,8 @@
   CS._authGuard = setTimeout(() => { if (CS._authPending) { CS._authPending = false; CS.render(); } }, 2500);
   // 主题风格在首帧之前就挂到 <html> 上: 暗色等主题若等到首次渲染再切, 会先闪一下默认风格
   document.documentElement.dataset.theme = CS.themeId();
+  // 首帧就把标题换成品牌名: 只在 hashchange 里写的话, 刚打开页面会一直显示静态 title
+  if (typeof document !== 'undefined') document.title = CS.brand + ' · 科研工作空间';
   if (CS.dotGlow) CS.dotGlow.sync(); // 点阵光斑: 主题/动效变更后重新对表(home 的端砚纸面效果)
   const e = CS.escape, i = CS.icon, H = CS.viewHelpers;
   const coreRoutes = Object.keys(CS.views).filter(x => !['sidebar','topbar','composer','inspector','scatterPanel','reportDocument','sequenceTool'].includes(x));
@@ -1010,7 +1012,7 @@
   window.addEventListener('hashchange', () => {
     CS.ui.route = applyRoute(); CS.ui.mobileSidebar = false; CS.closeModal(); if (CS.ui.route === 'workflows') CS.loadFlows?.(); CS.render(); window.scrollTo(0, 0);
     if (CS.ui.route === 'admin') CS.admin.load();
-    document.title = 'SigmaFlow Science · ' + ({ home: '科研工作空间', chat: 'Agent 对话', trace: '会话 Trace', tracing: '执行追踪', data: '数据集', projects: '项目', workflows: '工作流', results: '分析结果', literature: '文献', tools: '生物工具', tasks: '任务队列', settings: '设置', help: '帮助', admin: '管理后台', patient: '虚拟患者', plague: '虚拟疫情', flow: '流程编辑' }[CS.ui.route] || '工作空间');
+    document.title = CS.brand + ' · ' + ({ home: '科研工作空间', chat: 'Agent 对话', trace: '会话 Trace', tracing: '执行追踪', data: '数据集', projects: '项目', workflows: '工作流', results: '分析结果', literature: '文献', tools: '生物工具', tasks: '任务队列', settings: '设置', help: '帮助', admin: '管理后台', patient: '虚拟患者', plague: '虚拟疫情', flow: '流程编辑' }[CS.ui.route] || '工作空间');
   });
 
   // WS 断线自动重连成功后: 拉取受影响会话的最新存档(静默换新),
@@ -2793,7 +2795,10 @@ CS.liveBlocks = {
       CS.render();
     },
     'fs-open': (id, el) => { const path = el?.dataset?.path || id; if (path) CS.agent.previewFsFile(path); },
-    'fs-term': () => { CS.ui.terminal.open = !CS.ui.terminal.open; CS.render(); },
+    'fs-term': () => {
+      if (!CS.feature('terminal')) { CS.toast('当前部署未开放终端。', 'error'); return; }
+      CS.ui.terminal.open = !CS.ui.terminal.open; CS.render();
+    },
     'term-close': () => { CS.ui.terminal.open = false; CS.render(); },
     'term-clear': () => { CS.agent.pty?.clear(); },
     'fs-upload': () => { document.getElementById('fs-upload-input')?.click(); },
@@ -4685,7 +4690,9 @@ CS.liveBlocks = {
     if (ssoWelcome && me && me.user && me.user.name) CS.toast(ssoWelcome);
     CS.agent.loadModels();
     // 管理员身份探一次: 决定侧栏是否出现入口; 在 #/admin 时直接拉数据
-    CS.admin.probe().then(ok => { CS.render(); if (ok && CS.ui.route === 'admin') CS.admin.load(); });
+    if (CS.feature('admin')) {
+      CS.admin.probe().then(ok => { CS.render(); if (ok && CS.ui.route === 'admin') CS.admin.load(); });
+    } else { CS.ui.isAdmin = false; }
     CS.agent.loadProjects().then(() => CS.agent.loadConversations());
   });
   if(CS.storageUnavailable)CS.toast('浏览器存储不可用，当前仅在内存运行。','error');

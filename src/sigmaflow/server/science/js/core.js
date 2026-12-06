@@ -7,6 +7,18 @@
   if (typeof history !== 'undefined' && 'scrollRestoration' in history) history.scrollRestoration = 'manual';
   if (typeof window !== 'undefined' && window.scrollTo) window.scrollTo(0, 0);
   const key = 'sigmaflow-science.workspace.v1';
+  // 部署配置(服务端注入 window.__DEPLOY): 标题/主题/隐藏页面/功能开关。
+  // 未注入时一切保持原样(即 SigmaFlow Science 默认)。
+  const DEPLOY = (typeof window !== 'undefined' && window.__DEPLOY) || {};
+  CS.deploy = DEPLOY;
+  CS.brand = DEPLOY.title || 'SigmaFlow Science';
+  CS.brandShort = DEPLOY.short || CS.brand;
+  CS.feature = name => !(DEPLOY.features && DEPLOY.features[name] === false);
+  // 部署在子路径下被反代剥掉前缀时(/pathoseer/api -> /api), 浏览器地址栏仍在 /pathoseer/science/, 相对资源会错;
+  // 这里把这种形态重定向到带尾斜杠的地址。
+  if (typeof location !== 'undefined' && /\/science$/.test(location.pathname) && !/{/.test(location.pathname)) {
+    try { location.replace(location.pathname + '/' + location.hash); return; } catch (e) {}
+  }
   // 本地缓存按账号隔离: 每个账号一个桶(key.<slug>), 而 key 本身只存
   // "上一位使用者"的指针。否则同一浏览器换账号会继承上一位用户的设置、
   // 侧栏开关与项目缓存(实测过项目串号)。身份确认前只读指针桶、不写盘。
@@ -616,13 +628,17 @@ CS.virtualNav = [
   ['fly', '虚拟果蝇'],
 ];
 // 某一项当前是否显示: settings.navVirtual 是 { id: true/false } 的稀疏表, 缺省即关闭
-CS.navVirtualOn = id => !!(CS.state.settings.navVirtual && CS.state.settings.navVirtual[id]);
+CS.navVirtualOn = id => {
+  // 部署配置里 hiddenNav 的页面一律不可见、不可访, 与用户自己关掉的效果一致
+  if ((DEPLOY.hiddenNav || []).indexOf(id) >= 0) return false;
+  return !!(CS.state.settings.navVirtual && CS.state.settings.navVirtual[id]);
+};
 CS.defaults = () => ({
     // 新账号不预置任何项目: 首次进入就是空白, 由用户自建。
     // (演示项目仍在 CS.data.projects 里作为演示模板, 但不再写进新账号的默认状态)
     version: 1, projects: [], datasets: clone(CS.data.datasets), runs: [],
     bookmarks: [], notes: {}, projectId: null, currentRunId: null,
-    settings: { persist: true, contrast: false, reducedMotion: false, theme: 'neumorph', mode: 'local', endpoint: '/sigmaflow/api', inspector: true, model: 'openrouter/free', modelId: null, apiKey: '', lastTest: null, notifySound: true, soundVolume: 1, enterSend: true, autoScroll: true, toolGroupsOpen: {}, uiScale: 100, terminalTheme: 'monokai', navVirtual: {} },
+    settings: { persist: true, contrast: false, reducedMotion: !!((DEPLOY.defaults || {}).reducedMotion), theme: ((DEPLOY.defaults || {}).theme) || 'neumorph', mode: 'local', endpoint: (typeof window !== 'undefined' && window.__API_BASE) || '/sigmaflow/api', inspector: true, model: 'openrouter/free', modelId: null, apiKey: '', lastTest: null, notifySound: true, soundVolume: 1, enterSend: true, autoScroll: true, toolGroupsOpen: {}, uiScale: 100, terminalTheme: 'monokai', navVirtual: {} },
     cacheUser: '',
     username: '',
     me: null
