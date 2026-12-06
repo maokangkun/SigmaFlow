@@ -16,7 +16,7 @@ from typing import Any, Dict
 
 
 from .science_common import (
-    _SESSION_COOKIE,
+    _SESSION_COOKIE,  # noqa: F401 —— 再导出: 调用方与测试从本模块取会话 cookie 名
     _session_cookie_name,
     _SESSION_TTL,
     _current_user,

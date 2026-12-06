@@ -32,7 +32,7 @@ from starlette.concurrency import iterate_in_threadpool
 from pydantic import BaseModel, Field
 from .science_common import (
     _CURRENT_USER,
-    _SESSION_COOKIE,
+    _SESSION_COOKIE,  # noqa: F401 —— 再导出: 测试与本模块内路由注册按此名取 cookie
     _session_cookie_name,
     _SESSION_TTL,
     _clip,

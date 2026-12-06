@@ -262,7 +262,6 @@ class PipelineServer:
             # 对外根路径就是 science 应用：直接渲染入口，不再跳转。
             # dist 里的资源是相对路径(a/xxx.js、vendor/...、cell/...)，
             # 根路径下会解析成 /…/a/xxx.js，所以这些子树也要在根上可用。
-            from fastapi.staticfiles import StaticFiles as _SF
 
             import functools
             from fastapi.responses import FileResponse as _FR
