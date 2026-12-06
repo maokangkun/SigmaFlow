@@ -123,6 +123,7 @@ from .science_fs import (
     _fs_tree_payload,
     _fs_upload_payload,
     _pty_key_of,
+    scoped_project,
 )
 
 
@@ -1473,11 +1474,18 @@ class ScienceAPI:
         cached = self._store_cache.get(key)
         if cached is None:
             storage_dir = _user_data_dir(user)
-            cached = (
-                ScienceModelStore(storage_dir=storage_dir)
-                if kind == "m"
-                else ScienceProjectStore(storage_dir=storage_dir)
-            )
+            if kind == "m":
+                cached = ScienceModelStore(storage_dir=storage_dir)
+            else:
+                from .science_deployment import current as _deploy
+                from .science_deployment import resolve_user_dir as _resolve_user_dir
+
+                home_root = _deploy().public_home
+                cached = ScienceProjectStore(
+                    storage_dir=storage_dir,
+                    home_root=home_root,
+                    user_dir=_resolve_user_dir(home_root, user) if home_root else None,
+                )
             self._store_cache[key] = cached
         return cached
 
@@ -2475,20 +2483,27 @@ class ScienceAPI:
         async def fs_tree(request: Request, projectId: str = "", path: str = ""):
             """项目目录一层列表 + git 状态(供侧栏文件浏览器懒加载)。"""
             _check_origin(request)
-            project = self.project_store.projects.get(projectId or "")
+            project = scoped_project(
+                self.project_store.projects.get(projectId or ""), _current_user()
+            )
             return await asyncio.to_thread(_fs_tree_payload, project, path or "")
 
         @router.get("/fs/file")
         async def fs_file(request: Request, projectId: str = "", path: str = ""):
             _check_origin(request)
-            project = self.project_store.projects.get(projectId or "")
+            project = scoped_project(
+                self.project_store.projects.get(projectId or ""), _current_user()
+            )
             return await asyncio.to_thread(_fs_file_payload, project, path or "")
 
         @router.post("/fs/exec")
         async def fs_exec(payload: _FsExecIn, request: Request):
             """在项目目录执行一条 shell 命令(非交互, 逐条提交)。"""
             _check_origin(request)
-            project = self.project_store.projects.get(payload.projectId or "")
+            project = scoped_project(
+                self.project_store.projects.get(payload.projectId or ""),
+                _current_user(),
+            )
             return await asyncio.to_thread(
                 _fs_exec_payload, project, payload.cmd, payload.cwd
             )
@@ -2630,7 +2645,10 @@ class ScienceAPI:
             未关联项目时落到用户级暂存目录(science/uploads), 返回绝对路径。
             """
             _check_origin(request)
-            project = self.project_store.projects.get(payload.projectId or "")
+            project = scoped_project(
+                self.project_store.projects.get(payload.projectId or ""),
+                _current_user(),
+            )
             if project is None and payload.projectId:
                 raise HTTPException(status_code=404, detail="项目不存在")
             return await asyncio.to_thread(
@@ -2641,7 +2659,10 @@ class ScienceAPI:
         async def fs_op(payload: _FsOpIn, request: Request):
             """文件浏览器右键菜单操作(规定动作白名单, 不开放任意 shell)。"""
             _check_origin(request)
-            project = self.project_store.projects.get(payload.projectId or "")
+            project = scoped_project(
+                self.project_store.projects.get(payload.projectId or ""),
+                _current_user(),
+            )
             return await asyncio.to_thread(
                 _fs_op_payload,
                 project,
@@ -2686,12 +2707,23 @@ class ScienceAPI:
         @router.get("/fs/dirs")
         async def list_dirs(request: Request, path: str = ""):
             _check_origin(request)
+            from .science_deployment import current as _deploy
+            from .science_deployment import resolve_user_dir as _resolve_user_dir
+
+            home_root = _deploy().public_home
             root = os.environ.get("SIGMAFLOW_PROJECTS_DIR") or os.path.expanduser("~")
+            if home_root:
+                # 对外部署: 项目目录不可选, 浏览接口也只暴露当前用户的个人目录
+                root = _resolve_user_dir(home_root, _current_user())
             base = (
                 os.path.realpath(os.path.expanduser(path))
                 if path
                 else os.path.realpath(root)
             )
+            if home_root:
+                base_root = os.path.realpath(root)
+                if base != base_root and not base.startswith(base_root + os.sep):
+                    base = base_root
             dirs, error = [], ""
             try:
                 for entry in os.scandir(base):
@@ -2714,12 +2746,24 @@ class ScienceAPI:
             """项目目录浏览弹层里的「新建文件夹」: 浏览可达的任意目录下均可创建,
             名字仍做单段校验(禁止分隔符与点项), 目标父目录必须真实存在."""
             _check_origin(request)
+            from .science_deployment import current as _deploy
+            from .science_deployment import resolve_user_dir as _resolve_user_dir
+
+            home_root = _deploy().public_home
             root = os.environ.get("SIGMAFLOW_PROJECTS_DIR") or os.path.expanduser("~")
+            if home_root:
+                root = _resolve_user_dir(home_root, _current_user())
             base = (
                 os.path.realpath(os.path.expanduser(payload.path))
                 if payload.path
                 else os.path.realpath(root)
             )
+            if home_root:
+                base_root = os.path.realpath(root)
+                if base != base_root and not base.startswith(base_root + os.sep):
+                    raise HTTPException(
+                        status_code=403, detail="只能在自己的个人目录下创建文件夹"
+                    )
             if not os.path.isdir(base):
                 raise HTTPException(status_code=400, detail="目标目录不存在或不可访问")
             name = _clip(payload.name, 120).strip().strip("/")
@@ -2784,6 +2828,7 @@ class ScienceAPI:
             workdir = self.project_store.projects.get(effective_pid or "", {}).get(
                 "dir"
             )
+            workdir = self._scoped_workdir(workdir)
             try:
                 stats: dict = {}
                 content, _info = await asyncio.to_thread(
@@ -3732,6 +3777,25 @@ class ScienceAPI:
     # 两个环境的传输完全一致, 区别只在工具清单/提示词/侧栏项目与文案, 因此路由
     # 写一份、按 EnvSpec 参数化注册。页面是环境宿主: 注册会话 → 长轮询领调用 →
     # 在实时引擎上执行 → 回传结果; 智能体侧只看到 MCP 工具调用与结果。
+    def _scoped_workdir(self, workdir: Optional[str]) -> Optional[str]:
+        """把会话工作目录夹进当前用户的个人目录(仅对外部署配置了 files.publicHome 时)。
+
+        项目之外的会话以前回落到进程 cwd(仓库目录), 对外部署里那是越界的;
+        配置了个人目录后, 这类会话直接以个人目录为工作目录 —— 系统提示词里的
+        workdir 也随之落在个人目录内。
+        """
+        from .science_deployment import current as _deploy
+        from .science_deployment import resolve_user_dir as _resolve_user_dir
+
+        home_root = _deploy().public_home
+        if not home_root:
+            return workdir
+        user_root = os.path.realpath(_resolve_user_dir(home_root, _current_user()))
+        target = os.path.realpath(workdir) if workdir else user_root
+        if target != user_root and not target.startswith(user_root + os.sep):
+            return user_root
+        return target
+
     def _ensure_env_project(
         self, project_id: str, name: str, description: str, tags: list, icon: str
     ) -> str:
@@ -4695,6 +4759,7 @@ class ScienceAPI:
                     chat_workdir = self.project_store.projects.get(
                         effective_pid or "", {}
                     ).get("dir")
+                    chat_workdir = self._scoped_workdir(chat_workdir)
                     # 同一 requestId 重发前先复位停止标记
                     chat_stops[request_id] = False
                     # user 消息发送即落库: 此前只有 done 时前端才整表归档,
@@ -5480,7 +5545,16 @@ class ScienceProjectStore:
     conversations, unassigned.
     """
 
-    def __init__(self, storage_dir: Optional[str] = None):
+    def __init__(
+        self,
+        storage_dir: Optional[str] = None,
+        home_root: Optional[str] = None,
+        user_dir: Optional[str] = None,
+    ):
+        # 对外部署(files.publicHome): 项目目录不再由用户挑选, 一律在个人目录下
+        # 按项目名建同名文件夹; user_dir 由调用方按当前用户解析好后传入。
+        self.home_root = home_root or None
+        self.user_dir = user_dir or None
         if storage_dir is None:
             storage_dir = os.environ.get("SIGMAFLOW_SCIENCE_DIR") or os.path.join(
                 os.path.expanduser("~"), ".sigmaflow", "science"
@@ -5623,12 +5697,28 @@ class ScienceProjectStore:
         project["icon"] = _clip(payload.icon or "folder", 50)
         project["remote"] = _clip(payload.remote, 500) if payload.remote else None
         project["dir"] = _clip(payload.dir, 500) if payload.dir else None
+        if self.home_root:
+            # 个人目录模式: 目录不由客户端决定, 一律 <个人目录>/<项目名>。
+            # 首次创建时定下, 之后改名不搬目录 —— 已归档对话里的相对路径要一直有效。
+            project["dir"] = project.get("dir") or self._auto_project_dir(name)
+            real = os.path.realpath(project["dir"]) if project["dir"] else ""
+            scope = os.path.realpath(self.user_dir or "")
+            if not real or (real != scope and not real.startswith(scope + os.sep)):
+                project["dir"] = self._auto_project_dir(name)
         self._ensure_project_dir(project["dir"])
         if payload.archived is not None:
             project["archived"] = bool(payload.archived)
         project["updatedAt"] = now
         self._save()
         return self._public_project(project)
+
+    def _auto_project_dir(self, name: str) -> Optional[str]:
+        """个人目录模式下的项目目录: <userDir>/<项目名>。"""
+        if not (self.home_root and self.user_dir):
+            return None
+        from .science_deployment import safe_project_name
+
+        return os.path.join(self.user_dir, safe_project_name(name))
 
     def _ensure_project_dir(self, dirpath) -> None:
         """Create the project folder when saving, so terminal and fs open work."""

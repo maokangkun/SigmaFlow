@@ -13,8 +13,13 @@
                   "enabledRoutes": ["home","chat",...], "admin": false},
       "features": {"terminal": false, "fileUpload": true},
       "systemPrompt": {"firstLine": "You are a pathogen expert.",
-                       "prompt": "<完整系统提示词, 优先于 firstLine>"}
+                       "prompt": "<完整系统提示词, 优先于 firstLine>"},
+      "files":   {"publicHome": "/srv/pathoseer-home"}
     }
+
+``files`` 面向对外部署: 指定后每个用户只能看到自己的个人目录
+``<publicHome>/<user>`` —— 项目默认在里面建同名文件夹(目录选项不再提供),
+非项目会话的工作目录也限制在该个人目录内。不配置时行为不变(仍可在 ~ 下选目录)。
 
 设计取舍: 只做"收窄"不做"新增" —— 配置能关掉功能和页面、改文案与默认值,
 但不会凭空造出新页面。未知字段直接忽略, 拼错的开关不会把服务弄坏。
@@ -96,6 +101,16 @@ class Deployment:
     def serve_science_at_root(self) -> bool:
         return bool((self.raw.get("pages") or {}).get("serveEntryAtRoot"))
 
+    # ---- 文件边界(对外部署): 每个用户只能在自己的个人目录里建项目/跑会话。
+    # 不配置时返回 None, 一切沿用历史行为(可在 ~ 下自由选目录)。
+    @property
+    def public_home(self) -> Optional[str]:
+        """个人目录的公共根(绝对路径); 未配置时 None。"""
+        raw = str((self.raw.get("files") or {}).get("publicHome") or "").strip()
+        if not raw or not os.path.isabs(raw):
+            return None
+        return raw.rstrip("/") or None
+
     # ---- 默认值
     def defaults(self) -> Dict[str, Any]:
         src = self.raw.get("defaults") or {}
@@ -151,6 +166,8 @@ class Deployment:
             "configured": bool(self.path),
             "path": self.path,
             "error": self.error,
+            # 对外部署的文件边界: 前端据此隐藏"项目目录"选择、只显示个人目录内的默认路径
+            "files": {"publicHome": self.public_home},
         }
 
 
@@ -170,6 +187,39 @@ def current() -> Deployment:
     if _DEPLOY is None:
         _DEPLOY = load()
     return _DEPLOY
+
+
+def _safe_segment(name: str, limit: int = 64, keep_dots: bool = False) -> str:
+    """把任意用户输入变成单段安全目录名: 去分隔符/控制字符, 不以点开头。"""
+    text = str(name or "").strip()
+    # 分隔符与空白一并压成下划线(中文等非 ASCII 字符保留); 首尾的点/下划线去掉,
+    # 既避免 "../" 形态, 也避免生成 ".hidden" 这类隐藏目录。
+    clean = "".join("_" if ch in "/\\" else ch for ch in text if ch.isprintable())
+    clean = re.sub(r"[\s_]+", "_", clean)
+    clean = clean.strip("._")
+    return clean[:limit]
+
+
+def resolve_user_dir(public_home: str, user: str) -> str:
+    """<publicHome>/<user> 的真实路径(无则按需创建)。
+
+    只做一级: 用户名字段来自登录名, 仍做一次安全化, 防止越界到 publicHome 之外。
+    """
+    seg = _safe_segment(user, 64) or "user"
+    path = os.path.realpath(os.path.join(public_home, seg))
+    root = os.path.realpath(public_home)
+    if path != root and not path.startswith(root + os.sep):
+        path = os.path.join(root, seg)
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError:
+        pass
+    return path
+
+
+def safe_project_name(name: str) -> str:
+    """项目名 -> 同名文件夹名。"""
+    return _safe_segment(name, 60, keep_dots=True) or "project"
 
 
 def apply_first_line(text: str, first_line: str) -> str:

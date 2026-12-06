@@ -349,6 +349,35 @@ def _fs_exec_payload(project, cmd: str, cwd: str) -> dict:
     }
 
 
+def scoped_project(project: dict, user: str) -> dict:
+    """对外部署(files.publicHome)下把项目目录夹在该用户的个人目录内。
+
+    目录由服务端按项目名生成, 但历史数据与配置改动可能留下越界路径 ——
+    文件树/终端/上传/右键操作都从这唯一入口取项目, 一处收敛即可。
+    未配置个人目录时原样返回, 行为不变。
+    """
+    if not isinstance(project, dict):
+        return project
+    try:
+        from .science_deployment import current as _deploy
+        from .science_deployment import resolve_user_dir as _resolve_user_dir
+    except Exception:
+        return project
+    home_root = _deploy().public_home
+    if not home_root:
+        return project
+    user_root = os.path.realpath(_resolve_user_dir(home_root, user))
+    dirpath = str(project.get("dir") or "")
+    real = os.path.realpath(dirpath) if dirpath else ""
+    in_scope = real == user_root or real.startswith(user_root + os.sep)
+    if in_scope and (real == user_root or os.path.isdir(real)):
+        return project
+    # 越界或缺失: 落到个人目录本身(不静默新建目录, 避免用猜的名字落盘)
+    cloned = dict(project)
+    cloned["dir"] = user_root
+    return cloned
+
+
 def _fs_upload_staging_dir() -> str:
     """Staging dir for uploads sent without a project association.
 

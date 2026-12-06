@@ -2465,7 +2465,7 @@ CS.liveBlocks = {
       footer = `${H.btn(isTools ? 'open-tool-settings' : 'open-skill-settings','打开设置','settings','flat')}${H.btn('close-modal','关闭','','flat')}`;
     } else if (modal.type === 'project') {
       const p = modal.project || {}; title = p.id ? '编辑研究项目' : '新的研究，从这里开始';
-      body = `<form id="project-form" data-form="project"><div class="field"><label for="project-name">项目名称</label><input id="project-name" name="name" value="${e(p.name || '')}" placeholder="例如 immune_cell_atlas" maxlength="60" required autocomplete="off"></div><div class="field"><label for="project-dir">项目目录</label><div class="dir-row"><input id="project-dir" value="${e(CS.ui.modal.pickedDir || p.dir || '')}" placeholder="选择文件夹，或输入名称后使用默认路径" readonly autocomplete="off"><button type="button" class="btn small-btn" data-action="browse-dir">浏览</button></div><div id="dir-listing"></div><span class="hint">选择文件夹后以其名称作为项目名；只填名称时使用默认路径下的同名文件夹。</span></div><div class="field"><label for="project-description">项目描述</label><textarea id="project-description" name="description" placeholder="这个项目希望回答什么问题？" rows="3" maxlength="240">${e(p.description || '')}</textarea></div><div class="field"><label for="project-tags">标签</label><input id="project-tags" name="tags" value="${e((p.tags || []).join(', '))}" placeholder="单细胞, 文献, 方法" maxlength="100"><span class="hint">用英文或中文逗号分隔，最多 5 个标签。</span></div></form>`;
+      body = `<form id="project-form" data-form="project"><div class="field"><label for="project-name">项目名称</label><input id="project-name" name="name" value="${e(p.name || '')}" placeholder="例如 immune_cell_atlas" maxlength="60" required autocomplete="off"></div>${CS.state.projectsRoot ? `<div class="field"><label for="project-dir">项目目录</label><div class="dir-row"><input id="project-dir" value="${e(CS.ui.modal.pickedDir || p.dir || '')}" placeholder="选择文件夹，或输入名称后使用默认路径" readonly autocomplete="off"><button type="button" class="btn small-btn" data-action="browse-dir">浏览</button></div><div id="dir-listing"></div><span class="hint">选择文件夹后以其名称作为项目名；只填名称时使用默认路径下的同名文件夹。</span></div>` : `<div class="field"><label>项目目录</label><p class="small muted">${e((CS.ui.projectsRootHint || '个人目录') + ' / ' + (p.dir ? p.dir.split('/').pop() : '项目名'))}</p><span class="hint">项目文件夹按项目名称自动创建在你的个人目录下，不支持选择其他位置。</span></div>`}<div class="field"><label for="project-description">项目描述</label><textarea id="project-description" name="description" placeholder="这个项目希望回答什么问题？" rows="3" maxlength="240">${e(p.description || '')}</textarea></div><div class="field"><label for="project-tags">标签</label><input id="project-tags" name="tags" value="${e((p.tags || []).join(', '))}" placeholder="单细胞, 文献, 方法" maxlength="100"><span class="hint">用英文或中文逗号分隔，最多 5 个标签。</span></div></form>`;
       footer = `${p.id ? H.btn('archive-project',p.archived ? '恢复项目' : '归档项目','folder','flat',`data-id="${e(p.id)}"`) : ''}${H.btn('close-modal','取消','','flat')}<button class="btn primary" type="submit" form="project-form">${i('check','',15)} 保存项目</button>`;
     } else if (modal.type === 'remote-project') {
       title = '连接远程项目';
@@ -3847,11 +3847,15 @@ CS.liveBlocks = {
     },
     'go-home': () => CS.navigate('home'), 'go-data': () => CS.navigate('data'), 'go-workflows': () => CS.navigate('workflows'),
     'new-project': async () => {
-      CS.showModal('project');
-      if (!CS.ui.projectsRoot) {
+      // 对外部署(配置了 files.publicHome)下目录不可选: 不拉目录根, 弹窗里只显示
+      // "个人目录/<项目名>" 的说明
+      const scoped = CS.deploy && CS.deploy.files && CS.deploy.files.publicHome;
+      if (!scoped && !CS.ui.projectsRoot) {
         try { CS.ui.projectsRoot = (await CS.api.request('/fs/dirs')).root; }
         catch { /* 接口不可达时保存时按名称推断 */ }
       }
+      CS.ui.projectsRootHint = scoped ? '个人目录' : '';
+      CS.showModal('project');
       // dir 字段保持空, 占位提示"选择文件夹, 或留空使用默认路径下的同名文件夹"
       const dirEl = document.getElementById('project-dir');
       if (dirEl) dirEl.value = '';
@@ -4293,15 +4297,17 @@ CS.liveBlocks = {
       const name=document.getElementById('project-name').value.trim(); const description=document.getElementById('project-description').value.trim(); const tags=document.getElementById('project-tags').value.split(/[,，]/).map(t=>t.trim()).filter(Boolean).slice(0,5);
       const id=CS.ui.modal.project?.id;
       if(!name) {CS.toast('项目名称不能为空。','error');return;}
-      // 目录优先级: 用户显式选择 > 默认根 + 项目名; 编辑既有项目时保留旧 dir
-      let dir=CS.ui.modal.pickedDir || CS.ui.projectsRoot+'/'+name;
-      if(id) dir = CS.ui.modal.pickedDir || CS.state.projects.find(p=>p.id===id)?.dir || dir;
+      // 目录优先级: 用户显式选择 > 默认根 + 项目名; 编辑既有项目时保留旧 dir。
+      // 对外部署(有个人目录)时目录由服务端按名字生成, 前端不传 dir。
+      const _scoped = !CS.state.projectsRoot;
+      let dir = _scoped ? '' : (CS.ui.modal.pickedDir || CS.ui.projectsRoot + '/' + name);
+      if (id && !_scoped) dir = CS.ui.modal.pickedDir || CS.state.projects.find(p=>p.id===id)?.dir || dir;
       if(CS.state.projects.some(p=>p.name.toLowerCase()===name.toLowerCase() && p.id!==id)) {CS.toast('已有同名项目，请换一个名称。','error');return;}
       if(id) Object.assign(CS.state.projects.find(p=>p.id===id),{name,description,tags,dir,updated:CS.today()});
       else { const project={id:CS.uid('pr'),name,description,tags,dir,icon:'folder',created:CS.today(),updated:CS.today(),archived:false};CS.state.projects.unshift(project);CS.state.projectId=project.id; }
       CS.save();CS.closeModal();CS.navigate('projects');CS.toast('项目已保存。');
       const saved=CS.state.projects.find(p=>p.id===id) || (id ? null : CS.state.projects[0]);
-      CS.api.modelCall('project.save','POST','/projects',{id:saved.id,name:saved.name,description:saved.description||'',tags:saved.tags||[],icon:saved.icon||'folder',dir:saved.dir||''}).catch(()=>{});
+      CS.api.modelCall('project.save','POST','/projects',{id:saved.id,name:saved.name,description:saved.description||'',tags:saved.tags||[],icon:saved.icon||'folder',dir:_scoped?'':(saved.dir||'')}).catch(()=>{});
     } else if(type==='remote-project') {
       const name=document.getElementById('remote-project-name').value.trim(); const address=document.getElementById('remote-project-address').value.trim();
       if(!name) {CS.toast('项目名称不能为空。','error');return;}

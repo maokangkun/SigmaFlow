@@ -107,3 +107,43 @@ def test_render_js_is_valid_assignment(tmp_path):
     assert js.startswith("window.__DEPLOY")
     payload = json.loads(js.split("=", 1)[1].strip().rstrip(";"))
     assert payload["title"] == "PathoSeer Agent"
+
+
+# ---------------------------------------------------------------- 个人目录(对外部署)
+
+
+def test_public_home_off_by_default(tmp_path, monkeypatch):
+    monkeypatch.delenv("SIGMAFLOW_DEPLOYMENT", raising=False)
+    d = dep.load(None)
+    assert d.public_home is None
+    assert d.public()["files"] == {"publicHome": None}
+
+
+def test_public_home_requires_absolute_path(tmp_path, monkeypatch):
+    monkeypatch.delenv("SIGMAFLOW_DEPLOYMENT", raising=False)
+    d = dep.load(_cfg(tmp_path, {"files": {"publicHome": "relative/dir"}}))
+    assert d.public_home is None
+    d2 = dep.load(_cfg(tmp_path, {"files": {"publicHome": "/srv/users/"}}))
+    assert d2.public_home == "/srv/users"
+    assert d2.public()["files"] == {"publicHome": "/srv/users"}
+
+
+def test_resolve_user_dir_stays_under_public_home(tmp_path):
+    root = tmp_path / "home"
+    root.mkdir()
+    got = dep.resolve_user_dir(str(root), "alice")
+    assert got == str((root / "alice").resolve())
+    assert (root / "alice").is_dir()
+    # 用户名里的分隔符/点号不能越界
+    for bad in ("../etc", "a/b", "..", "", ".hidden"):
+        got = dep.resolve_user_dir(str(root), bad)
+        assert got.startswith(str(root.resolve()) + "/"), bad
+        assert ".." not in got.split("/")
+
+
+def test_safe_project_name():
+    assert dep.safe_project_name("my project") == "my_project"
+    assert dep.safe_project_name("../../etc/passwd") == "etc_passwd"
+    assert dep.safe_project_name("研究 一") == "研究_一"
+    assert dep.safe_project_name("") == "project"
+    assert "/" not in dep.safe_project_name("a/b")

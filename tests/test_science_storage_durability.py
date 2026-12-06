@@ -158,3 +158,29 @@ def test_conversation_replied_semantics():
         )
         is True
     )
+
+
+def test_project_dir_auto_created_in_personal_home(tmp_path):
+    """对外部署: 项目目录不由客户端指定, 一律建在个人目录下的同名文件夹。"""
+    from sigmaflow.server.science import ProjectIn, ScienceProjectStore
+
+    root = tmp_path / "public"
+    user_dir = root / "alice"
+    user_dir.mkdir(parents=True)
+    store = ScienceProjectStore(
+        storage_dir=str(tmp_path / "store"), home_root=str(root), user_dir=str(user_dir)
+    )
+    got = store.upsert_project(ProjectIn(name="研究 一"))
+    assert got["dir"] == str(user_dir / "研究_一")
+    assert (user_dir / "研究_一").is_dir()
+    # 客户端塞进来的越界 dir 不会被采用
+    got2 = store.upsert_project(ProjectIn(name="escape", dir="/etc"))
+    assert got2["dir"] == str(user_dir / "escape")
+
+
+def test_project_dir_unchanged_without_personal_home(tmp_path):
+    from sigmaflow.server.science import ProjectIn, ScienceProjectStore
+
+    store = ScienceProjectStore(storage_dir=str(tmp_path / "store"))
+    got = store.upsert_project(ProjectIn(name="plain"))
+    assert got["dir"] is None
