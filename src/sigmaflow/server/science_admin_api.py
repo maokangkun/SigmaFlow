@@ -195,6 +195,44 @@ def _day_key(ms: int) -> str:
     return time.strftime("%Y-%m-%d", time.localtime(ms / 1000))
 
 
+def _registration_series(days: int = 30) -> Dict[str, Any]:
+    """每日注册数(按本地日期), 兼给累计曲线。
+
+    users.json 里的 createdAt 是 "年-月-日T时:分:秒" 的本地时间字符串,
+    老账号可能缺失字段 —— 这种计入 unknown, 不伪造日期。
+    """
+    from datetime import date, timedelta
+
+    users = _load_users()
+    today = date.today()
+    buckets: Dict[str, int] = {}
+    for i in range(days - 1, -1, -1):
+        buckets[(today - timedelta(days=i)).isoformat()] = 0
+    unknown = 0
+    for entry in users.values():
+        raw = str((entry or {}).get("createdAt") or "")
+        key = raw[:10]
+        if len(key) == 10 and key[4] == "-" and key[7] == "-":
+            if key in buckets:
+                buckets[key] += 1
+            continue
+        unknown += 1
+    rows = [{"date": k, "count": v} for k, v in buckets.items()]
+    running = 0
+    for row in rows:
+        running += row["count"]
+        row["cumulative"] = running
+    peak = max((r["count"] for r in rows), default=0)
+    return {
+        "series": rows,
+        "total": len(users),
+        "newInWindow": sum(r["count"] for r in rows),
+        "unknown": unknown,
+        "peak": peak,
+        "peakDate": next((r["date"] for r in rows if r["count"] == peak and peak), ""),
+    }
+
+
 def _cost_summary(names: List[str]) -> Dict[str, Any]:
     # 跨用户的 Token 与费用汇总: 直接用 science 里的 _sigma_usage(与设置页用量卡片同源),
     # 避免两处口径不一致; 取不到时回退到本模块的计数。
@@ -335,7 +373,9 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
         top = sorted(rows, key=lambda r: r["tokens"], reverse=True)[:8]
         traffic = ACCESS.summary(30)
         cost = _cost_summary(names)
+        registrations = _registration_series(30)
         return {
+            "registrations": registrations,
             "cost": cost,
             "traffic": traffic,
             "totals": totals,

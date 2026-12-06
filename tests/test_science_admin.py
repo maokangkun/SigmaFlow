@@ -348,3 +348,54 @@ def test_admin_traffic_and_ops_endpoints(env):
     # 首页概览把访问统计一并带出
     o = client.get("/api/admin/overview").json()
     assert "traffic" in o
+
+
+# ---------------------------------------------------------------- 地理与注册曲线
+
+
+def test_geo_lookup_degrades_without_db(monkeypatch, tmp_path):
+    """没有 mmdb 时不报错, 只是查不到地理信息。"""
+    monkeypatch.setenv("SIGMAFLOW_SCIENCE_DIR", str(tmp_path))
+    monkeypatch.delenv("SIGMAFLOW_GEOIP_DB", raising=False)
+    from sigmaflow.server import science_metrics as m
+
+    m._GEO_READER = None
+    m._GEO_FAILED = False
+    m._GEO_CACHE.clear()
+    assert m.geo_lookup("8.8.8.8") == {}
+    assert m.geo_status()["available"] is False
+    # 内网/本机地址不去查库
+    assert m.geo_lookup("10.1.2.3") == {}
+    assert m.geo_lookup("127.0.0.1") == {}
+
+
+def test_registration_series_counts_by_day(env):
+    client, _ = env
+    _login(client, "boss")
+    reg = client.get("/api/admin/overview").json()["registrations"]
+    assert reg["total"] == 2
+    assert len(reg["series"]) == 30
+    # 两个账号写在 2026-01-01 / 01-02, 不在近 30 天内 → 窗口内为 0
+    assert reg["newInWindow"] == 0
+    assert all(r["count"] == 0 for r in reg["series"])
+    # 累计应单调不降
+    cum = [r["cumulative"] for r in reg["series"]]
+    assert cum == sorted(cum)
+
+
+def test_registration_series_today(tmp_path, monkeypatch):
+    """今天注册的账号要落在最后一个桶里。"""
+    import time as _t
+
+    monkeypatch.setenv("SIGMAFLOW_SCIENCE_DIR", str(tmp_path))
+    monkeypatch.setenv("SIGMAFLOW_ADMIN_USERS", "boss")
+    stamp = _t.strftime("%Y-%m-%dT%H:%M:%S")
+    _write(
+        tmp_path / "users.json",
+        {"boss": {"salt": "00", "hash": "aa", "createdAt": stamp}},
+    )
+    from sigmaflow.server.science_admin_api import _registration_series
+
+    reg = _registration_series(30)
+    assert reg["series"][-1]["count"] == 1
+    assert reg["newInWindow"] == 1 and reg["peak"] == 1

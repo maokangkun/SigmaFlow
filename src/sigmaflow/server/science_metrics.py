@@ -84,6 +84,113 @@ def client_ip(request) -> str:
     return ip[:64]
 
 
+def _geo_dir() -> str:
+    return os.path.join(_data_root(), "geo")
+
+
+def _geo_db_path() -> str:
+    """优先 SIGMAFLOW_GEOIP_DB, 其次 <science_dir>/geo/*.mmdb。"""
+    explicit = os.environ.get("SIGMAFLOW_GEOIP_DB") or ""
+    if explicit and os.path.isfile(explicit):
+        return explicit
+    folder = _geo_dir()
+    try:
+        for name in sorted(os.listdir(folder)):
+            if name.endswith(".mmdb"):
+                return os.path.join(folder, name)
+    except OSError:
+        pass
+    return ""
+
+
+_GEO_LOCK = threading.Lock()
+_GEO_READER = None
+_GEO_FAILED = False
+_GEO_CACHE: Dict[str, dict] = {}
+_GEO_CACHE_MAX = 5000
+
+
+def geo_available() -> bool:
+    return bool(_geo_db_path()) and not _GEO_FAILED
+
+
+def _geo_reader():
+    global _GEO_READER, _GEO_FAILED
+    if _GEO_READER is not None or _GEO_FAILED:
+        return _GEO_READER
+    path = _geo_db_path()
+    if not path:
+        return None
+    with _GEO_LOCK:
+        if _GEO_READER is not None or _GEO_FAILED:
+            return _GEO_READER
+        try:
+            import maxminddb
+
+            _GEO_READER = maxminddb.open_database(path)
+        except Exception:
+            _GEO_FAILED = True
+            _GEO_READER = None
+    return _GEO_READER
+
+
+def geo_lookup(ip: str) -> dict:
+    """离线库查询: 返回 {country, countryName, region, city}; 查不到返回 {}。
+
+    本机/内网地址直接跳过(库里本来也没有), 结果按 IP 缓存, 失败永久降级。
+    """
+    if not ip or ip == "-" or ip_kind(ip) != "public":
+        return {}
+    cached = _GEO_CACHE.get(ip)
+    if cached is not None:
+        return cached
+    reader = _geo_reader()
+    if reader is None:
+        return {}
+    out: dict = {}
+    try:
+        rec = reader.get(ip) or {}
+        country = (rec.get("country") or {}).get("iso_code") or ""
+        names = (rec.get("country") or {}).get("names") or {}
+        city_names = (rec.get("city") or {}).get("names") or {}
+        subs = rec.get("subdivisions") or []
+        region = ""
+        if subs:
+            rn = subs[0].get("names") or {}
+            region = rn.get("zh-CN") or rn.get("en") or ""
+        if country:
+            out = {
+                "country": country,
+                "countryName": names.get("zh-CN") or names.get("en") or country,
+                "region": region,
+                "city": city_names.get("zh-CN") or city_names.get("en") or "",
+            }
+    except Exception:
+        out = {}
+    if len(_GEO_CACHE) < _GEO_CACHE_MAX:
+        _GEO_CACHE[ip] = out
+    return out
+
+
+def geo_status() -> dict:
+    path = _geo_db_path()
+    meta = {}
+    reader = _geo_reader()
+    if reader is not None:
+        try:
+            m = reader.metadata()
+            meta = {"type": m.database_type, "built": int(m.build_epoch)}
+        except Exception:
+            meta = {}
+    return {
+        "available": reader is not None,
+        "path": path,
+        "bytes": (os.path.getsize(path) if path and os.path.isfile(path) else 0),
+        "cached": len(_GEO_CACHE),
+        **meta,
+    }
+
+
 def _file_sizes() -> Dict[str, int]:
     """统计导出文件与日志的磁盘占用, 用于判断是否需要清理."""
     out: Dict[str, int] = {}
@@ -254,6 +361,10 @@ class AccessLog:
                         "ua": {},
                         "errs": 0,
                     }
+                    # 首次看到这个 IP: 顺手查一次离线库(结果按 IP 缓存)
+                    geo = geo_lookup(ip)
+                    if geo:
+                        entry["geo"] = geo
                     bucket["ips"][ip] = entry
                 entry["hits"] += 1
                 entry["last"] = int(now * 1000)
@@ -310,6 +421,9 @@ class AccessLog:
                             "last": 0,
                             "users": {},
                             "ua": {},
+                            # 地理信息存在首次见到该 IP 的日桶里,
+                            # 汇总时必须带上, 否则上层拿不到
+                            "geo": e.get("geo") or {},
                         }
                         ips_all[ip] = agg
                     agg["hits"] += e.get("hits", 0)
@@ -321,6 +435,8 @@ class AccessLog:
                         agg["users"][name] = agg["users"].get(name, 0) + cnt
                     for fam, cnt in (e.get("ua") or {}).items():
                         agg["ua"][fam] = agg["ua"].get(fam, 0) + cnt
+                    if not agg.get("geo") and e.get("geo"):
+                        agg["geo"] = e["geo"]
                 series.append(
                     {
                         "date": key,
@@ -341,6 +457,24 @@ class AccessLog:
                 top_ip.append(agg)
             top_ip.sort(key=lambda x: x["hits"], reverse=True)
             err_paths: Dict[str, int] = {}
+            countries: Dict[str, int] = {}
+            cities: Dict[str, int] = {}
+            geo_ips = 0
+            for agg in ips_all.values():
+                geo = agg.get("geo") or {}
+                if not geo:
+                    continue
+                geo_ips += 1
+                cname = geo.get("countryName") or geo.get("country") or "?"
+                countries[cname] = countries.get(cname, 0) + agg["hits"]
+                city = geo.get("city") or ""
+                if city:
+                    label = (
+                        city
+                        if not geo.get("region")
+                        else "%s·%s" % (geo.get("region"), city)
+                    )
+                    cities[label] = cities.get(label, 0) + agg["hits"]
             for key in keys:
                 for k, v in (self._days[key].get("errors") or {}).items():
                     err_paths[k] = err_paths.get(k, 0) + v
@@ -375,6 +509,17 @@ class AccessLog:
                     reverse=True,
                 )[:20],
                 "storage": _file_sizes(),
+                "countries": sorted(
+                    ({"name": k, "hits": v} for k, v in countries.items()),
+                    key=lambda x: x["hits"],
+                    reverse=True,
+                )[:15],
+                "cities": sorted(
+                    ({"name": k, "hits": v} for k, v in cities.items()),
+                    key=lambda x: x["hits"],
+                    reverse=True,
+                )[:15],
+                "geo": {**geo_status(), "located": geo_ips},
             }
 
 
