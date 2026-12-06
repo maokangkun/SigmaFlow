@@ -2662,6 +2662,7 @@ class ScienceAPI:
         async def deployment_config():
             # 部署配置的公开视图: 标题/默认值/隐藏页面/功能开关; 首帧就要用, 不含提示词正文
             from .science_deployment import current as _deploy
+
             return _deploy().public()
 
         @router.get("/projects")

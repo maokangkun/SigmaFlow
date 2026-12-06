@@ -255,8 +255,14 @@ class PipelineServer:
             )
             import re as _re
 
-            html = _re.sub(r'<title>.*?</title>', '<title>' + _re.sub(r'[<>]', '', cfg['title']) + '</title>', html, count=1, flags=_re.S)
-            html = html.replace('</head>', inject + '</head>', 1)
+            html = _re.sub(
+                r"<title>.*?</title>",
+                "<title>" + _re.sub(r"[<>]", "", cfg["title"]) + "</title>",
+                html,
+                count=1,
+                flags=_re.S,
+            )
+            html = html.replace("</head>", inject + "</head>", 1)
             return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
         if sci_root.exists():

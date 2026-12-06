@@ -650,6 +650,7 @@ def _default_system_prompts() -> tuple:
     # 部署配置: 可整段覆盖, 也可只换首句(如 You are a pathogen expert.)
     from .science_deployment import apply_first_line
     from .science_deployment import current as _deploy
+
     cfg = _deploy()
     override = cfg.system_prompt()
     if override.strip():
