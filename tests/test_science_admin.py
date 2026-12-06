@@ -218,6 +218,15 @@ def test_projects_and_conversations_browse(env):
     assert client.delete("/api/admin/projects/alice/pr-a").status_code == 404
 
 
+def test_overview_cost_summary(env):
+    client, _ = env
+    _login(client, "boss")
+    cost = client.get("/api/admin/overview").json()["cost"]
+    assert cost["totalTokens"] > 0
+    assert isinstance(cost["totalCostUsd"], float)
+    assert cost["models"] and "model" in cost["models"][0]
+
+
 def test_system_reports_storage_and_models(env):
     client, _ = env
     _login(client, "boss")
@@ -247,3 +256,95 @@ def test_whitelist_from_config_file(monkeypatch, tmp_path):
 
     _write(tmp_path / "admin.json", {"users": ["boss"]})
     assert client.get("/api/admin/me").status_code == 200
+
+
+# ---------------------------------------------------------------- 访问统计
+
+
+def test_access_log_aggregates_by_day(monkeypatch, tmp_path):
+    """同一天多次访问: 命中数/独立 IP/状态分组/UA 分类都要累计。"""
+    monkeypatch.setenv("SIGMAFLOW_SCIENCE_DIR", str(tmp_path))
+    monkeypatch.setenv("SIGMAFLOW_ACCESS_LOG", "1")
+    from sigmaflow.server import science_metrics as m
+
+    log = m.AccessLog()
+    log.record(
+        "10.1.2.3", "/api/projects", 200, user="alice", ua="Mozilla/5.0 Chrome/120"
+    )
+    log.record(
+        "10.1.2.3", "/api/projects", 500, user="alice", ua="Mozilla/5.0 Chrome/120"
+    )
+    log.record("10.9.9.9", "/science/", 200, user="", ua="curl/8.0")
+    agg = log.summary(30)
+    assert agg["enabled"] is True
+    assert agg["totals"]["hits"] == 3
+    assert agg["totals"]["ips"] == 2
+    assert agg["status"]["5xx"] == 1
+    assert agg["kinds"]["api"] == 2 and agg["kinds"]["page"] == 1
+    top = {r["ip"]: r for r in agg["topIps"]}
+    assert top["10.1.2.3"]["hits"] == 2 and top["10.1.2.3"]["errs"] == 1
+    assert top["10.1.2.3"]["kind"] == "lan"
+    assert sum(agg["hours"]) == 3
+    assert any(u["family"] == "Chrome" for u in agg["ua"])
+    # 错误路径要能被列出来(排查端点异常用)
+    assert any(
+        "500" in e["path"] and e["path"].endswith("/api/projects")
+        for e in agg["topErrors"]
+    )
+    assert agg["storage"] and agg["storage"]["access.json"] >= 0
+    # 落盘后能重新读回
+    on_disk = json.loads((tmp_path / "access.json").read_text(encoding="utf-8"))
+    assert on_disk["days"]
+    assert any(d["hits"] == 3 for d in log.summary(30)["series"])
+
+
+def test_access_log_disabled_switch(monkeypatch, tmp_path):
+    monkeypatch.setenv("SIGMAFLOW_SCIENCE_DIR", str(tmp_path))
+    monkeypatch.setenv("SIGMAFLOW_ACCESS_LOG", "0")
+    from sigmaflow.server import science_metrics as m
+
+    log = m.AccessLog()
+    log.record("10.0.0.1", "/api/x", 200)
+    assert not (tmp_path / "access.json").exists()
+    assert log.summary(30)["enabled"] is False
+
+
+def test_client_ip_prefers_xff_only_from_local_peer():
+    """直连对端是本机(反代)时信任 XFF; 公网对端伪造的 XFF 一律忽略。"""
+    from sigmaflow.server import science_metrics as m
+
+    class Req:
+        def __init__(self, peer, xff=None):
+            self.client = type("C", (), {"host": peer})()
+            self.headers = {"x-forwarded-for": xff} if xff else {}
+
+    assert m.client_ip(Req("127.0.0.1", "203.0.113.7, 10.0.0.1")) == "203.0.113.7"
+    assert m.client_ip(Req("8.8.8.8", "1.2.3.4")) == "8.8.8.8"
+    assert m.client_ip(Req("::ffff:127.0.0.1")) == "127.0.0.1"
+    assert m.ip_kind("10.1.2.3") == "lan" and m.ip_kind("8.8.8.8") == "public"
+    assert m.ip_kind("127.0.0.1") == "loopback"
+
+
+def test_audit_appends_and_reads(monkeypatch, tmp_path):
+    monkeypatch.setenv("SIGMAFLOW_SCIENCE_DIR", str(tmp_path))
+    from sigmaflow.server import science_metrics as m
+
+    m.audit("user.create", actor="boss", target="bob")
+    m.audit("project.delete", actor="boss", target="bob/pr-1", detail="x")
+    events = m.audit_read(10)
+    assert [e["event"] for e in events] == ["project.delete", "user.create"]
+    assert events[0]["actor"] == "boss"
+
+
+def test_admin_traffic_and_ops_endpoints(env):
+    client, _ = env
+    _login(client, "boss")
+    t = client.get("/api/admin/traffic").json()
+    assert "totals" in t and "series" in t
+    ops = client.get("/api/admin/health").json()
+    assert ops["pid"] > 0 and "disk" in ops
+    assert client.get("/api/admin/audit").json()["events"] == []
+    assert client.post("/api/admin/maintenance/orphans").json()["orphans"] == []
+    # 首页概览把访问统计一并带出
+    o = client.get("/api/admin/overview").json()
+    assert "traffic" in o

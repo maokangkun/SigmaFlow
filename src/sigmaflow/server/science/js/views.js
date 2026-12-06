@@ -1846,7 +1846,7 @@ ${meta}
   const adminAgo = ms => (ms ? CS.relative(new Date(ms).toISOString()) : '—');
   V.admin = () => {
     const A = CS.ui.admin;
-    const tabs = [['overview', 'chart', '数据看板'], ['users', 'patient', '用户管理'], ['content', 'folder', '项目与会话'], ['system', 'settings', '系统与模型']];
+    const tabs = [['overview', 'chart', '数据看板'], ['traffic', 'network', '访问统计'], ['users', 'patient', '用户管理'], ['content', 'folder', '项目与会话'], ['system', 'settings', '系统与模型'], ['ops', 'bolt', '运行维护']];
     const tab = A.tab;
     const body = A.denied
       ? `<div class="panel panel-pad">${empty('lock', '当前账号不是管理员', '把账号加入 SIGMAFLOW_ADMIN_USERS(逗号分隔)或 ' + (A.configPath || 'admin.json') + ' 的 users 数组, 重启服务后可见。')}</div>`
@@ -1861,6 +1861,8 @@ ${meta}
     if (A.tab === 'users') return V.adminUsers(d.users);
     if (A.tab === 'content') return V.adminContent(d.projects, d.conversations);
     if (A.tab === 'system') return V.adminSystem(d.system);
+    if (A.tab === 'traffic') return V.adminTraffic(d.traffic);
+    if (A.tab === 'ops') return V.adminOps(d.ops);
     return V.adminOverview(d.overview);
   };
   V.adminOverview = o => {
@@ -1880,11 +1882,17 @@ ${meta}
       ${o.users.map(u => `<tr class="row-hover"><td>${e(u.name)}</td><td class="right mono">${adminNum(u.tokens)}</td><td class="right mono">${adminNum(u.conversations)}</td><td class="right mono">${adminNum(u.toolCalls)}</td><td class="muted">${adminAgo(u.lastActive)}</td></tr>`).join('')}
       </tbody></table></div>` : '<p class="small muted">还没有用户数据。</p>';
     return `<div class="admin-stats">${stat('用户', adminNum(t.users), o.multiUser ? '多用户模式' : '单用户模式')}${stat('项目', adminNum(t.projects))}${stat('会话', adminNum(t.conversations))}${stat('消息', adminNum(t.messages))}${stat('工具调用', adminNum(t.toolCalls))}${stat('Token (入 / 出)', adminNum(t.tokensIn) + ' / ' + adminNum(t.tokensOut))}${stat('存储占用', adminBytes(t.storageBytes))}</div>
+      ${o.cost && o.cost.totalTokens ? `<div class="panel panel-pad mt-20"><div class="row-between"><h3>用量与成本</h3><span class="small muted">与设置页 Token 用量同源；价格取 LiteLLM 表内内置价目</span></div>
+        <div class="admin-stats mt-12"><div class="panel stat-card"><div><div class="stat-number">${adminNum(o.cost.totalTokens)}</div><div class="stat-label">Token 总量</div></div></div><div class="panel stat-card"><div><div class="stat-number">$${Number(o.cost.totalCostUsd || 0).toFixed(2)}</div><div class="stat-label">估算成本</div></div></div><div class="panel stat-card"><div><div class="stat-number">${(o.cost.models || []).length}</div><div class="stat-label">用到的模型</div></div></div></div>
+        ${(o.cost.models || []).length ? `<div class="table-wrap mt-12"><table><thead><tr><th>模型</th><th class="right">Token</th><th class="right">估算成本</th></tr></thead><tbody>${o.cost.models.map(m => `<tr class="row-hover"><td class="mono">${e(m.model)}</td><td class="right mono">${adminNum(m.tokens)}</td><td class="right mono">$${Number(m.costUsd || 0).toFixed(2)}</td></tr>`).join('')}</tbody></table></div>` : ''}</div>` : ''}
       <div class="admin-grid">
         <div class="panel panel-pad"><div class="row-between"><h3>近 30 天</h3><span class="small muted">柱高 = 当日消息与 Token(千)取大者</span></div><div class="admin-bars">${bar || '<span class="small muted">暂无数据</span>'}</div>
           <div class="admin-axis"><span>${e((series[0] || {}).date || '')}</span><span>${e((series[series.length - 1] || {}).date || '')}</span></div></div>
         <div class="panel panel-pad"><h3>模型分布</h3><p class="small muted mb-12">按带模型标记的助手回复计数。</p>${models}</div>
       </div>
+      ${o.traffic && o.traffic.enabled ? `<div class="panel panel-pad mt-20"><div class="row-between"><h3>访问概览</h3>${btn('admin-goto-traffic', '查看访问统计', 'arrow', 'small-btn flat')}</div>
+        <div class="admin-stats mt-12"><div class="panel stat-card"><div><div class="stat-number">${adminNum(o.traffic.totals.hits)}</div><div class="stat-label">请求总数</div></div></div><div class="panel stat-card"><div><div class="stat-number">${adminNum(o.traffic.totals.ips)}</div><div class="stat-label">独立 IP</div></div></div><div class="panel stat-card"><div><div class="stat-number">${o.traffic.totals.errorRate}%</div><div class="stat-label">错误率</div></div></div></div>
+        <div class="mt-12">${(o.traffic.topIps || []).slice(0, 5).map(r => `<div class="admin-row"><span class="admin-row-name mono">${e(r.ip)}</span><span class="chip">${e(r.kind)}</span><span class="admin-row-val">${adminNum(r.hits)}</span></div>`).join('') || '<p class="small muted">暂无访问记录。</p>'}</div></div>` : ''}
       <div class="panel panel-pad mt-20"><div class="row-between"><h3>Token 消耗 Top</h3>${btn('admin-goto-users', '查看全部用户', 'arrow', 'small-btn flat')}</div>${top}</div>`;
   };
   V.adminUsers = rows => {
@@ -1909,6 +1917,67 @@ ${meta}
       ${convs.length ? `<div class="table-wrap mt-12"><table><thead><tr><th>标题</th><th>用户</th><th>项目</th><th class="right">消息</th><th>状态</th><th>更新时间</th></tr></thead><tbody>
         ${convs.map(c => `<tr class="row-hover"><td>${e(c.title || c.id)}</td><td>${e(c.user)}</td><td class="muted">${e(c.projectName || '未归属')}</td><td class="right mono">${adminNum(c.messages)}</td><td>${c.archived ? '<span class="chip">已归档</span>' : e(c.status)}</td><td class="muted">${adminAgo(c.updatedAt)}</td></tr>`).join('')}
       </tbody></table></div>` : '<p class="small muted mt-12">还没有会话。</p>'}</div>`;
+  };
+  V.adminTraffic = t => {
+    if (!t) return '<div class="panel panel-pad small muted">暂无访问数据</div>';
+    if (!t.enabled) return `<div class="panel panel-pad small muted">访问统计已关闭（SIGMAFLOW_ACCESS_LOG=0）。</div>`;
+    const tt = t.totals || {};
+    const stat = (label, value, sub) => `<div class="panel stat-card"><div><div class="stat-number">${value}</div><div class="stat-label">${e(label)}</div>${sub ? `<div class="tiny muted mt-6">${e(sub)}</div>` : ''}</div></div>`;
+    const series = t.series || [];
+    const peak = Math.max(1, ...series.map(s => s.hits));
+    const bars = series.map(s => `<div class="admin-bar" title="${e(s.date)} · 请求 ${s.hits} · 独立 IP ${s.uv} · 错误 ${s.errors}"><span style="height:${Math.max(2, Math.round((s.hits / peak) * 100))}%"></span></div>`).join('');
+    const kindNames = { page: '页面', api: '接口', static: '静态' };
+    const kinds = Object.entries(t.kinds || {}).map(([k, v]) => `<div class="admin-row"><span class="admin-row-name">${e(kindNames[k] || k)}</span><span class="admin-row-val">${adminNum(v)}</span></div>`).join('');
+    const ua = (t.ua || []).slice(0, 8).map(u => `<div class="admin-row"><span class="admin-row-name">${e(u.family)}</span><span class="admin-row-val">${adminNum(u.hits)}</span></div>`).join('');
+    const hourMax = Math.max(1, ...(t.hours || [0]));
+    const hourBars = (t.hours || []).map((v, i) => `<div class="admin-bar" title="${i} 点 · ${v} 次"><span style="height:${Math.max(2, Math.round((v / hourMax) * 100))}%"></span></div>`).join('');
+    const kindLabel = { loopback: '本机', lan: '局域网', public: '公网' };
+    const ips = (t.topIps || []).length ? `<div class="table-wrap"><table><thead><tr><th>IP</th><th>类型</th><th class="right">请求</th><th class="right">错误</th><th>账号</th><th>UA</th><th>最后访问</th></tr></thead><tbody>
+      ${t.topIps.map(r => `<tr class="row-hover"><td class="mono">${e(r.ip)}</td><td><span class="chip">${e(kindLabel[r.kind] || r.kind)}</span></td><td class="right mono">${adminNum(r.hits)}</td><td class="right mono">${adminNum(r.errs)}</td><td>${e(Object.keys(r.users || {}).slice(0, 3).join('、') || '—')}</td><td class="muted">${e((r.uaTop && r.uaTop[0] && r.uaTop[0][0]) || '—')}</td><td class="muted">${adminAgo(r.last)}</td></tr>`).join('')}
+      </tbody></table></div>` : '<p class="small muted">这个时段还没有访问记录。</p>';
+    return `<div class="admin-stats">${stat('请求总数', adminNum(tt.hits), `${tt.days || 0} 天`) }${stat('独立 IP', adminNum(tt.ips), tt.ipsOther ? `另有 ${adminNum(tt.ipsOther)} 次来自超出上限的来源` : '')}${stat('错误率', (tt.errorRate || 0) + '%', '4xx + 5xx')}</div>
+      <div class="admin-grid">
+        <div class="panel panel-pad"><div class="row-between"><h3>近 30 天请求</h3><span class="small muted">柱高 = 当日请求数</span></div><div class="admin-bars">${bars || '<span class="small muted">暂无数据</span>'}</div>
+          <div class="admin-axis"><span>${e((series[0] || {}).date || '')}</span><span>${e((series[series.length - 1] || {}).date || '')}</span></div>
+          <h3 class="mt-20">时段分布</h3><p class="small muted mb-12">按本地时间 0-23 点</p><div class="admin-bars g-1">${hourBars}</div>
+          <div class="admin-axis"><span>0</span><span>12</span><span>23</span></div></div>
+        <div class="panel panel-pad"><h3>访问类型</h3>${kinds || '<p class="small muted">—</p>'}<h3 class="mt-20">浏览器 / 客户端</h3>${ua || '<p class="small muted">—</p>'}</div>
+      </div>
+      ${(t.topErrors || []).length ? `<div class="panel panel-pad mt-20"><div class="row-between"><h3>错误路径</h3><span class="small muted">4xx / 5xx 按路径汇总，排查端点异常用</span></div>
+        <div class="table-wrap mt-12"><table><thead><tr><th>状态与路径</th><th class="right">次数</th></tr></thead><tbody>${t.topErrors.map(r => `<tr class="row-hover"><td class="mono">${e(r.path)}</td><td class="right mono">${adminNum(r.hits)}</td></tr>`).join('')}</tbody></table></div></div>` : ''}
+      <div class="panel panel-pad mt-20"><div class="row-between"><h3>来源 IP</h3><span class="small muted">按请求数排序，最多 40 条；不做地理定位（避免把访问者 IP 发给第三方）</span></div><div class="mt-12">${ips}</div></div>`;
+  };
+  V.adminOps = o => {
+    if (!o) return '<div class="panel panel-pad small muted">暂无数据</div>';
+    const stat2 = (label, value, sub) => `<div class="panel stat-card"><div><div class="stat-number">${value}</div><div class="stat-label">${e(label)}</div>${sub ? `<div class="tiny muted mt-6">${e(sub)}</div>` : ''}</div></div>`;
+    const h = o.health || {};
+    const d = h.disk || {};
+    const mem = h.rssBytes ? (h.rssBytes / 1048576).toFixed(0) + ' MB' : '—';
+    // 长时长显示成 "3 天 5 小时", 比 elapsedMs 的 236h37m48s 更好读
+    const dur = sec => {
+      if (sec == null) return '—';
+      if (sec < 60) return Math.round(sec) + ' 秒';
+      if (sec < 3600) return Math.round(sec / 60) + ' 分钟';
+      if (sec < 86400) return Math.floor(sec / 3600) + ' 小时 ' + Math.round((sec % 3600) / 60) + ' 分';
+      return Math.floor(sec / 86400) + ' 天 ' + Math.floor((sec % 86400) / 3600) + ' 小时';
+    };
+    const up = dur(h.uptimeSeconds);
+    const hostUp = dur(h.hostUptimeSeconds);
+    const kv = (k, v) => `<div class="setting-row no-divider compact"><div><h3>${e(k)}</h3></div><span class="mono small">${e(String(v))}</span></div>`;
+    const diskPct = d.total ? Math.round((d.used / d.total) * 100) : 0;
+    const events = (o.audit || []).length ? `<div class="table-wrap"><table><thead><tr><th>时间</th><th>操作</th><th>执行者</th><th>对象</th><th>备注</th></tr></thead><tbody>
+      ${o.audit.map(ev => `<tr class="row-hover"><td class="muted">${adminAgo(ev.at)}</td><td class="mono">${e(ev.event)}</td><td>${e(ev.actor || '—')}</td><td>${e(ev.target || '—')}</td><td class="muted">${e(ev.detail || '')}</td></tr>`).join('')}
+      </tbody></table></div>` : '<p class="small muted">还没有管理操作记录。</p>';
+    const orphans = (o.orphans || []).length ? `<div class="table-wrap"><table><thead><tr><th>目录</th><th class="right">占用</th><th class="right">文件</th></tr></thead><tbody>
+      ${o.orphans.map(r => `<tr class="row-hover"><td class="mono">${e(r.name)}</td><td class="right mono">${adminBytes(r.bytes)}</td><td class="right mono">${adminNum(r.files)}</td></tr>`).join('')}
+      </tbody></table></div>` : '<p class="small muted">没有多余的数据目录。</p>';
+    return `<div class="admin-stats">${stat2('进程内存', mem)}${stat2('运行时长', up)}${stat2('主机运行', hostUp)}${stat2('磁盘占用', diskPct + '%', adminBytes(d.used) + ' / ' + adminBytes(d.total))}${stat2('负载(1/5/15)', (h.load || []).join(' / ') || '—', (h.cores || 0) + ' 核')}</div>
+      <div class="admin-grid">
+        <div class="panel panel-pad"><h3>进程与服务</h3>${kv('PID', h.pid || '—')}${kv('线程数', h.threads || '—')}${kv('Python', h.python || '—')}${kv('平台', h.platform || '—')}${kv('前端构建号', h.frontendBuild || '—')}</div>
+        <div class="panel panel-pad"><h3>磁盘剩余</h3>${Object.entries(o.logSizes || {}).map(([k, v]) => kv(k, adminBytes(v))).join('')}${kv('可用', adminBytes(d.free))}${kv('总容量', adminBytes(d.total))}${kv('数据目录文件数', o.storageFiles || '—')}<p class="tiny muted mt-12">监控要点: 磁盘剩余与 5xx 错误率。</p></div>
+      </div>
+      <div class="panel panel-pad mt-20"><div class="row-between"><h3>管理操作审计</h3><span class="small muted">最近 200 条, 落盘 audit.jsonl</span></div><div class="mt-12">${events}</div></div>
+      <div class="panel panel-pad mt-20"><div class="row-between"><h3>无主数据目录</h3><span class="small muted">有目录但没有账号: 测试残留或已删账号；只列不删</span></div><div class="mt-12">${orphans}</div></div>`;
   };
   V.adminSystem = s => {
     if (!s) return '<div class="panel panel-pad small muted">暂无数据</div>';

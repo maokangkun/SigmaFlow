@@ -75,6 +75,38 @@ class PipelineServer:
         self.app = FastAPI(title="Sigmaflow Server")
 
         @self.app.middleware("http")
+        async def access_stats(request, call_next):
+            """访问统计: 按 IP/UA/状态码按天聚合(见 science_metrics)。
+
+            只统计页面与接口, 跳过静态资源与健康检查的噪音; 记录本身绝不抛错。
+            """
+            response = await call_next(request)
+            try:
+                path = request.url.path
+                if path.startswith(("/science/a/", "/workspace/assets/")):
+                    return response
+                from .science_metrics import ACCESS, client_ip
+
+                # 只认显式设置过的请求用户: 未登录的页面请求不应被记到服务运行账号名下
+                user = ""
+                try:
+                    from .science import _CURRENT_USER
+
+                    user = _CURRENT_USER.get(None) or ""
+                except Exception:
+                    user = ""
+                ACCESS.record(
+                    client_ip(request),
+                    path,
+                    response.status_code,
+                    user=user,
+                    ua=request.headers.get("user-agent") or "",
+                )
+            except Exception:
+                pass
+            return response
+
+        @self.app.middleware("http")
         async def spa_no_cache(request, call_next):
             response = await call_next(request)
             # 设置页等 SPA 入口禁止缓存, 保证浏览器总能拿到最新前端代码

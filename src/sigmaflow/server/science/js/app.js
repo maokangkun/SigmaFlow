@@ -2688,12 +2688,20 @@ CS.liveBlocks = {
         if (A.denied) { A.loading = false; CS.render(); return; }
         const prev = A.data || {};
         const needContent = A.tab === 'content' || !A.data;
-        const [overview, users, projects, conversations, system] = await Promise.all([
+        const needOps = A.tab === 'ops' || !A.data;
+        const [overview, users, projects, conversations, system, traffic, ops] = await Promise.all([
           CS.api.request('/admin/overview').catch(() => prev.overview),
           CS.api.request('/admin/users').catch(() => null),
           needContent ? CS.api.request('/admin/projects').catch(() => ({ projects: [] })) : Promise.resolve(null),
           needContent ? CS.api.request('/admin/conversations').catch(() => ({ conversations: [] })) : Promise.resolve(null),
           CS.api.request('/admin/system').catch(() => prev.system),
+          CS.api.request('/admin/traffic').catch(() => prev.traffic),
+          needOps ? Promise.all([
+            CS.api.request('/admin/health').catch(() => ({})),
+            CS.api.request('/admin/audit').catch(() => ({ events: [] })),
+            CS.api.request('/admin/maintenance/orphans', { method: 'POST' }).catch(() => ({ orphans: [] })),
+            CS.api.request('/admin/system').catch(() => ({})),
+          ]).catch(() => null) : Promise.resolve(null),
         ]);
         A.data = {
           overview: overview || prev.overview,
@@ -2702,6 +2710,8 @@ CS.liveBlocks = {
           projects: projects ? projects.projects : prev.projects,
           conversations: conversations ? conversations.conversations : prev.conversations,
           system: system || prev.system,
+          traffic: traffic || prev.traffic,
+          ops: ops ? { health: ops[0] || {}, audit: (ops[1] && ops[1].events) || [], orphans: (ops[2] && ops[2].orphans) || [], storageFiles: (ops[3] && ops[3].storageFiles) || 0, logSizes: (prev.traffic && prev.traffic.storage) || {} } : prev.ops,
         };
         A.notice = '';
       } catch (err) {
@@ -3769,7 +3779,8 @@ CS.liveBlocks = {
     },
 
     // ---------------------------------------------------------- 管理后台
-    'admin-tab': id => { const A = CS.admin.state(); A.tab = id; CS.render(); if (!A.data || id === 'content') CS.admin.load(); },
+    'admin-tab': id => { const A = CS.admin.state(); A.tab = id; CS.render(); if (!A.data || id === 'content' || id === 'ops') CS.admin.load(); },
+    'admin-goto-traffic': () => { const A = CS.admin.state(); A.tab = 'traffic'; CS.render(); },
     'admin-refresh': () => { CS.admin.state().data = null; CS.admin.load(); },
     'admin-goto-users': () => { const A = CS.admin.state(); A.tab = 'users'; CS.render(); if (!A.data) CS.admin.load(); },
     'admin-create-user': async () => {

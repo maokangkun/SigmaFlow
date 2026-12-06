@@ -18,7 +18,7 @@ import secrets
 import shutil
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
@@ -31,6 +31,7 @@ from .science_auth import (
     _save_users,
 )
 from .science_common import _multi_user, _science_data_root
+from .science_metrics import ACCESS, audit, audit_read, health as host_health
 
 
 # ---------------------------------------------------------------- 白名单
@@ -194,6 +195,57 @@ def _day_key(ms: int) -> str:
     return time.strftime("%Y-%m-%d", time.localtime(ms / 1000))
 
 
+def _cost_summary(names: List[str]) -> Dict[str, Any]:
+    # 跨用户的 Token 与费用汇总: 直接用 science 里的 _sigma_usage(与设置页用量卡片同源),
+    # 避免两处口径不一致; 取不到时回退到本模块的计数。
+    total_tokens = 0
+    total_cost = 0.0
+    models: Dict[str, dict] = {}
+    try:
+        from .science import _sigma_usage
+    except Exception:
+        _sigma_usage = None
+    for name in names:
+        store = _read_json(os.path.join(_user_root(name), "projects.json"))
+        convs = store.get("conversations") or {}
+        if not convs:
+            continue
+        u = None
+        if _sigma_usage is not None:
+            try:
+                u = _sigma_usage(convs)
+            except Exception:
+                u = None
+        if isinstance(u, dict):
+            total_tokens += int(u.get("totalTokens") or 0)
+            total_cost += float(u.get("totalCostUsd") or 0.0)
+            for m in u.get("models") or []:
+                if not isinstance(m, dict):
+                    continue
+                key = str(m.get("model") or "?")
+                agg = models.setdefault(
+                    key, {"model": key, "tokens": 0, "costUsd": 0.0}
+                )
+                agg["tokens"] += int(m.get("totalTokens") or 0)
+                agg["costUsd"] = round(
+                    agg["costUsd"] + float(m.get("costUsd") or 0.0), 6
+                )
+            continue
+        stats = _user_stats(name)
+        total_tokens += stats["tokens"]
+        for model, count in stats["models"].items():
+            agg = models.setdefault(
+                model, {"model": model, "tokens": 0, "costUsd": 0.0}
+            )
+            agg["tokens"] += count
+    return {
+        "totalTokens": total_tokens,
+        "totalCostUsd": round(total_cost, 4),
+        "models": sorted(models.values(), key=lambda m: m["tokens"], reverse=True)[:12],
+        "priced": _sigma_usage is not None,
+    }
+
+
 def _all_user_names() -> List[str]:
     users = list(_load_users().keys())
     if _multi_user():
@@ -281,7 +333,11 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
         }
         series = _series(30)
         top = sorted(rows, key=lambda r: r["tokens"], reverse=True)[:8]
+        traffic = ACCESS.summary(30)
+        cost = _cost_summary(names)
         return {
+            "cost": cost,
+            "traffic": traffic,
             "totals": totals,
             "series": series["series"],
             "models": sorted(
@@ -333,6 +389,7 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
                 ensure_user_data(name)
             except Exception:
                 pass
+        audit("user.create", actor=_cookie_user(request) or "", target=name)
         return {"user": {"name": name}}
 
     @router.post("/users/{name}/password")
@@ -348,6 +405,7 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
             users[name]["salt"] = salt.hex()
             users[name]["hash"] = _hash_password(password, salt)
             _save_users(users)
+        audit("user.reset_password", actor=_cookie_user(request) or "", target=name)
         return {"ok": True}
 
     @router.delete("/users/{name}")
@@ -361,6 +419,12 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
                 raise HTTPException(status_code=404, detail="用户不存在")
             users.pop(name, None)
             _save_users(users)
+        audit(
+            "user.delete",
+            actor=_cookie_user(request) or "",
+            target=name,
+            detail="purge=%s" % purge,
+        )
         if purge:
             root = _user_root(name)
             data_dir = os.path.join(_science_data_root(), "users")
@@ -420,6 +484,11 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
             os.replace(tmp, path)
         except Exception as err:  # noqa: BLE001
             raise HTTPException(status_code=500, detail=f"写入失败: {err}")
+        audit(
+            "project.delete",
+            actor=_cookie_user(request) or "",
+            target=f"{user}/{project_id}",
+        )
         return {"ok": True}
 
     @router.get("/conversations")
@@ -525,6 +594,41 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
                 [p.name for p in Path(os.path.dirname(__file__)).glob("science*.py")]
             ),
         }
+
+    # ------------------------------------------------------------ 访问与运维
+
+    @router.get("/traffic")
+    async def traffic(request: Request, days: int = 30):
+        """IP 访问统计: 总量、趋势、Top IP、UA 分布、时段分布."""
+        return ACCESS.summary(max(1, min(days, 30)))
+
+    @router.get("/audit")
+    async def audit_log(request: Request, limit: int = 200):
+        """管理操作审计(谁在什么时候改了什么)."""
+        return {"events": audit_read(limit)}
+
+    @router.get("/health")
+    async def health(request: Request):
+        """服务与主机健康: 内存、线程、负载、磁盘、版本、前端构建号."""
+        return host_health()
+
+    @router.post("/maintenance/orphans")
+    async def orphan_dirs(request: Request):
+        """列出没有账号的数据目录(注册残留/测试账号). 只报告, 不删除."""
+        users = set(_load_users().keys())
+        root = os.path.join(_science_data_root(), "users")
+        rows = []
+        try:
+            for entry in sorted(os.listdir(root)):
+                path = os.path.join(root, entry)
+                if not os.path.isdir(path) or entry in users:
+                    continue
+                size, files = _dir_bytes(path)
+                rows.append({"name": entry, "bytes": size, "files": files})
+        except OSError:
+            pass
+        rows.sort(key=lambda r: r["bytes"], reverse=True)
+        return {"orphans": rows, "total": len(rows)}
 
     # ------------------------------------------------------------ 管理身份
 
