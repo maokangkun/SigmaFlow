@@ -21,6 +21,16 @@ const KINDS = [
 const browser = await launch({ webgl: true });
 const page = await browser.newPage({ viewport: { width: 1400, height: 900 }, ignoreHTTPSErrors: true });
 try {
+  // 虚拟页默认关闭, 关闭时路由不可达(#/pathogen 会落回 home) —— 先按用户的做法
+  // 在设置里打开该页(settings.navVirtual 稀疏表), 再走深链进入。
+  await page.goto(BASE + '/science/#/home', { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => window.CS && CS.state && CS.state.settings, null, { timeout: 20000 });
+  await page.evaluate(() => {
+    const nv = CS.state.settings.navVirtual || (CS.state.settings.navVirtual = {});
+    nv.pathogen = true;
+    if (CS.save) CS.save();
+    CS.render && CS.render();
+  });
   await page.goto(BASE + '/science/#/pathogen', { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => window.Patho3D && window.PathoUI, null, { timeout: 20000 });
   await page.waitForTimeout(1500);

@@ -657,7 +657,8 @@ CS.markdown = text => {
   ];
   CS.themeId = () => (CS.themes.some(t => t.id === CS.state.settings.theme) ? CS.state.settings.theme : 'neumorph');
   // 侧栏里可选的"虚拟"页面: 默认不在导航显示, 由 设置 -> 外观与交互 逐个打开。
-// 只影响侧栏入口, 路由本身照旧可达(#/cell 等深链不拦)。
+// 关掉的页面路由也不可达(parseHash 落回 home 并提示去设置打开, 见 app.js) ——
+// 深链 #/pathogen 之类同样被拦。
 CS.virtualNav = [
   ['cell', '虚拟细胞'],
   ['patient', '虚拟患者'],

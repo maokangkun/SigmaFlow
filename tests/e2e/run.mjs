@@ -28,9 +28,11 @@ const skipLines = [];
 for (const suite of suites) {
   console.log(`\n===== ${suite} =====`);
   // 用管道而非 inherit 收集 stdout: 需要 SKIP 行做归因(可选依赖 vs 基础设施缺失)。
-  // stderr 仍直通, 断言失败栈的观感不变。
   const r = spawnSync(process.execPath, [path.join(dir, suite)], { encoding: 'utf8', timeout: 8 * 60 * 1000 });
+  // 两路都转发: 断言失败的栈走 stderr, 只转 stdout 会让失败套件在日志里
+  // 只剩一行 "FAILED" 而看不到原因。
   if (r.stdout) process.stdout.write(r.stdout);
+  if (r.stderr) process.stderr.write(r.stderr);
   if (r.status === SKIP_EXIT) {
     skipped++;
     // 取最后一条 SKIP 行(一个套件里可能先后打印多条, 以终结它的那条为准)
