@@ -45,4 +45,19 @@ def _clip(value: Any, limit: int) -> str:
 
 _MULTI_USER_ENV = "SIGMAFLOW_MULTI_USER"
 _SESSION_COOKIE = "sigmaflow_session"
+
+
+def _session_cookie_name() -> str:
+    """会话 cookie 名: 按部署前缀区分.——同一域名下可能并存多套, 它们的 session_secret 不同; cookie 同名时浏览器会发两个, 服务端解析后者覆盖前者, 互相读到对方 token 就验签失败(401)."""
+    try:
+        from .science_deployment import current as _deploy
+
+        parts = [x for x in (_deploy().public_path or "").split("/") if x]
+        if parts:
+            return _SESSION_COOKIE + "_" + "_".join(parts)
+    except Exception:
+        pass
+    return _SESSION_COOKIE
+
+
 _SESSION_TTL = 7 * 24 * 3600

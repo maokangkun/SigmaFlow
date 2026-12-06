@@ -648,7 +648,7 @@ def _default_system_prompts() -> tuple:
         else agent_module.SUBAGENT_SYSTEM
     )
     # 部署配置: 可整段覆盖, 也可只换首句(如 You are a pathogen expert.)
-    from .science_deployment import apply_first_line
+    from .science_deployment import apply_first_line, augment_system_prompt
     from .science_deployment import current as _deploy
 
     cfg = _deploy()
@@ -657,13 +657,28 @@ def _default_system_prompts() -> tuple:
         system = apply_first_line(override, cfg.system_first_line())
     else:
         system = apply_first_line(system, cfg.system_first_line())
+    # 部署配置的末尾追加段(systemPrompt.append / appendFiles)：
+    # 每次都重算(按 mtime 缓存)，所以引用的文档更新后无需重启
+    system = augment_system_prompt(system)
     return system, sub_system
+
+
+def _appended_text() -> str:
+    """部署配置在系统提示词末尾追加的内容(供设置页展示)。"""
+    try:
+        from .science_deployment import append_blocks
+
+        return "\n\n".join(append_blocks())
+    except Exception:
+        return ""
 
 
 def _effective_system_prompts() -> tuple:
     """Effective main-agent system prompt: default with skills swap, optionally
     overridden by the settings-page custom prompt (skills listing re-appended);
     the subagent prompt keeps the built-in text."""
+    from .science_deployment import augment_system_prompt
+
     system, sub_system = _default_system_prompts()
     cfg = _load_system_prompt_config()
     if cfg.get("enabled"):
@@ -671,6 +686,8 @@ def _effective_system_prompts() -> tuple:
         if custom:
             listing = _agent_tools_module().skill_loader.get_descriptions()
             system = f"{custom}\n\n{listing}"
+    # 部署的末尾追加段在 settings 覆盖之后也要生效(它属于底座, 不属于用户覆盖)
+    system = augment_system_prompt(system)
     return system, sub_system
 
 

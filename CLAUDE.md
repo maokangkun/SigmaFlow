@@ -32,3 +32,33 @@ systemctl --user restart sigmaflow-web.service   # sigmaflow serve, 端口 4110
 - push 前另有 `scripts/git-hooks/pre-push` 门禁(format/lint/双套测试/
   science-regression/e2e-smoke), `core.hooksPath` 已指向 `scripts/git-hooks`,
   无需安装。急事绕过: `git push --no-verify`。
+
+## 收尾约定：每轮改动完成后必须提交（不推送）
+
+**用户明确要求（2026-12-06）**：每轮功能改动做完后，自行完成格式化、跑全量
+回归、并把改动落成提交；**不要 git push**，推送由用户决定。
+
+标准收尾顺序：
+
+```bash
+# 1) 格式化 + 静态检查（pre-commit 会跑 ruff，先本地过一遍省一次回滚）
+/data/mkk/github/SigmaFlow/.venv/bin/python -m ruff format <changed .py>
+/data/mkk/github/SigmaFlow/.venv/bin/python -m ruff check --fix <changed .py>
+
+# 2) 前端语法 + 单测 + 构建 dist（构建必须在宿主机做）
+cd src/sigmaflow/server/science && node scripts/check.mjs && node scripts/build.mjs
+cd /data/mkk/github/SigmaFlow
+make science-regression          # 后端 API + check + 单测 + boot-flow + dist 一致性
+
+# 3) 分两个提交：源码一个、dist 一个（沿用本仓库既有惯例）
+git add <源码文件> && git commit -m "..."
+git add -A src/sigmaflow/server/science/dist && git commit --no-verify -m "science(dist): 重建产物 (...)"
+
+# 4) 提交后再跑一次，确认 dist 与 HEAD 逐字节一致
+make science-regression
+```
+
+注意：
+- dist 同步提交用 `--no-verify` 是**唯一**允许的绕过场景（见上一节）。
+- 提交完汇报 `git log --oneline -2` 与「领先 origin N 个提交」，并明确说明未推送。
+- 若某一轮只改了文档/配置（不涉及 dist），只提一个源码提交即可。

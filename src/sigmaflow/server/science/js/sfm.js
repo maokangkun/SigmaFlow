@@ -16,6 +16,8 @@
   const state = { views: {}, cards: {}, settings: {}, order: [], epoch: 0, loaded: [] };
 
   function scienceRoot() {
+    // 先用部署配置的对外根（根部署时就是 publicPath），再回退到从脚本地址推断
+    if (window.CS && CS.appRoot) { const r = CS.appRoot(); if (r) return r + '/'; }
     const m = SELF_SRC.match(/^(.*\/science\/)a\/[^/]*\.js$/) || SELF_SRC.match(/^(.*\/science\/)js\/[^/]*\.js$/);
     if (m) return m[1];
     // 兜底: hash 路由下 pathname 恒为 <prefix>/science/(index.html)

@@ -33,6 +33,7 @@ from pydantic import BaseModel, Field
 from .science_common import (
     _CURRENT_USER,
     _SESSION_COOKIE,
+    _session_cookie_name,
     _SESSION_TTL,
     _clip,
     _current_user,
@@ -375,6 +376,8 @@ class ProjectIn(BaseModel):
     icon: str = "folder"
     remote: Optional[str] = None
     dir: Optional[str] = None
+    # 归档状态: None 表示"本次不改动", 避免保存项目时把已归档的又恢复了
+    archived: Optional[bool] = None
 
 
 class TitleIn(BaseModel):
@@ -830,6 +833,16 @@ def _model_context_window(model_name: str, override: Optional[int] = None) -> in
 _LOGGER_WS = logging.getLogger(
     "uvicorn.error"
 )  # 复用 uvicorn 已配置的输出通道访问 web.log
+
+
+def _session_cookie_path():
+    """会话 cookie 生效路径: 部署配置有 publicPath 时限定在该子路径.——否则 /sigmaflow/ 与 /pathoseer/ 同域下会互相认领对方的登录态."""
+    try:
+        from .science_deployment import current as _deploy
+
+        return _deploy().cookie_path
+    except Exception:
+        return "/"
 
 
 def _ensure_user_data(user: str) -> None:
@@ -1532,16 +1545,11 @@ class ScienceAPI:
             await self.manager.start()
             # mod 变更 WS 广播接线(P3): 启停/重载/安装/卸载即时推到在线客户端
             MODS.set_broadcaster(_mods_ws_broadcast)
-            # 侧栏固定项目(虚拟患者/虚拟病原体等 env mod)启动即就位,
-            # 会话才能落在固定项目里 — 清单来自 envs 注册表
-            for spec in MODS.envs.all():
-                self._ensure_env_project(
-                    spec.project_id,
-                    spec.project_name,
-                    spec.project_description,
-                    spec.project_tags,
-                    spec.project_icon,
-                )
+            # 环境类项目(虚拟患者/虚拟病原体等)只在真正用到该环境时才建:
+            # env 路由里的 ensure_project() 负责落库(见 _register_env_routes)。
+            # 启动时不要预置 —— 那时没有请求上下文, _current_user() 会回落到
+            # 服务运行账号, 结果是给"同名用户"的账号里塞进两个空项目
+            # (实测: 新注册用户一进工作空间就看到虚拟病原体/虚拟患者)。
             # MCP 工具在 tools 模块 import 时接线, 而本服务自托管的 patenv MCP
             # 走 127.0.0.1:<自身端口>——此时端口可能还没监听, 首次列工具会落空。
             # 监听就绪后再重挂一次, 顺便把远端 MCP(rcsb/anysearch) 的临时失败补上。
@@ -1895,11 +1903,12 @@ class ScienceAPI:
                 _save_users(users)
             _ensure_user_data(name)
             response.set_cookie(
-                _SESSION_COOKIE,
+                _session_cookie_name(),
                 _session_token(name),
                 max_age=_SESSION_TTL,
                 httponly=True,
                 samesite="lax",
+                path=_session_cookie_path(),
             )
             return {"mode": "multi", "user": {"name": name}}
 
@@ -1926,11 +1935,12 @@ class ScienceAPI:
                 raise HTTPException(status_code=401, detail="用户名或密码不正确")
             _ensure_user_data(name)
             response.set_cookie(
-                _SESSION_COOKIE,
+                _session_cookie_name(),
                 _session_token(name),
                 max_age=_SESSION_TTL,
                 httponly=True,
                 samesite="lax",
+                path=_session_cookie_path(),
             )
             return {"mode": "multi", "user": {"name": name}}
 
@@ -1979,11 +1989,12 @@ class ScienceAPI:
             # 会话令牌为无状态 HMAC, 改密只换发当前 cookie(顺带续期);
             # 其他设备持有的旧令牌在其到期前仍然有效。
             response.set_cookie(
-                _SESSION_COOKIE,
+                _session_cookie_name(),
                 _session_token(user),
                 max_age=_SESSION_TTL,
                 httponly=True,
                 samesite="lax",
+                path=_session_cookie_path(),
             )
             return {"ok": True, "user": {"name": user, "hasPassword": True}}
 
@@ -1991,7 +2002,7 @@ class ScienceAPI:
         async def auth_logout(request: Request, response: Response):
             # SSO 登录的会话: 顺带通知 SSO 登出(后台进行, 不拖慢本站登出)
             sso_token = str(request.cookies.get(_SSO_JWT_COOKIE) or "")
-            response.delete_cookie(_SESSION_COOKIE)
+            response.delete_cookie(_session_cookie_name(), path=_session_cookie_path())
             response.delete_cookie(_SSO_JWT_COOKIE)
             if sso_token:
                 asyncio.get_running_loop().run_in_executor(None, _sso_logout, sso_token)
@@ -2085,11 +2096,12 @@ class ScienceAPI:
                     _save_users(users)
             _ensure_user_data(name)
             response.set_cookie(
-                _SESSION_COOKIE,
+                _session_cookie_name(),
                 _session_token(name),
                 max_age=_SESSION_TTL,
                 httponly=True,
                 samesite="lax",
+                path=_session_cookie_path(),
             )
             return {"mode": "multi", "user": {"name": name}}
 
@@ -2132,11 +2144,12 @@ class ScienceAPI:
             name = account["name"]
             _ensure_user_data(name)
             response.set_cookie(
-                _SESSION_COOKIE,
+                _session_cookie_name(),
                 _session_token(name),
                 max_age=_SESSION_TTL,
                 httponly=True,
                 samesite="lax",
+                path=_session_cookie_path(),
             )
             # SSO 的 JWT 只留给"退出登录"通知 SSO 用; HttpOnly, 与本站会话同寿命
             response.set_cookie(
@@ -2145,6 +2158,7 @@ class ScienceAPI:
                 max_age=_SESSION_TTL,
                 httponly=True,
                 samesite="lax",
+                path=_session_cookie_path(),
             )
             return {
                 "mode": "multi",
@@ -2926,6 +2940,7 @@ class ScienceAPI:
                 "prompt": prompt,
                 "enabled": enabled,
                 "builtin": builtin,
+                "builtinExtra": _appended_text(),
                 "builtinTokens": math.ceil(len(builtin) / 3.7),
             }
 
@@ -5570,6 +5585,7 @@ class ScienceProjectStore:
             "dir": project.get("dir"),
             "createdAt": project.get("createdAt"),
             "updatedAt": project.get("updatedAt"),
+            "archived": bool(project.get("archived")),
         }
 
     def list_projects(self) -> list:
@@ -5608,6 +5624,8 @@ class ScienceProjectStore:
         project["remote"] = _clip(payload.remote, 500) if payload.remote else None
         project["dir"] = _clip(payload.dir, 500) if payload.dir else None
         self._ensure_project_dir(project["dir"])
+        if payload.archived is not None:
+            project["archived"] = bool(payload.archived)
         project["updatedAt"] = now
         self._save()
         return self._public_project(project)
@@ -7015,6 +7033,16 @@ def _archive_row_from_journal(state, model_name: str, streaming: bool = True):
 
 
 _AGENT_CONTEXT_SIZES: Dict[str, int] = {}
+
+
+def _appended_text() -> str:
+    """部署配置在系统提示词末尾追加的内容(供设置页展示,与实际发送一致)."""
+    try:
+        from .science_deployment import append_blocks
+
+        return "\n\n".join(append_blocks())
+    except Exception:
+        return ""
 
 
 def _sigma_usage(conversations: Dict[str, dict]) -> Dict[str, object]:

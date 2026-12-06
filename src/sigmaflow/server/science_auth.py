@@ -17,6 +17,7 @@ from typing import Any, Dict
 
 from .science_common import (
     _SESSION_COOKIE,
+    _session_cookie_name,
     _SESSION_TTL,
     _current_user,
     _multi_user,
@@ -101,7 +102,7 @@ def _user_from_token(token: str) -> str:
 def _cookie_user(request: Any) -> str:
     """从 Request 或 raw ASGI scope 解析会话用户(两者 cookie 形态不同)。"""
     try:
-        raw = request.cookies.get(_SESSION_COOKIE)
+        raw = request.cookies.get(_session_cookie_name())
     except Exception:
         raw = ""
     if raw:
@@ -120,7 +121,7 @@ def _cookie_user(request: Any) -> str:
                     jar.load(v.decode("latin-1"))
                 except Exception:  # noqa: BLE001
                     pass
-        m = jar.get(_SESSION_COOKIE, None)
+        m = jar.get(_session_cookie_name(), None)
         raw = m.value if m else ""
     return _user_from_token(raw) if raw else ""
 

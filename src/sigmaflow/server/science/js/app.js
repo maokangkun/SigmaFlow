@@ -70,7 +70,7 @@
   // 执行追踪(移植自 admin traces 页): API 在应用根命名空间 /admin/api(与
   // workspace 同因), 不能走 CS.api.url(会被拼进 /api 根); 401 交登录浮层
   CS.tracing = {
-    base() { const m = location.pathname.match(/^(.*)\/science\//); return (m ? m[1] : '') + '/admin/api'; },
+    base() { return CS.appRoot() + '/admin/api'; },
     async _fetch(path, opts = {}) {
       const r = await fetch(this.base() + path, { credentials: 'include', ...opts, headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) } });
       if (r.status === 401) { if (typeof CS.handleAuthLoss === 'function') setTimeout(() => { try { CS.handleAuthLoss(); } catch {} }, 0); throw new Error('未登录'); }
@@ -3941,7 +3941,18 @@ CS.liveBlocks = {
       const lastRun = CS.state.runs.filter(r=>r.projectId===id).at(-1);
       CS.state.currentRunId = lastRun?.id || null; CS.save(); CS.navigate(lastRun ? 'chat' : 'home');
     },
-    'archive-project': id => { const p = CS.state.projects.find(p=>p.id===id); p.archived = !p.archived; CS.save(); CS.closeModal(); CS.render(); CS.toast(p.archived ? '项目已归档；数据与任务记录仍保留。' : '项目已恢复。'); },
+    'archive-project': async id => {
+      const p = CS.state.projects.find(x => x.id === id); if (!p) return;
+      const next = !p.archived;
+      // 先写回服务端: 归档是跨设备/刷新后仍需保持的状态, 不能只存在本机缓存
+      try {
+        await CS.api.request('/projects', { method: 'POST', body: JSON.stringify({ id: p.id, name: p.name, description: p.description || '', tags: p.tags || [], icon: p.icon || 'folder', remote: p.remote || null, dir: p.dir || null, archived: next }) });
+        p.archived = next; CS.save(); CS.closeModal(); CS.render();
+        CS.toast(next ? '项目已归档；数据与任务记录仍保留。' : '项目已恢复。');
+      } catch (err) {
+        CS.toast('归档失败：' + CS.api.friendlyError(err), 'error');
+      }
+    },
     'demo-start': () => openNewTask('请使用 PBMC 演示数据，展示从质量检查、细胞图谱到表达特征和分析记录的完整过程。执行前先让我确认计划。','singlecell',['ds-pbmc','ds-meta'].filter(id=>CS.state.datasets.some(d=>d.id===id))),
     'literature-plan': () => openNewTask('围绕单细胞 RNA-seq 数据分析，整理一份可追溯的文献阅读清单。','literature'),
     'close-modal': () => CS.closeModal(),
@@ -4428,7 +4439,7 @@ CS.liveBlocks = {
   // 必须等它完成再加载模型列表，否则首次访问（无痕窗口/新设备）会用错误地址拉取。
   CS.api.detectEndpoint = async () => {
     const probe = async base => { try { const r = await fetch(base.replace(/\/$/, '') + '/health'); if (!r.ok) return false; return (await r.json()).status === 'ok'; } catch { return false; } };
-    const match = location.pathname.match(/^(\/[a-zA-Z0-9_-]+)\/science\/?$/);
+    const match = CS.appRoot() ? [null, CS.appRoot()] : location.pathname.match(/^(\/[a-zA-Z0-9_-]+)\/science\/?$/);
     const candidates = [];
     if (CS.state.settings.endpoint) candidates.push(CS.state.settings.endpoint);
     if (match) candidates.push(match[1] + '/api');
@@ -4454,7 +4465,7 @@ CS.liveBlocks = {
       // (含虚拟患者/虚拟病原体等环境项目)会被写进新账号的存储(实测串号)。
       // 新账号项目列表为空就保持空白, 不再预置/回填任何项目
       const data = await CS.api.modelCall('project.list', 'GET', '/projects');
-      CS.state.projects = (data.projects || []).map(p => ({ ...p, created: p.createdAt ? new Date(p.createdAt).toISOString().slice(0, 10) : CS.today(), updated: p.updatedAt ? new Date(p.updatedAt).toISOString().slice(0, 10) : CS.today(), archived: false }));
+      CS.state.projects = (data.projects || []).map(p => ({ ...p, created: p.createdAt ? new Date(p.createdAt).toISOString().slice(0, 10) : CS.today(), updated: p.updatedAt ? new Date(p.updatedAt).toISOString().slice(0, 10) : CS.today(), archived: !!p.archived }));
       if (CS.state.projects.length && !CS.state.projects.some(p => p.id === CS.state.projectId)) CS.state.projectId = CS.state.projects[0].id;
       CS.save(); CS.emit('render');
     } catch (error) { /* 服务器不可用时保持本地项目列表 */ }

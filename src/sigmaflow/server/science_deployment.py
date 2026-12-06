@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Any, Dict, List, Optional
 
 DEFAULT_TITLE = "SigmaFlow Science"
@@ -74,6 +75,27 @@ class Deployment:
             raw = "/" + raw
         return raw.rstrip("/") or DEFAULT_API_BASE
 
+    # ---- 公开路径: 部署在代理后面时的对外前缀(/pathoseer).
+    # 服务端看不见这个前缀(代理已剥掉), 但会话 cookie 的 path 必须写对，
+    # 否则两套系统会互相认为对方的登录状态。
+    @property
+    def public_path(self) -> str:
+        raw = str(self.raw.get("publicPath") or "").strip()
+        if not raw or not raw.startswith("/"):
+            return ""
+        return raw.rstrip("/")[:80]
+
+    @property
+    def cookie_path(self) -> str:
+        """会话 cookie 的 path: 有 publicPath 时限定在该子路径下。"""
+        base = self.public_path
+        return (base + "/") if base else "/"
+
+    # ---- 展示页落地: 部署可要求对外根路径直接就是 science 应用
+    # (而不是先进一个营销首页再点进去)
+    def serve_science_at_root(self) -> bool:
+        return bool((self.raw.get("pages") or {}).get("serveEntryAtRoot"))
+
     # ---- 默认值
     def defaults(self) -> Dict[str, Any]:
         src = self.raw.get("defaults") or {}
@@ -117,6 +139,8 @@ class Deployment:
             "short": self.short_title,
             "tagline": self.tagline,
             "apiBase": self.api_base,
+            "publicPath": self.public_path,
+            "serveEntryAtRoot": self.serve_science_at_root(),
             "defaults": self.defaults(),
             "hiddenNav": self.hidden_nav(),
             "features": {
@@ -162,3 +186,77 @@ def render_js() -> str:
     """给前端早期同步加载的最小脚本(避免主题/标题闪一下默认值)."""
     payload = json.dumps(current().public(), ensure_ascii=False)
     return "window.__DEPLOY = %s;\n" % payload
+
+
+# ---------------------------------------------------------------- 提示词渲染
+
+_FILE_CACHE: Dict[str, tuple] = {}  # path -> (mtime, text)
+_PLACEHOLDER = re.compile(r"\{\{\s*file:([^}]+?)\s*\}\}")
+_MAX_FRAGMENT_BYTES = 512 * 1024
+
+
+def _read_text(path: str) -> str:
+    """读一个提示词片段文件, 按 mtime 缓存.
+
+    缓存 key 带 mtime, 所以文件被改写后下一次读取自动取新内容 —— 这就是
+    "文档更新后提示词跟着更新" 的实现方式, 不需要重启服务.
+    """
+    try:
+        st = os.stat(path)
+    except OSError as err:
+        return "[提示词片段未能读取: %s (%s)]" % (path, err.strerror or err)
+    hit = _FILE_CACHE.get(path)
+    if hit and hit[0] == st.st_mtime:
+        return hit[1]
+    if st.st_size > _MAX_FRAGMENT_BYTES:
+        return "[提示词片段过大, 已跳过: %s]" % path
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError as err:
+        return "[提示词片段未能读取: %s (%s)]" % (path, err.strerror or err)
+    _FILE_CACHE[path] = (st.st_mtime, text)
+    return text
+
+
+def expand_placeholders(text: str) -> str:
+    """展开 {{file:/abs/path}}: 把文件内容原样嵌入.
+
+    只接受绝对路径; 读不到时留一句明确的占位说明, 而不是静默丢弃 ——
+    提示词缺段很难被发现。
+    """
+    if not text or "{{" not in text:
+        return text
+
+    def repl(match):
+        path = match.group(1).strip()
+        if not os.path.isabs(path):
+            return "[提示词片段需要绝对路径: %s]" % path
+        return _read_text(path).rstrip("\n")
+
+    return _PLACEHOLDER.sub(repl, text)
+
+
+def append_blocks(dep: "Deployment" = None) -> List[str]:
+    """systemPrompt.append / appendFiles 里的末尾追加段."""
+    src = (dep or current()).raw.get("systemPrompt") or {}
+    blocks: List[str] = []
+    for item in src.get("append") or []:
+        if isinstance(item, str) and item.strip():
+            blocks.append(expand_placeholders(item).strip("\n"))
+    for path in src.get("appendFiles") or []:
+        if isinstance(path, str) and path.strip():
+            p = path.strip()
+            if not os.path.isabs(p):
+                blocks.append("[提示词文件需要绝对路径: %s]" % p)
+            else:
+                blocks.append(_read_text(p).strip("\n"))
+    return [b for b in blocks if b]
+
+
+def augment_system_prompt(system: str) -> str:
+    """把部署配置的末尾追加段拼到系统提示词末尾."""
+    blocks = append_blocks()
+    if not blocks:
+        return system
+    return system.rstrip() + "\n\n" + "\n\n".join(blocks) + "\n"

@@ -6,7 +6,10 @@
   // (history 只在浏览器存在; 无 DOM 环境(check.mjs/node)下跳过)
   if (typeof history !== 'undefined' && 'scrollRestoration' in history) history.scrollRestoration = 'manual';
   if (typeof window !== 'undefined' && window.scrollTo) window.scrollTo(0, 0);
-  const key = 'sigmaflow-science.workspace.v1';
+  // 同域下可能并存多套部署(/…/sigmaflow/ 与 /…/pathoseer/): 缓存键加上部署前缀,
+  // 否则两套系统会互相读到对方的主题、侧栏开关与项目缓存。未配置时保持原键名不变。
+  const key = 'sigmaflow-science.workspace.v1'
+    + (((typeof window !== 'undefined' && window.__DEPLOY) || {}).publicPath || '').replace(/[^a-z0-9]+/gi, '-');
   // 部署配置(服务端注入 window.__DEPLOY): 标题/主题/隐藏页面/功能开关。
   // 未注入时一切保持原样(即 SigmaFlow Science 默认)。
   const DEPLOY = (typeof window !== 'undefined' && window.__DEPLOY) || {};
@@ -14,6 +17,13 @@
   CS.brand = DEPLOY.title || 'SigmaFlow Science';
   CS.brandShort = DEPLOY.short || CS.brand;
   CS.feature = name => !(DEPLOY.features && DEPLOY.features[name] === false);
+  // 应用根路径(对外前缀): 部署在根上时为 publicPath, 否则从 /…/science/ 推断。
+  // publicPath 是服务端知道的事，比从 location 猜更可靠。
+  CS.appRoot = () => {
+    if (DEPLOY.publicPath) return DEPLOY.publicPath;
+    const m = (typeof location !== 'undefined' ? location.pathname : '').match(/^(.*)\/science\//);
+    return m ? m[1] : '';
+  };
   // 部署在子路径下被反代剥掉前缀时(/pathoseer/api -> /api), 浏览器地址栏仍在 /pathoseer/science/, 相对资源会错;
   // 这里把这种形态重定向到带尾斜杠的地址。
   if (typeof location !== 'undefined' && /\/science$/.test(location.pathname) && !/{/.test(location.pathname)) {

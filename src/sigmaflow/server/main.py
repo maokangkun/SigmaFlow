@@ -58,9 +58,9 @@ class _GuardedWorkspaceStatic(StaticFiles):
                 jar.load(cookie)
             except Exception:  # noqa: BLE001 — 畸形 cookie 视为未登录
                 pass
-            from .science_auth import _SESSION_COOKIE, _user_from_token
+            from .science_auth import _session_cookie_name, _user_from_token
 
-            raw = jar.get(_SESSION_COOKIE, None)
+            raw = jar.get(_session_cookie_name(), None)
             token = raw.value if raw else ""
             if not (token and _user_from_token(token)):
                 from starlette.exceptions import HTTPException as _HE
@@ -264,6 +264,39 @@ class PipelineServer:
             )
             html = html.replace("</head>", inject + "</head>", 1)
             return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
+
+        if sci_root.exists() and _deploy_cfg().serve_science_at_root():
+            # 对外根路径就是 science 应用：直接渲染入口，不再跳转。
+            # dist 里的资源是相对路径(a/xxx.js、vendor/...、cell/...)，
+            # 根路径下会解析成 /…/a/xxx.js，所以这些子树也要在根上可用。
+            from fastapi.staticfiles import StaticFiles as _SF
+
+            import functools
+            from fastapi.responses import FileResponse as _FR
+
+            async def _root_asset(sub: str, file_path: str):
+                # 根部署时的相对资源: /a/x.js -> dist/a/x.js (防目录穿越)
+                base = (sci_root / sub).resolve()
+                target = (base / file_path).resolve()
+                if not str(target).startswith(str(base) + "/") or not target.is_file():
+                    from fastapi import HTTPException as _HE2
+
+                    raise _HE2(status_code=404, detail="not found")
+                return _FR(str(target))
+
+            for _p in ("/", "/index.html"):
+                self.app.add_api_route(_p, _science_index, methods=["GET"])
+            for _sub in ("a", "vendor", "cell", "patient"):
+                if (sci_root / _sub).is_dir():
+                    self.app.add_api_route(
+                        "/" + _sub + "/{file_path:path}",
+                        functools.partial(_root_asset, _sub),
+                        methods=["GET"],
+                    )
+            # UI mod 资源: 前端在根部署下拼 /m/<id>/entry.js
+            self.app.add_api_route(
+                "/m/{mod_id}/{file_path:path}", mod_ui_asset, methods=["GET"]
+            )
 
         if sci_root.exists():
             for _p in ("/science", "/science/", "/science/index.html"):
