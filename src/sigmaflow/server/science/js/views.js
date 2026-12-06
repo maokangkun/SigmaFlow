@@ -1413,7 +1413,10 @@ V.ctxRing = () => {
     // 部署前缀自适应: science 挂在 <prefix>/science/ 下时, /workspace/ 是
     // <prefix>/workspace/ — 根绝对路径会绕过前缀代理命中空响应(黑屏根因),
     // 从当前路径提取前缀拼入(<prefix>/workspace/); 根部署时前缀为空
-    const deployPrefix = CS.appRoot();
+    // 有部署配置时用 publicPath; 否则用地址栏前缀(反代剥前缀时 CS.deployPrefix
+    // 看到的是 /science/, 会让 iframe 指向 /workspace/ 而命中空响应(黑屏旧症))
+    const deployPrefix = CS.deployPrefix()
+      || (location.pathname.match(/^(\/[a-zA-Z0-9_-]+)\/science(\/|$)/) || ['', ''])[1];
     const src = deployPrefix + '/workspace/' + (wid ? `?embed=1&workflow=${encodeURIComponent(wid)}` : '?embed=1');
     const denied = CS.ui.flowDenied;
     const body = denied

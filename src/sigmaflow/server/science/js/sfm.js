@@ -16,8 +16,10 @@
   const state = { views: {}, cards: {}, settings: {}, order: [], epoch: 0, loaded: [] };
 
   function scienceRoot() {
-    // 先用部署配置的对外根（根部署时就是 publicPath），再回退到从脚本地址推断
-    if (window.CS && CS.appRoot) { const r = CS.appRoot(); if (r) return r + '/'; }
+    // 资源基址 = 本脚本所在目录的上一级(与 index.html 同目录)。不能用 appRoot():
+    // 前缀反代(handle_path)剥掉前缀后, 从 location 推出来的是 /science, 拼出的
+    // /science/m/... 在网关下命中 404 (实测 /sigmaflow/science/ 就是这种形态)。
+    if (window.CS && CS.assetBase) { const r = CS.assetBase(); if (r) return r + '/'; }
     const m = SELF_SRC.match(/^(.*\/science\/)a\/[^/]*\.js$/) || SELF_SRC.match(/^(.*\/science\/)js\/[^/]*\.js$/);
     if (m) return m[1];
     // 兜底: hash 路由下 pathname 恒为 <prefix>/science/(index.html)

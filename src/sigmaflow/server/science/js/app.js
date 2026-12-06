@@ -70,7 +70,7 @@
   // 执行追踪(移植自 admin traces 页): API 在应用根命名空间 /admin/api(与
   // workspace 同因), 不能走 CS.api.url(会被拼进 /api 根); 401 交登录浮层
   CS.tracing = {
-    base() { return CS.appRoot() + '/admin/api'; },
+    base() { return CS.deployPrefix() + '/admin/api'; },
     async _fetch(path, opts = {}) {
       const r = await fetch(this.base() + path, { credentials: 'include', ...opts, headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) } });
       if (r.status === 401) { if (typeof CS.handleAuthLoss === 'function') setTimeout(() => { try { CS.handleAuthLoss(); } catch {} }, 0); throw new Error('未登录'); }
@@ -4439,7 +4439,11 @@ CS.liveBlocks = {
   // 必须等它完成再加载模型列表，否则首次访问（无痕窗口/新设备）会用错误地址拉取。
   CS.api.detectEndpoint = async () => {
     const probe = async base => { try { const r = await fetch(base.replace(/\/$/, '') + '/health'); if (!r.ok) return false; return (await r.json()).status === 'ok'; } catch { return false; } };
-    const match = CS.appRoot() ? [null, CS.appRoot()] : location.pathname.match(/^(\/[a-zA-Z0-9_-]+)\/science\/?$/);
+    // 有部署配置时探测 <publicPath>/api; 无配置时用地址栏前缀(反代剥前缀的
+    // 部署只有地址栏能给出前缀), 根部署时 match 为 null, 只探测 /api。
+    const dp = CS.deployPrefix()
+      || (location.pathname.match(/^(\/[a-zA-Z0-9_-]+)\/science\/?$/) || [null, null])[1];
+    const match = dp ? [null, dp] : null;
     const candidates = [];
     if (CS.state.settings.endpoint) candidates.push(CS.state.settings.endpoint);
     if (match) candidates.push(match[1] + '/api');

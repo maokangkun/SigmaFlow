@@ -167,13 +167,6 @@ class PipelineServer:
                 raise HTTPException(status_code=404, detail="not found")
             return FileResponse(target)
 
-        # GET+HEAD: 浏览器动态 import 用 GET, 预取/探测用 HEAD
-        self.app.add_api_route(
-            "/science/m/{mod_id}/{file_path:path}",
-            mod_ui_asset,
-            methods=["GET", "HEAD"],
-        )
-
         api = PipelineAPI(pipeline_manager)
         task = TaskAPI(pipeline_manager)
         # 认证桥(S3): /workspace 的 API 与静态资源挂 science 鉴权 —
@@ -298,11 +291,18 @@ class PipelineServer:
                 "/m/{mod_id}/{file_path:path}", mod_ui_asset, methods=["GET"]
             )
 
-        if sci_root.exists():
-            for _p in ("/science", "/science/", "/science/index.html"):
-                self.app.add_api_route(_p, _science_index, methods=["GET"])
+        # UI mod 静态资源: /science/m/<mod-id>/... 按注册表现查目录伺服。
+        # 顺序要紧: app.mount 展开成 {path:path} 的全捕获路由, 命中即不再往下匹配,
+        # 所以必须注册在下面的 "/science/" 挂载之前(否则请求全被 StaticFiles 接管,
+        # 找不到文件就 404 —— /sigmaflow/science/m/example-ui/entry.js 就是这么 404 的)。
+        # GET+HEAD: 浏览器动态 import 用 GET, 预取/探测用 HEAD
+        self.app.add_api_route(
+            "/science/m/{mod_id}/{file_path:path}",
+            mod_ui_asset,
+            methods=["GET", "HEAD"],
+        )
 
-        # Science workspace
+        # Science workspace: /science/ 挂 dist(与历史行为一致)
         if sci_root.exists():
             self.app.mount(
                 "/science/",

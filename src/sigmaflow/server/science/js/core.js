@@ -17,12 +17,40 @@
   CS.brand = DEPLOY.title || 'SigmaFlow Science';
   CS.brandShort = DEPLOY.short || CS.brand;
   CS.feature = name => !(DEPLOY.features && DEPLOY.features[name] === false);
-  // 应用根路径(对外前缀): 部署在根上时为 publicPath, 否则从 /…/science/ 推断。
-  // publicPath 是服务端知道的事，比从 location 猜更可靠。
-  CS.appRoot = () => {
-    if (DEPLOY.publicPath) return DEPLOY.publicPath;
-    const m = (typeof location !== 'undefined' ? location.pathname : '').match(/^(.*)\/science\//);
+  // 三种"根"不要混用:
+  //   deployPrefix()  部署对外前缀: 根部署为 publicPath(如 /pathoseer), 否则空串。
+  //                   用于拼 <prefix>/api、<prefix>/workspace/。
+  //   appRoot()       science 应用根 <prefix>/science/; 未配置 publicPath 的部署由
+  //                   location 推断(把当前模块地址去重)。plague 等子应用相对它解析。
+  //   assetBase()     构建产物里的相对资源(/a/、/vendor/、/science/m/)所在目录 ——
+  //                   等于本模块地址去掉文件名。契约: 无论部署在 /science/ 还是
+  //                   /<prefix>/science/, 资源与 index.html 同目录; 不走 appRoot(),
+  //                   因为 Caddy 的 handle_path 会把 /sigmaflow/science/ 剥成 /science/,
+  //                   那时 appRoot() 推出来是 /science, 拼出的 /science/m/... 在网关下没有路由。
+  CS.deployPrefix = () => {
+    if (typeof DEPLOY.publicPath === 'string') return DEPLOY.publicPath;
+    const p = typeof location !== 'undefined' ? location.pathname : '';
+    const m = p.match(/^(.*)\/science(\/|$)/);
     return m ? m[1] : '';
+  };
+  CS.appRoot = () => {
+    const prefix = CS.deployPrefix();
+    if (!prefix) {
+      // 兜底: 从本模块地址推断(不看 location.pathname —— 前缀代理会剥掉前缀,
+      // 地址栏仍是 /<prefix>/science/ 而服务端只看到 /science/)。
+      const self = (typeof document !== 'undefined' && document.currentScript && document.currentScript.src) || '';
+      const m = self.match(/^(.*\/science\/)(?:a|js)\/[^/]*\.js$/);
+      if (m) return m[1].replace(/\/$/, '');
+    }
+    return prefix + '/science';
+  };
+  CS.assetBase = () => {
+    if (DEPLOY.assetBase) return String(DEPLOY.assetBase).replace(/\/$/, '');
+    const self = (typeof document !== 'undefined' && document.currentScript && document.currentScript.src) || '';
+    const m = self.match(/^(.*)\/[^/]*\.js$/);
+    if (m) return m[1];
+    const p = typeof location !== 'undefined' ? location.pathname : '';
+    return p.replace(/index\.html$/, '').replace(/\/$/, '');
   };
   // 部署在子路径下被反代剥掉前缀时(/pathoseer/api -> /api), 浏览器地址栏仍在 /pathoseer/science/, 相对资源会错;
   // 这里把这种形态重定向到带尾斜杠的地址。

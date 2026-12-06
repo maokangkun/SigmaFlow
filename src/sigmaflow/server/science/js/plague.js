@@ -8,7 +8,7 @@
  * ============================================================================= */
 (function (root) {
   'use strict';
-  var PL = ((window.CS && CS.appRoot) ? CS.appRoot() : '') + '/plague/';
+  var PL = ((window.CS && CS.deployPrefix) ? CS.deployPrefix() : '') + '/plague/';
   var SAVE_KEY = 'sf_plague_save';
 
   /* ---------- l10n(ui/l10n.js 同逻辑: 键=英文原文, 值=zh) ---------- */
