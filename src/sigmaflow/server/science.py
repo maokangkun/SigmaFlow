@@ -43,13 +43,14 @@ from .science_common import (
 )
 
 from .science_auth import (
-    _USER_REGISTRY_LOCK,
+    _users_registry_guard,
     _cookie_user,
     _hash_password,
     _load_users,
     _load_wechat_config,
     _save_users,
     _session_token,
+    _verify_password,
     _user_data_dir,
     _wechat_account_name,
     _wechat_appid,
@@ -1897,13 +1898,17 @@ class ScienceAPI:
             if len(password) < 6:
                 raise HTTPException(status_code=400, detail="密码至少 6 位")
             salt = secrets.token_bytes(16)
-            with _USER_REGISTRY_LOCK:
+            # PBKDF2(200k 轮)实测 66 ms/次: 必须在事件循环外算。放在 async def 里
+            # 直接算会冻住整个循环 —— 实测 200 人注册潮让 /api/health 卡 20 秒,
+            # 正在流式输出的会话一起停摆。
+            digest = await asyncio.to_thread(_hash_password, password, salt)
+            with _users_registry_guard():
                 users = _load_users()
                 if name in users:
                     raise HTTPException(status_code=409, detail="用户名已存在")
                 users[name] = {
                     "salt": salt.hex(),
-                    "hash": _hash_password(password, salt),
+                    "hash": digest,
                     "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 }
                 _save_users(users)
@@ -1932,11 +1937,10 @@ class ScienceAPI:
             if not isinstance(record, dict):
                 record = {}
             stored = str(record.get("hash") or "")
-            try:
-                salt = bytes.fromhex(str(record.get("salt") or ""))
-            except ValueError:
-                salt = b""
-            ok = stored and hmac.compare_digest(stored, _hash_password(password, salt))
+            # 同上: 校验也出循环, 否则每次登录同样冻 66 ms 全站
+            ok = await asyncio.to_thread(
+                _verify_password, password, str(record.get("salt") or ""), stored
+            )
             if not ok:
                 raise HTTPException(status_code=401, detail="用户名或密码不正确")
             _ensure_user_data(name)
@@ -1968,27 +1972,33 @@ class ScienceAPI:
             new_password = str(payload.newPassword or "")
             if len(new_password) < 6:
                 raise HTTPException(status_code=400, detail="新密码至少 6 位")
-            with _USER_REGISTRY_LOCK:
+            # 两次 PBKDF2 都在锁外、事件循环外算; 锁只覆盖 users.json 读改写。
+            users = _load_users()
+            record = users.get(user)
+            if not isinstance(record, dict):
+                raise HTTPException(status_code=404, detail="用户不存在")
+            stored = str(record.get("hash") or "")
+            if stored:
+                ok = await asyncio.to_thread(
+                    _verify_password,
+                    str(payload.oldPassword or ""),
+                    str(record.get("salt") or ""),
+                    stored,
+                )
+                if not ok:
+                    # 401 会触发前端统一的会话丢失处理(弹登录层),
+                    # 旧密码错误属于校验失败, 用 400 区分。
+                    raise HTTPException(status_code=400, detail="当前密码不正确")
+            new_salt = secrets.token_bytes(16)
+            new_hash = await asyncio.to_thread(_hash_password, new_password, new_salt)
+            with _users_registry_guard():
+                # 锁内重读: 校验与写入之间可能有人改过(例如管理员重置密码)
                 users = _load_users()
                 record = users.get(user)
                 if not isinstance(record, dict):
                     raise HTTPException(status_code=404, detail="用户不存在")
-                stored = str(record.get("hash") or "")
-                try:
-                    salt = bytes.fromhex(str(record.get("salt") or ""))
-                except ValueError:
-                    salt = b""
-                if stored:
-                    ok = hmac.compare_digest(
-                        stored, _hash_password(str(payload.oldPassword or ""), salt)
-                    )
-                    if not ok:
-                        # 401 会触发前端统一的会话丢失处理(弹登录层),
-                        # 旧密码错误属于校验失败, 用 400 区分。
-                        raise HTTPException(status_code=400, detail="当前密码不正确")
-                new_salt = secrets.token_bytes(16)
                 record["salt"] = new_salt.hex()
-                record["hash"] = _hash_password(new_password, new_salt)
+                record["hash"] = new_hash
                 record["passwordUpdatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%S")
                 users[user] = record
                 _save_users(users)
@@ -2078,7 +2088,7 @@ class ScienceAPI:
             )
             nickname = _clip(str(userinfo.get("nickname") or ""), 48)
             name = ""
-            with _USER_REGISTRY_LOCK:
+            with _users_registry_guard():
                 users = _load_users()
                 for rec_name, rec in users.items():
                     wx = rec.get("wechat") if isinstance(rec, dict) else None
@@ -6257,7 +6267,7 @@ def _atomic_save(path: Path, payload: str) -> None:
     tmp + rename 保证磁盘上任意时刻只有"完整旧库"或"完整新库",
     .bak 额外保住上一版本供损坏回退。tmp 阶段失败时主库未被触碰。
     """
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
         tmp.write_text(payload, encoding="utf-8")
         if path.exists():

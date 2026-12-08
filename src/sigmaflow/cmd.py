@@ -67,6 +67,15 @@ def setup_args():
         default=False,
         help="enable auto-reload when serving (uvicorn reload)",
     )
+    serve_parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help=(
+            "多进程分片数(按会话粘性): 同一用户的请求固定落到同一 worker。"
+            "默认 1(单进程); 也可用 SIGMAFLOW_WORKERS 指定"
+        ),
+    )
 
     # agent
     agent_parser = subparsers.add_parser("agent", help="Agent mode")
@@ -247,6 +256,24 @@ def main():
             # reload 模式下 build_server 由 uvicorn 另外导入, 只能经环境变量传配置
             if getattr(args, "config", None):
                 os.environ["SIGMAFLOW_DEPLOYMENT"] = str(args.config)
+
+            from .server import science_workers as _workers_mod
+
+            requested = getattr(args, "workers", None)
+            if requested is not None:
+                os.environ["SIGMAFLOW_WORKERS"] = str(max(1, int(requested)))
+            n_workers = _workers_mod.worker_count()
+            if n_workers > 1:
+                if args.reload:
+                    raise SystemExit(
+                        "--workers 与 --reload 不能同时用: 分片引导进程自己拉起 worker"
+                    )
+                raise SystemExit(
+                    _workers_mod.serve_sharded(
+                        port, getattr(args, "config", None), n_workers
+                    )
+                )
+
             reload_dirs = [str(Path(__file__).resolve().parents[1])]
             uvicorn.run(
                 "sigmaflow.cmd:build_server" if args.reload else build_server(args),

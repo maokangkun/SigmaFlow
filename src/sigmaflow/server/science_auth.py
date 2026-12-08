@@ -2,6 +2,7 @@
 
 由 science.py 路由层调用; _ensure_user_data 因跨界 seed skills 保留在 science.py。"""
 
+import fcntl
 import hashlib
 import hmac
 import json
@@ -9,6 +10,7 @@ import os
 import secrets
 import threading
 import time
+from contextlib import contextmanager
 import urllib.parse
 import urllib.request
 
@@ -24,7 +26,35 @@ from .science_common import (
     _science_data_root,
 )
 
+# users.json 的读改写要同时防两把锁: 进程内多线程用 threading.Lock,
+# 跨进程(多 worker 分片时同机共享一个数据目录)用 fcntl.flock 锁文件。
+# 只有线程锁时, 两个 worker 各自"读全表→改一行→写全表"会互相吞掉对方新建的账号。
 _USER_REGISTRY_LOCK = threading.Lock()
+_REGISTRY_LOCK_SUFFIX = ".lock"
+
+
+@contextmanager
+def _users_registry_guard():
+    """跨进程 + 跨线程地独占 users.json 的读改写段。
+
+    拿不到锁文件时降级为纯线程锁(与改造前一致), 不因锁本身而失败。
+    """
+    with _USER_REGISTRY_LOCK:
+        lock_path = _users_registry_path() + _REGISTRY_LOCK_SUFFIX
+        try:
+            os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+            fh = open(lock_path, "a+")
+        except OSError:
+            yield
+            return
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                fh.close()
 
 
 def _users_registry_path() -> str:
@@ -43,7 +73,8 @@ def _load_users() -> dict:
 def _save_users(users: dict) -> None:
     path = _users_registry_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
+    # tmp 名带 pid: 多 worker 共用 users.json.tmp 会让两路写互相截断
+    tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(users, fh, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
@@ -53,25 +84,65 @@ def _hash_password(password: str, salt: bytes) -> str:
     return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200_000).hex()
 
 
-def _session_secret() -> bytes:
-    """Stable HMAC secret persisted in the shared data root."""
-    path = os.path.join(_science_data_root(), "session_secret")
+def _verify_password(password: str, salt_hex: str, stored: str) -> bool:
+    """校验密码(纯同步, 不碰网络与文件)。
+
+    调用方必须在事件循环外执行 —— 单次 PBKDF2 实测 66 ms, 在 async def 里直接算
+    会把整个事件循环(含正在流式输出的会话)冻住: 200 人注册潮实测全站卡 20 秒。
+    """
+    if not stored:
+        return False
     try:
-        with open(path, encoding="utf-8") as fh:
-            value = fh.read().strip()
+        salt = bytes.fromhex(str(salt_hex or ""))
+    except ValueError:
+        salt = b""
+    return hmac.compare_digest(stored, _hash_password(password, salt))
+
+
+def _session_secret() -> bytes:
+    """Stable HMAC secret persisted in the shared data root.
+
+    首次生成必须在排他锁里做: 多 worker 同时启动时, 若各自生成一份再 rename,
+    后写者会覆盖先写者 —— 于是先拿到 cookie 的 worker 签出的令牌, 在另一个
+    worker 上验签失败, 表现为"登录成功, 下一个请求 401", 且只有一部分概率。
+    """
+    path = os.path.join(_science_data_root(), "session_secret")
+    value = _read_session_secret(path)
+    if value:
+        return value.encode("utf-8")
+    try:
+        os.makedirs(_science_data_root(), exist_ok=True)
+        fd = os.open(path + ".lock", os.O_RDWR | os.O_CREAT, 0o644)
     except OSError:
-        value = ""
-    if not value:
+        return secrets.token_hex(32).encode("utf-8")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        # 拿到锁后重读: 另一个进程可能刚写好了
+        value = _read_session_secret(path)
+        if value:
+            return value.encode("utf-8")
         value = secrets.token_hex(32)
         try:
-            os.makedirs(_science_data_root(), exist_ok=True)
-            tmp = path + ".tmp"
+            tmp = f"{path}.{os.getpid()}.tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
                 fh.write(value)
             os.replace(tmp, path)
-        except Exception:
+        except OSError:
             pass
-    return value.encode("utf-8")
+        return value.encode("utf-8")
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _read_session_secret(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
 
 
 def _session_token(user: str) -> str:

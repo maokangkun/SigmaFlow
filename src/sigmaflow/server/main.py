@@ -74,6 +74,17 @@ class PipelineServer:
     def __init__(self, pipeline_manager=None):
         self.app = FastAPI(title="Sigmaflow Server")
 
+        @self.app.on_event("startup")
+        async def _tune_runtime() -> None:
+            """进程级运行时调优(默认线程池上限)。
+
+            放在 startup 而不是 build_server: set_default_executor 是事件循环的
+            方法, 而 build_server 在建循环之前就被 uvicorn 调用了。
+            """
+            from .science_runtime import tune_default_executor
+
+            await tune_default_executor()
+
         @self.app.middleware("http")
         async def access_stats(request, call_next):
             """访问统计: 按 IP/UA/状态码按天聚合(见 science_metrics)。

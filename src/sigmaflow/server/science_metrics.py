@@ -306,8 +306,14 @@ class AccessLog:
             self._last_flush = now
             self._dirty = False
             self._prune()
+            # 多 worker 分片时每个进程只看到自己那部分请求: 落盘前先把磁盘上
+            # 已有的计数**并入**本次快照, 否则后写的会把别人的统计整段抹掉。
+            on_disk = self._read_named(self._path())
+            if on_disk:
+                self._merge_days(on_disk)
             payload = {"v": 1, "updated": int(now * 1000), "days": self._days}
-        tmp = self._path() + ".tmp"
+        # tmp 名带 pid: 多 worker 共用 access.json.tmp 会让两路写互相截断
+        tmp = f"{self._path()}.{os.getpid()}.tmp"
         try:
             os.makedirs(os.path.dirname(tmp), exist_ok=True)
             with open(tmp, "w", encoding="utf-8") as fh:
@@ -315,6 +321,68 @@ class AccessLog:
             os.replace(tmp, self._path())
         except Exception:
             pass  # 统计失败不影响请求
+
+    # ---- 多进程合并
+    def _read_named(self, path: str) -> dict:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            return {}
+        days = data.get("days") if isinstance(data, dict) else None
+        return days if isinstance(days, dict) else {}
+
+    def _merge_days(self, other: dict) -> None:
+        """把另一份按天聚合计数并入自身(只增不减, 幂等)。"""
+        for day, ob in (other or {}).items():
+            if not isinstance(ob, dict):
+                continue
+            mine = self._days.setdefault(
+                day,
+                {
+                    "hits": 0,
+                    "ips": {},
+                    "ipsOther": 0,
+                    "users": {},
+                    "status": {"2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0},
+                    "kinds": {"page": 0, "api": 0, "static": 0},
+                    "hours": [0] * 24,
+                    "ua": {},
+                    "errors": {},
+                },
+            )
+            mine["hits"] = max(int(mine.get("hits") or 0), int(ob.get("hits") or 0))
+            mine["ipsOther"] = max(
+                int(mine.get("ipsOther") or 0), int(ob.get("ipsOther") or 0)
+            )
+            for key in ("ips", "users", "ua", "errors"):
+                src = ob.get(key) or {}
+                if not isinstance(src, dict):
+                    continue
+                dst = mine.setdefault(key, {})
+                for k, v in src.items():
+                    try:
+                        dst[k] = max(int(dst.get(k) or 0), int(v or 0))
+                    except (TypeError, ValueError):
+                        dst.setdefault(k, v)
+            for key in ("status", "kinds"):
+                src = ob.get(key) or {}
+                if not isinstance(src, dict):
+                    continue
+                dst = mine.setdefault(key, {})
+                for k, v in src.items():
+                    try:
+                        dst[k] = max(int(dst.get(k) or 0), int(v or 0))
+                    except (TypeError, ValueError):
+                        pass
+            src_hours = ob.get("hours") or []
+            if isinstance(src_hours, list):
+                dst_hours = mine.setdefault("hours", [0] * 24)
+                for i, v in enumerate(src_hours[:24]):
+                    try:
+                        dst_hours[i] = max(int(dst_hours[i] or 0), int(v or 0))
+                    except (TypeError, ValueError):
+                        pass
 
     # ---- 记录
     def record(

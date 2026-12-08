@@ -27,7 +27,7 @@ import urllib.request
 from typing import Any, Dict, Optional, Tuple
 
 from .science_auth import (
-    _USER_REGISTRY_LOCK,
+    _users_registry_guard,
     _load_users,
     _request_base_url,
     _save_users,
@@ -355,7 +355,7 @@ def _sso_bind_account(info: dict) -> dict:
         "nickname": _clip(info.get("nickname") or "", 48),
         "avatar": _clip(info.get("avatar") or "", 512),
     }
-    with _USER_REGISTRY_LOCK:
+    with _users_registry_guard():
         users = _load_users()
         name = ""
         for rec_name, rec in users.items():

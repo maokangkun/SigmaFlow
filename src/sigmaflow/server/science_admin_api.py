@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -24,7 +25,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from .science_auth import (
-    _USER_REGISTRY_LOCK,
+    _users_registry_guard,
     _cookie_user,
     _hash_password,
     _load_users,
@@ -483,13 +484,15 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
         if len(password) < 6:
             raise HTTPException(status_code=400, detail="密码至少 6 位")
         salt = secrets.token_bytes(16)
-        with _USER_REGISTRY_LOCK:
+        # 与注册接口同理: PBKDF2 出事件循环, 锁只护 users.json 读改写
+        digest = await asyncio.to_thread(_hash_password, password, salt)
+        with _users_registry_guard():
             users = _load_users()
             if name in users:
                 raise HTTPException(status_code=409, detail="用户名已存在")
             users[name] = {
                 "salt": salt.hex(),
-                "hash": _hash_password(password, salt),
+                "hash": digest,
                 "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
             }
             _save_users(users)
@@ -507,12 +510,13 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
         if len(password) < 6:
             raise HTTPException(status_code=400, detail="密码至少 6 位")
         salt = secrets.token_bytes(16)
-        with _USER_REGISTRY_LOCK:
+        digest = await asyncio.to_thread(_hash_password, password, salt)
+        with _users_registry_guard():
             users = _load_users()
             if name not in users:
                 raise HTTPException(status_code=404, detail="用户不存在")
             users[name]["salt"] = salt.hex()
-            users[name]["hash"] = _hash_password(password, salt)
+            users[name]["hash"] = digest
             _save_users(users)
         audit("user.reset_password", actor=_cookie_user(request) or "", target=name)
         return {"ok": True}
@@ -522,7 +526,7 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
         """删除账号. ``purge=true`` 同时删除其数据目录(默认保留, 便于误删恢复)."""
         if _is_admin(name) and _is_admin(_cookie_user(request) or ""):
             raise HTTPException(status_code=400, detail="不能删除管理员账号")
-        with _USER_REGISTRY_LOCK:
+        with _users_registry_guard():
             users = _load_users()
             if name not in users:
                 raise HTTPException(status_code=404, detail="用户不存在")

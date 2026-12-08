@@ -127,7 +127,7 @@ def _load_tool_overrides() -> Dict[str, dict]:
 def _save_tool_overrides(overrides: Dict[str, dict]) -> None:
     path = _tool_config_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
+    tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump({"overrides": overrides}, fh, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
@@ -208,7 +208,7 @@ def _apply_token_updates(updates: dict) -> None:
             tokens[key] = text
         else:
             tokens.pop(key, None)
-    tmp = path + ".tmp"
+    tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump({"tokens": tokens}, fh, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
@@ -470,7 +470,7 @@ def _load_skill_overrides() -> Dict[str, dict]:
 def _save_skill_overrides(overrides: Dict[str, dict]) -> None:
     path = _skill_config_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
+    tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump({"overrides": overrides}, fh, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
@@ -815,7 +815,7 @@ def _save_mcp_servers(servers: Dict[str, dict], removed: Optional[list] = None) 
     payload: Dict[str, Any] = {"servers": servers}
     if removed:
         payload["removedBuiltins"] = sorted(str(x) for x in removed)
-    tmp = path + ".tmp"
+    tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
@@ -1000,7 +1000,7 @@ def _load_system_prompt_config() -> dict:
 def _save_system_prompt_config(cfg: dict) -> None:
     path = _system_prompt_config_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
+    tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(cfg, fh, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
@@ -1026,7 +1026,7 @@ def _load_memory_config() -> dict:
 def _save_memory_config(cfg: dict) -> None:
     path = _memory_config_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
+    tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(cfg, fh, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
@@ -1050,7 +1050,7 @@ def _load_compaction_config() -> dict:
 def _save_compaction_config(cfg: dict) -> None:
     path = _compaction_config_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
+    tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(cfg, fh, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
