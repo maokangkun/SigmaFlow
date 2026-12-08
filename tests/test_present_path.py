@@ -105,3 +105,38 @@ def test_fs_file_payload_relative_still_confined(tmp_path):
     with pytest.raises(HTTPException) as ei:
         science_fs._fs_file_payload({"dir": str(proj)}, "../../etc/hosts")
     assert ei.value.status_code == 403
+
+
+# ---- 项目缺省(无 projectId)时, 相对路径按个人目录回退 ----
+
+
+def test_fs_file_payload_relative_fallback_dir(tmp_path):
+    base = tmp_path / "home" / "alice"
+    (base / "t3spill" / "out").mkdir(parents=True)
+    (base / "t3spill" / "out" / "fig.png").write_bytes(b"PNG")
+    payload = science_fs._fs_file_payload({}, "t3spill/out/fig.png", [str(base)])
+    assert payload["kind"] == "image"
+    assert payload["dataUrl"].startswith("data:image/png;base64,")
+
+
+def test_fs_file_payload_fallback_still_refuses_escape(tmp_path):
+    base = tmp_path / "home" / "alice"
+    base.mkdir(parents=True)
+    with pytest.raises(HTTPException) as ei:
+        science_fs._fs_file_payload({}, "../../etc/hosts", [str(base)])
+    assert ei.value.status_code == 403
+    # 根内的不存在的文件: 404, 与单根语义一致
+    with pytest.raises(HTTPException) as ei2:
+        science_fs._fs_file_payload({}, "nope.png", [str(base)])
+    assert ei2.value.status_code == 404
+
+
+def test_fs_file_payload_project_dir_wins_over_fallback(tmp_path):
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "a.md").write_text("in-project")
+    base = tmp_path / "home" / "alice"
+    base.mkdir(parents=True)
+    (base / "a.md").write_text("in-home")
+    payload = science_fs._fs_file_payload({"dir": str(proj)}, "a.md", [str(base)])
+    assert payload["content"] == "in-project"

@@ -378,6 +378,23 @@ def scoped_project(project: dict, user: str) -> dict:
     return cloned
 
 
+def user_relative_roots(user: str) -> list:
+    """项目缺省时会话的工作目录(对外部署 = 用户个人目录), 供相对路径回退。
+
+    未配置 files.publicHome 时返回空: 单机部署的项目目录就是会话工作目录,
+    不需要也不应该把别的目录拉进相对路径解析。
+    """
+    try:
+        from .science_deployment import current as _deploy
+        from .science_deployment import resolve_user_dir as _resolve_user_dir
+    except Exception:
+        return []
+    home_root = _deploy().public_home
+    if not home_root:
+        return []
+    return [os.path.realpath(_resolve_user_dir(home_root, user))]
+
+
 def _fs_upload_staging_dir() -> str:
     """Staging dir for uploads sent without a project association.
 
@@ -532,11 +549,16 @@ def _fs_tree_payload(project, rel: str) -> dict:
     }
 
 
-def _fs_file_payload(project, rel: str) -> dict:
+def _fs_file_payload(project, rel: str, fallback_dirs=()) -> dict:
     """Read one file for the read-only preview modal.
 
     分类预览: markdown/json/代码返回文本给前端渲染; 图片与 PDF 返回 base64
     直显(浏览器内建 PDF 查看器); 其余按 NUL 探测的原始二进制降级为提示。
+
+    ``fallback_dirs`` 是项目缺省时的相对路径解析根: 会话没有 projectId 时
+    工作目录回落到用户个人目录, present 卡片里存的正是相对该目录的路径,
+    只按 projectId 解析会让这类卡片全部报"不在项目目录内"。越界判定不变,
+    只是在多个根里找一个真实存在的文件。
     """
     base = str((project or {}).get("dir") or "").strip()
     if os.path.isabs(rel):
@@ -545,13 +567,22 @@ def _fs_file_payload(project, rel: str) -> dict:
         target = os.path.realpath(rel)
         if is_protected_path(target):
             raise HTTPException(status_code=403, detail="受保护的系统路径")
-        root = os.path.dirname(target) or "/"
     else:
-        if not base or not os.path.isdir(base):
+        roots = [base] if base and os.path.isdir(base) else []
+        roots += [d for d in fallback_dirs if d and os.path.isdir(d)]
+        if not roots:
             raise HTTPException(status_code=404, detail="项目目录不存在")
-        target, root = _fs_resolve(base, rel)
+        target = None
+        for cand_root in roots:
+            cand, _ = _fs_resolve(cand_root, rel)
+            if cand is not None and os.path.isfile(cand):
+                target = cand
+                break
         if target is None:
-            raise HTTPException(status_code=403, detail="越界路径")
+            # 一个都没命中: 先判越界(403)再报不存在(404), 与单根时的语义一致
+            if _fs_resolve(roots[0], rel)[0] is None:
+                raise HTTPException(status_code=403, detail="越界路径")
+            raise HTTPException(status_code=404, detail="文件不存在")
     if not os.path.isfile(target):
         raise HTTPException(status_code=404, detail="文件不存在")
     size = os.path.getsize(target)

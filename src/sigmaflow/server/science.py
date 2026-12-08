@@ -126,6 +126,7 @@ from .science_fs import (
     _fs_upload_payload,
     _pty_key_of,
     scoped_project,
+    user_relative_roots,
 )
 
 
@@ -2509,7 +2510,13 @@ class ScienceAPI:
             project = scoped_project(
                 self.project_store.projects.get(projectId or ""), _current_user()
             )
-            return await asyncio.to_thread(_fs_file_payload, project, path or "")
+            # 项目缺省的会话(无 projectId): present 卡片里的相对路径按个人目录解析
+            return await asyncio.to_thread(
+                _fs_file_payload,
+                project,
+                path or "",
+                user_relative_roots(_current_user()),
+            )
 
         @router.post("/fs/exec")
         async def fs_exec(payload: _FsExecIn, request: Request):
