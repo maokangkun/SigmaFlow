@@ -33,7 +33,9 @@ def _reset_auth_caches():
 
         auth._BASE_CACHE.update({"sig": None, "users": {}})
         auth._LOG_REPLAY.update({"sig": None, "offset": 0, "entries": []})
-        auth._NAME_INDEX.update({"version": -1, "names": set()})
+        # 键名随 _user_names 的缓存键走(现在是日志 stat 签名, 原先是进程内计数):
+        # 清掉缓存必须把 sig 置回无效值, 否则残留的签名会遮住新数据目录。
+        auth._NAME_INDEX.update({"sig": None, "names": set()})
         auth._REGISTRY_VERSION += 1
     except Exception:
         pass
