@@ -106,6 +106,37 @@ def _read_users_base() -> dict:
     return users
 
 
+def _log_stat_sig() -> tuple:
+    """日志文件的缓存签名 (ino, size), 读不到时返回空元组。
+
+    账号表的关键前提: **任何进程**追加都会改变它。名字集合与记录重放都用它
+    判定失效 —— 只用进程内的 _REGISTRY_VERSION 会把别的 worker 刚写的账号
+    当成不存在(多 worker 共享数据目录时实测可复现)。
+
+    压缩用原子替换(新 inode), 所以"清空后又被别的进程写回来"不会让签名
+    撞上旧值; 原地截断则可能(precision: ino 不变 + size 长回原值)。
+    """
+    try:
+        st = os.stat(_users_log_path())
+    except OSError:
+        return ()
+    return (st.st_ino, st.st_size)
+
+
+def _reset_users_log() -> None:
+    """原子清空追加日志(临时文件 + os.replace, 必然换 inode)。
+
+    不能原地截断: 别的 worker 记着旧日志的 (ino, offset), 截断后再长回来会
+    让它们按旧偏移接着读, 跳过新日志的开头 —— 那些账号就此从它们眼里消失。
+    调用方需持有跨进程写锁。
+    """
+    path = _users_log_path()
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8"):
+        pass
+    os.replace(tmp, path)
+
+
 def _log_entries() -> list:
     """增量重放日志: 只读上次偏移之后新增的完整行。
 
@@ -194,8 +225,7 @@ def _maybe_compact_users_log(threshold: int = 512 * 1024) -> bool:
     try:
         users = _load_users()
         _save_users(users)
-        with open(_users_log_path(), "w", encoding="utf-8"):
-            pass
+        _reset_users_log()  # 原子替换: 换 inode 让所有 worker 整体重放
         global _REGISTRY_VERSION
         _REGISTRY_VERSION += 1
         _LOG_REPLAY.update({"sig": None, "offset": 0, "entries": []})
@@ -204,9 +234,12 @@ def _maybe_compact_users_log(threshold: int = 512 * 1024) -> bool:
         return False
 
 
-_NAME_INDEX: dict = {"version": -1, "names": set()}
-# 账号表变更计数: 任何一次 append/compaction 都 +1, 缓存按它判失效。
-# 不用 None 当失效标记 —— "刚失效"与"从未读取"无法区分(踩过一次)。
+_NAME_INDEX: dict = {"sig": None, "names": set()}
+# 账号表变更计数: 本进程的 append/compaction 都 +1。注意它只反映**本进程**,
+# 所以名字集合的缓存键必须是日志的 stat 签名(_log_stat_sig), 不能用它 ——
+# 多 worker 下别的进程写的账号不会经过这里, 用它做键会把新账号当成不存在,
+# 于是同名注册能通过查重并重复追加, 而重放是"后者覆盖", 结果改掉已有账号的
+# 密码哈希。_REGISTRY_VERSION 保留给调用方做"本进程有变更"的判断。
 _REGISTRY_VERSION = 0
 
 
@@ -215,9 +248,13 @@ def _user_names() -> set:
 
     注册是"名字是否存在"的问题, 不需要完整记录; 而 _load_users() 要解析底座、
     重放日志、复制上千条记录 —— 1000 并发注册时那是 O(n²)。
+
+    缓存按日志 stat 签名失效(而不是进程内计数): 查重必须看见**任何进程**
+    刚追加的账号, 否则锁内二次查重也拦不住跨进程的同名并发。
     """
     _read_users_base()  # 确保底座已解析并写入缓存
-    if _NAME_INDEX["version"] == _REGISTRY_VERSION:
+    sig = _log_stat_sig()
+    if _NAME_INDEX["sig"] == sig:
         return _NAME_INDEX["names"]
 
     try:
@@ -229,7 +266,7 @@ def _user_names() -> set:
             names.discard(name)
         else:
             names.add(name)
-    _NAME_INDEX.update({"version": _REGISTRY_VERSION, "names": names})
+    _NAME_INDEX.update({"sig": sig, "names": names})
     return names
 
 
@@ -252,10 +289,8 @@ def compact_users_registry() -> int:
     with _users_registry_guard():
         users = _load_users()
         _save_users(users)
-        log_path = _users_log_path()
         try:
-            with open(log_path, "w", encoding="utf-8"):
-                pass
+            _reset_users_log()  # 原子替换, 不原地截断(见该函数说明)
         except OSError:
             pass
         global _REGISTRY_VERSION

@@ -49,7 +49,17 @@ function readCookie(header, name) {
     const eq = part.indexOf('=');
     if (eq < 0) continue;
     if (part.slice(0, eq).trim() !== name) continue;
-    return decodeURIComponent(part.slice(eq + 1).trim());
+    const raw = part.slice(eq + 1).trim();
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      // 畸形百分号转义(%zz 之类)会让 decodeURIComponent 抛 URIError。
+      // 这里不能抛: forward/forwardUpgrade 都在 http 回调里同步调用, 抛出即
+      // 未捕获异常, 整个代理进程退出 —— 任何一个客户端发个坏 cookie 就能把
+      // 所有人的服务打断。拿不到名字就按无 cookie 处理(回落 worker 0), 真实
+      // 鉴权在各 worker 里做, 这里只是路由。
+      return raw;
+    }
   }
   return '';
 }

@@ -43,6 +43,7 @@ science-regression:
 	$(PY) src/sigmaflow/server/science/tests/test_backend.py
 	cd src/sigmaflow/server/science && node scripts/check.mjs
 	cd src/sigmaflow/server/science && node scripts/unittest.mjs
+	node tests/test_shard_proxy.mjs
 	cd src/sigmaflow/server/science && node scripts/build.mjs
 	@node tests/e2e/boot_flow.e2e.mjs; rc=$$?; \
 	if [ $$rc -eq 77 ]; then echo "SKIP: 启动流回归未执行(见上方原因; 缺 jsdom 或 node < 18) —— 该层当前未被覆盖"; \
