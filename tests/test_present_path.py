@@ -427,7 +427,7 @@ def test_rar_recognition_requires_lib(tmp_path, monkeypatch):
 # ---- 序列文件(fasta / fastq / genbank): 归为 sequence, 探测分子类型, 给统计 ----
 
 _SEQ_CASES = [
-    ("g.fna", ">vb\nATGCAAACGTTACGTAGCTACGTACGTAG\n", "dna", 1, 28),
+    ("g.fna", ">vb\nATGCAAACGTTACGTAGCTACGTACGTAG\n", "dna", 1, 29),
     ("p.faa", ">p\nMSKGEELFTGVVPILVELDGDVNNGHKFSVS\n", "protein", 1, 31),
     ("r.fa", ">r\nAUGCAAACGUUACGUAGCUACGUACGUAG\n", "rna", 1, 29),
 ]
