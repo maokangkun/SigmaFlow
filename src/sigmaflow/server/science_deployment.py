@@ -251,16 +251,22 @@ class Deployment:
                 out[key] = val[:limit]
         return out
 
-    def home_cards(self) -> List[Dict[str, str]]:
-        """首页示例卡片: [{title, icon, prompt, subtitle, subtitle2}]。
+    def home_cards(self, data_sets=None) -> List[Dict[str, Any]]:
+        """首页示例卡片: [{title, icon, prompt, subtitle, subtitle2, dataIds}]。
 
         每张卡带一段内置提示词, 点击填进输入框但不发送 —— 是否运行由用户决定。
         配置里的字段逐个收窄(长度、图标白名单), 拼错不会把首页弄坏。
+
+        ``dataIds`` 指向 data_sets() 里的记录: 点卡片时把这些数据挂成输入框下方的
+        附件芯片, 提示词里就不用再写文件路径。data_sets 参数由 public() 传进来,
+        保证两边的编号出自同一次构建。
         """
         raw = (self.raw.get("home") or {}).get("cards")
         if not isinstance(raw, list):
             return []
-        cards: List[Dict[str, str]] = []
+        sets = data_sets if data_sets is not None else self.data_sets()
+        by_path = {r["path"]: r["id"] for r in sets}
+        cards: List[Dict[str, Any]] = []
         for item in raw[:8]:
             if not isinstance(item, dict):
                 continue
@@ -273,15 +279,22 @@ class Deployment:
                 icon = "spark"
             subtitle = str(item.get("subtitle") or "").strip() or _clip_text(prompt, 56)
             subtitle2 = str(item.get("subtitle2") or "").strip()
-            cards.append(
-                {
-                    "title": title[:24],
-                    "icon": icon,
-                    "prompt": prompt[:4000],
-                    "subtitle": subtitle[:80],
-                    "subtitle2": subtitle2[:80],
-                }
-            )
+            data_ids = []
+            for item_data in item.get("data") or []:
+                if isinstance(item_data, dict):
+                    p = str(item_data.get("path") or "").strip()
+                    if p in by_path and by_path[p] not in data_ids:
+                        data_ids.append(by_path[p])
+            entry: Dict[str, Any] = {
+                "title": title[:24],
+                "icon": icon,
+                "prompt": prompt[:4000],
+                "subtitle": subtitle[:80],
+                "subtitle2": subtitle2[:80],
+            }
+            if data_ids:
+                entry["dataIds"] = data_ids
+            cards.append(entry)
         return cards
 
     # ---- 默认值
@@ -322,6 +335,8 @@ class Deployment:
 
     # ---- 给前端的公开视图(不含提示词正文)
     def public(self) -> Dict[str, Any]:
+        # 数据记录与卡片引用要出自同一次构建, 否则 dataIds 可能指向不存在的编号
+        sets = self.data_sets()
         return {
             "title": self.title,
             "short": self.short_title,
@@ -345,9 +360,9 @@ class Deployment:
                 "dataRoots": self.data_roots(),
             },
             # 首页示例卡片: 前端据此替换输入框下方的演示卡(末位"科研工具"恒定保留)
-            "homeCards": self.home_cards(),
+            "homeCards": self.home_cards(sets),
             "toolsCard": self.tools_card(),
-            "dataSets": self.data_sets(),
+            "dataSets": sets,
         }
 
 

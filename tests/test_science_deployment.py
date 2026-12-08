@@ -310,3 +310,50 @@ def test_data_roots_absolute_only_and_dedup(tmp_path, monkeypatch):
     assert "`/srv/ref`" in note
     assert "read-only" in note.lower()
     assert d.public()["files"]["dataRoots"] == ["/data/mkk/dataset", "/srv/ref"]
+
+
+def test_home_cards_data_ids_link_to_data_sets(tmp_path, monkeypatch):
+    monkeypatch.delenv("SIGMAFLOW_DEPLOYMENT", raising=False)
+    a = tmp_path / "reads.fastq.gz"
+    a.write_bytes(b"x")
+    b = tmp_path / "sample.json"
+    b.write_text("{}")
+    d = dep.load(
+        _cfg(
+            tmp_path,
+            {
+                "home": {
+                    "cards": [
+                        {
+                            "title": "病原体识别",
+                            "prompt": "p",
+                            "data": [
+                                {
+                                    "name": "reads.fastq.gz",
+                                    "path": str(a),
+                                    "kind": "测序数据",
+                                },
+                                {
+                                    "name": "sample.json",
+                                    "path": str(b),
+                                    "kind": "元数据",
+                                },
+                                {"name": "缺失文件", "path": str(tmp_path / "nope")},
+                            ],
+                        },
+                        {"title": "无数据卡", "prompt": "q"},
+                    ]
+                }
+            },
+        )
+    )
+    sets = d.data_sets()
+    # 只收真实存在的文件, 编号与 data_sets 对齐
+    assert [r["path"] for r in sets] == [str(a), str(b)]
+    cards = d.home_cards(sets)
+    assert cards[0]["dataIds"] == [sets[0]["id"], sets[1]["id"]]
+    # 没有数据的卡片不带这个键, 前端据此不动附件
+    assert "dataIds" not in cards[1]
+    # public() 里两边是同一份编号
+    pub = d.public()
+    assert pub["homeCards"][0]["dataIds"] == [r["id"] for r in pub["dataSets"]]

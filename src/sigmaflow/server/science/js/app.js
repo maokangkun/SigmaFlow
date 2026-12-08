@@ -599,7 +599,38 @@
   // 全量重渲染会重建空的 sys-stats 容器, 用缓存内容立即回填, 避免对话生成期间状态栏闪空
   // 全量重渲染会重建 .conversation 容器导致滚动位置丢失(如展开思考/工具块时页面跳走)。
   // 渲染前记录 scrollTop, 渲染后恢复; 显式的 scrollToLatest() 在渲染返回后仍会覆盖为新位置。
+  // 每个会话(含首页"新对话")各存一份未发送的输入框内容与待发附件:
+  // 切换会话时不串味。键 = 会话 id, 首页新对话用空串。只在本页内存里,
+  // 不写 localStorage(草稿属于当前这次浏览, 不该跟着账号存档走)。
+  CS.drafts = CS.drafts || {};
+  const _draftKey = () => String(CS.state.currentRunId || '');
+  CS.stashDraft = () => {
+    if (CS.ui.draftKey === undefined) return;
+    CS.drafts[CS.ui.draftKey] = { text: CS.ui.composer || '', ids: (CS.ui.attachments || []).slice() };
+  };
+  CS.swapDraft = () => {
+    const k = _draftKey();
+    if (CS.ui.draftKey === k) return;
+    CS.stashDraft();
+    const d = CS.drafts[k] || {};
+    CS.ui.composer = d.text || '';
+    CS.ui.attachments = Array.isArray(d.ids) ? d.ids.slice() : [];
+    CS.ui.draftKey = k;
+  };
+  // 清当前会话的草稿(发送成功、批准计划之后)
+  CS.clearDraft = () => {
+    CS.drafts[_draftKey()] = { text: '', ids: [] };
+    CS.ui.composer = ''; CS.ui.attachments = []; CS.ui.draftKey = _draftKey();
+  };
+  // 清掉刚离开的那个会话的草稿(新会话开跑时), 并认领新键
+  CS.resetDraftKey = () => {
+    if (CS.ui.draftKey !== undefined) CS.drafts[CS.ui.draftKey] = { text: '', ids: [] };
+    CS.ui.draftKey = _draftKey();
+    CS.ui.composer = ''; CS.ui.attachments = [];
+  };
+  CS.clearAllDrafts = () => { CS.drafts = {}; CS.ui.draftKey = undefined; };
   CS.render = function() {
+    CS.swapDraft();
     // 界面缩放: 每次渲染幂等同步 body zoom, 启动加载设置后无需额外初始化
     const _zs = Number(CS.state.settings.uiScale);
     document.body.style.zoom = (Number.isFinite(_zs) && _zs >= 85 && _zs <= 125 && _zs !== 100) ? String(_zs / 100) : '';
@@ -1244,7 +1275,7 @@
     run._pendingSend = Date.now();
     CS.state.runs.push(run); CS.state.currentRunId = run.id; CS.save();
     CS.agent.registerConversation(run);
-    CS.ui.composer = ''; CS.ui.attachments = []; CS.ui.expandedLogs.clear();
+    CS.resetDraftKey(); CS.ui.expandedLogs.clear();
     CS.navigate('chat', run.id);
     sendChatMessage(run, prompt, run.datasetIds);
   };
@@ -2316,7 +2347,7 @@ CS.liveBlocks = {
   };
   const openNewTask = (prompt, workflowId = 'singlecell', ids = []) => {
     const run = CS.agent.create(prompt, workflowId, ids, { organism: CS.ui.organism, minGenes: Number(CS.ui.minGenes), maxMito: Number(CS.ui.maxMito), synthetic: true });
-    CS.ui.composer = ''; CS.ui.attachments = []; CS.ui.expandedLogs.clear();
+    CS.resetDraftKey(); CS.ui.expandedLogs.clear();
     CS.closeModal(); CS.navigate('chat');
     CS.agent.registerConversation(run);
   };
@@ -2337,7 +2368,7 @@ CS.liveBlocks = {
     // 登录的账号可能有自己的本地桶: 装回它的偏好, 而不是用默认值顶掉
     CS.adoptUser((out && out.user && out.user.name) || '');
     CS.state.me = out;
-    CS.ui.composer = ''; CS.ui.attachments = []; CS.save();
+    CS.clearAllDrafts(); CS.ui.composer = ''; CS.ui.attachments = []; CS.save();
     CS.navigate('home');
     // 登录是 SPA 内切换(不刷新页面): 重新引导 UI mod —— 未登录期间注册表拉取
     // 已因无会话提前终止, 不补这次则 UI mod 要到刷新后才出现
@@ -3001,7 +3032,7 @@ CS.liveBlocks = {
       const run = CS.currentRun(); const m = run?.messages[Number(id)];
       if (!run || !m) return;
       CS.ui.planMode = false;
-      CS.ui.composer = ''; CS.save();
+      CS.clearDraft(); CS.save();
       sendChatMessage(run, '已批准该计划。请直接按上述计划开始执行，无需再次规划。', []);
     },
     'refine-plan': () => { document.getElementById('composer-text')?.focus(); },
@@ -3957,7 +3988,7 @@ CS.liveBlocks = {
     'open-project': id => {
       const project = CS.state.projects.find(p=>p.id===id); if (!project) return;
       CS.expandProject(id);
-      CS.state.projectId = id; CS.ui.composer = ''; CS.ui.attachments = [];
+      CS.state.projectId = id; CS.clearAllDrafts(); CS.ui.composer = ''; CS.ui.attachments = [];
       const lastRun = CS.state.runs.filter(r=>r.projectId===id).at(-1);
       CS.state.currentRunId = lastRun?.id || null; CS.save(); CS.navigate(lastRun ? 'chat' : 'home');
     },
@@ -3980,12 +4011,16 @@ CS.liveBlocks = {
       const card = ((CS.deploy && CS.deploy.homeCards) || [])[Number(idx)];
       if (!card || !card.prompt) return;
       CS.ui.composer = card.prompt;
+      // 卡片自带的数据挂成附件芯片(与「数据集」按钮选中的效果一致): 提示词里
+      // 不必再写文件路径, 发送时按附件注入路径标记。只保留仍存在的记录 id。
+      const want = (card.dataIds || []).filter(id => (CS.state.datasets || []).some(d => d.id === id));
+      CS.ui.attachments = want;
       CS.state.currentRunId = null;      // 首页填词 = 准备新会话
       CS.save();
       CS.render();
       const ta = document.getElementById('composer-text');
       if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
-      CS.toast('已填入提示词，确认后点发送。', 'info');
+      CS.toast(want.length ? `已填入提示词并带入 ${want.length} 份数据，确认后点发送。` : '已填入提示词，确认后点发送。', 'info');
     },
     'demo-start': () => openNewTask('请使用 PBMC 演示数据，展示从质量检查、细胞图谱到表达特征和分析记录的完整过程。执行前先让我确认计划。','singlecell',['ds-pbmc','ds-meta'].filter(id=>CS.state.datasets.some(d=>d.id===id))),
     'literature-plan': () => openNewTask('围绕单细胞 RNA-seq 数据分析，整理一份可追溯的文献阅读清单。','literature'),
@@ -4027,7 +4062,13 @@ CS.liveBlocks = {
       CS.render();
     },
     'remove-attachment': id => { CS.ui.attachments = CS.ui.attachments.filter(x=>x!==id); CS.render(); },
-    'attach-dataset': id => { CS.ui.attachments=[id]; CS.state.currentRunId=null; CS.save(); CS.navigate('home'); },
+    'attach-dataset': id => {
+      CS.stashDraft();
+      CS.state.currentRunId = null;
+      CS.clearDraft();
+      CS.ui.attachments = [id];
+      CS.save(); CS.navigate('home');
+    },
     'attach-preview': id => { CS.closeModal(); actions['attach-dataset'](id); },
     'choose-tools': async () => { await CS.loadAgentTools(); CS.showModal('agent-tools'); },
     'choose-skills': async () => { await CS.loadAgentSkills(CS.state.projectId || ''); CS.showModal('agent-skills'); },
@@ -4187,7 +4228,8 @@ CS.liveBlocks = {
     const nav = event.target.closest('[data-nav]');
     if (nav) {
       event.preventDefault();
-      if (nav.dataset.nav==='home') { CS.state.currentRunId=null; CS.ui.composer=''; CS.ui.attachments=[]; CS.save(); }
+      // 新对话: 不动输入框内容, 由 render 前的 swapDraft 换成首页那份草稿
+      if (nav.dataset.nav==='home') { CS.stashDraft(); CS.state.currentRunId=null; CS.save(); }
       if (nav.dataset.nav==='logs' && !(CS.ui.logView?.data)) setTimeout(() => { try { CS.actions['logs-refresh'](); } catch {} }, 0);
       CS.navigate(nav.dataset.nav); return;
     }
@@ -4323,12 +4365,12 @@ CS.liveBlocks = {
         // pendingUploads 不在此清空: 附件路径(​@[[path]] 标记)在 sendChatMessage
         // 内部读取后注入并自清; 先清会让"已有会话续发"永远丢附件(只有新会话
         // 的 startChat 路径正常)。steer 分支不消费附件, 芯片保留待下轮正常发送
-        CS.ui.composer=''; CS.ui.attachments=[]; CS.save();
+        CS.clearDraft(); CS.save();
         sendChatMessage(active,prompt,[]);
       } else if(CS.ui.route==='chat' && active) {
         const run=active; run.messages.push({role:'user',content:prompt,datasetIds:[...CS.ui.attachments],at:new Date().toISOString()});
         run.messages.push({role:'assistant',content:'这是演示对话，不是模型生成的科研解释。当前任务的输入、计划和步骤都可在上方查看；结果中的点云与表达值为合成示例。要获取真实分析，请通过服务端接入模型与经过验证的分析工作流。',at:new Date().toISOString()});
-        CS.ui.composer=''; CS.ui.attachments=[]; CS.ui.pendingUploads=[]; CS.save(); CS.render(); setTimeout(()=>document.querySelector('.chat-composer')?.scrollIntoView({block:'end'}),20);
+        CS.clearDraft(); CS.ui.pendingUploads=[]; CS.save(); CS.render(); setTimeout(()=>document.querySelector('.chat-composer')?.scrollIntoView({block:'end'}),20);
       } else startChat(prompt);
     } else if(type==='project') {
       const name=document.getElementById('project-name').value.trim(); const description=document.getElementById('project-description').value.trim(); const tags=document.getElementById('project-tags').value.split(/[,，]/).map(t=>t.trim()).filter(Boolean).slice(0,5);
@@ -4422,7 +4464,7 @@ CS.liveBlocks = {
     // Ctrl+` 全局开关终端面板, 与 VSCode 惯例一致; 未登录时无终端可用
     if(event.ctrlKey && event.code==='Backquote'){if(CS.state.me?.mode==='multi'&&!(CS.state.me.user&&(CS.state.me.user.name)))return;event.preventDefault();CS.ui.terminal.open=!CS.ui.terminal.open;CS.render();if(CS.ui.terminal.open)setTimeout(()=>CS.agent.pty?.focus(),120);else setTimeout(()=>document.querySelector('.composer-input')?.focus(),80);return;}
     if(event.key==='Escape'){if(CS.ui.modal)CS.closeModal();else if(CS.fileRef.open){event.preventDefault();_closeFileRef();}else if(CS.ui.userMenu){CS.ui.userMenu=false;CS.render();}else if(CS.ui.modelMenu){CS.ui.modelMenu=false;CS.render();}else if(CS.ui.contextMenu){CS.ui.contextMenu=false;CS.render();}else if(CS.ui.mobileSidebar){CS.ui.mobileSidebar=false;CS.render();}return;}
-    if(event.altKey && event.key.toLowerCase()==='n'){event.preventDefault();CS.state.currentRunId=null;CS.ui.composer='';CS.ui.attachments=[];CS.save();CS.navigate('home');return;}
+    if(event.altKey && event.key.toLowerCase()==='n'){event.preventDefault();CS.stashDraft();CS.state.currentRunId=null;CS.save();CS.navigate('home');return;}
     // @file 补全菜单: 打开时接管方向键/Enter/Tab/Esc, 不触发发送
     if(CS.fileRef.open && (event.target.id==='composer-text' || CS.fileRef.mode==='btn')) {
       const fr = CS.fileRef;
