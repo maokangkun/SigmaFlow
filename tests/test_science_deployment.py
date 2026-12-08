@@ -116,7 +116,7 @@ def test_public_home_off_by_default(tmp_path, monkeypatch):
     monkeypatch.delenv("SIGMAFLOW_DEPLOYMENT", raising=False)
     d = dep.load(None)
     assert d.public_home is None
-    assert d.public()["files"] == {"publicHome": None}
+    assert d.public()["files"] == {"publicHome": None, "dataRoots": []}
 
 
 def test_public_home_requires_absolute_path(tmp_path, monkeypatch):
@@ -125,7 +125,7 @@ def test_public_home_requires_absolute_path(tmp_path, monkeypatch):
     assert d.public_home is None
     d2 = dep.load(_cfg(tmp_path, {"files": {"publicHome": "/srv/users/"}}))
     assert d2.public_home == "/srv/users"
-    assert d2.public()["files"] == {"publicHome": "/srv/users"}
+    assert d2.public()["files"] == {"publicHome": "/srv/users", "dataRoots": []}
 
 
 def test_resolve_user_dir_stays_under_public_home(tmp_path):
@@ -274,3 +274,39 @@ def test_home_tools_card_override(tmp_path, monkeypatch):
     assert d.public()["toolsCard"] == got
     # 工具卡不进 home.cards
     assert d.home_cards() == []
+
+
+def test_data_roots_off_by_default(tmp_path, monkeypatch):
+    monkeypatch.delenv("SIGMAFLOW_DEPLOYMENT", raising=False)
+    d = dep.load(None)
+    assert d.data_roots() == []
+    assert d.data_roots_note() == ""
+    assert d.public()["files"] == {"publicHome": None, "dataRoots": []}
+
+
+def test_data_roots_absolute_only_and_dedup(tmp_path, monkeypatch):
+    monkeypatch.delenv("SIGMAFLOW_DEPLOYMENT", raising=False)
+    d = dep.load(
+        _cfg(
+            tmp_path,
+            {
+                "files": {
+                    "publicHome": "/srv/users",
+                    "dataRoots": [
+                        "/data/mkk/dataset/",
+                        "/data/mkk/dataset",  # 归一后重复, 丢掉
+                        "relative/path",  # 非绝对路径, 丢掉
+                        "",
+                        "/srv/ref",
+                    ],
+                }
+            },
+        )
+    )
+    assert d.data_roots() == ["/data/mkk/dataset", "/srv/ref"]
+    note = d.data_roots_note()
+    # 两个根都要出现在提示词说明里, 并明确"只读"
+    assert "`/data/mkk/dataset`" in note
+    assert "`/srv/ref`" in note
+    assert "read-only" in note.lower()
+    assert d.public()["files"]["dataRoots"] == ["/data/mkk/dataset", "/srv/ref"]

@@ -27,6 +27,14 @@
 ``home.toolsCard`` 覆盖末位那张"科研工具"入口卡的 title/subtitle/subtitle2 ——
 它是功能入口而不是示例, 恒定存在, 不配置时文案照旧。
 
+``files.dataRoots`` 声明给 Agent 的只读参考数据根(绝对路径列表): 这些路径会
+写进系统提示词的目录段, 说明"可以读、不要改"。适合放公共测试集/参考库 —— 它们不必
+落在每个用户的个人目录里, 也不参与文件树与终端的越界判定(那条边界保持不变)。
+
+``home.cards[].data`` / ``files.dataSets`` 把这些真实文件挂进"数据集"页面与输入框的
+数据集按钮: 记录来源仍算"示例数据", 但预览打开真实文件(只读), 选中后随消息以绝对
+路径交给 Agent。两处均可写, 顺序为 dataSets 在前、卡片自带的次之。
+
 ``files`` 面向对外部署: 指定后每个用户只能看到自己的个人目录
 ``<publicHome>/<user>`` —— 项目默认在里面建同名文件夹(目录选项不再提供),
 非项目会话的工作目录也限制在该个人目录内。不配置时行为不变(仍可在 ~ 下选目录)。
@@ -120,6 +128,93 @@ class Deployment:
         if not raw or not os.path.isabs(raw):
             return None
         return raw.rstrip("/") or None
+
+    # ---- 只读参考数据根(给 Agent 读, 不参与越界判定)
+    def data_roots(self) -> List[str]:
+        """公共只读数据根(绝对路径列表); 未配置时空列表。
+
+        只收绝对路径, 去重保序, 尾斜杠归一; 不存在的路径也保留 —— 提示词里
+        说明"可能不存在"比静默丢掉更好排查。
+        """
+        raw = (self.raw.get("files") or {}).get("dataRoots")
+        if not isinstance(raw, list):
+            return []
+        out: List[str] = []
+        for item in raw[:16]:
+            path = str(item or "").strip()
+            if not path or not os.path.isabs(path):
+                continue
+            path = path.rstrip("/") or "/"
+            if path not in out:
+                out.append(path)
+        return out
+
+    def data_roots_note(self) -> str:
+        """写进系统提示词目录段的一句话; 未配置时空串。"""
+        roots = self.data_roots()
+        if not roots:
+            return ""
+        listed = "、".join("`%s`" % p for p in roots)
+        # 中文提示词里嵌英文句更容易被模型当成"环境事实"而不是"用户要求"
+        return (
+            "\n\n# Reference data (read-only)\n"
+            "Read-only reference datasets are available at %s. "
+            "Read them when a task needs that data (they are outside the working "
+            "directory on purpose); never create, modify or delete anything there. "
+            "Copy anything you need to produce into the working directory instead."
+        ) % listed
+
+    # ---- 公共只读数据记录(数据集页面 / 输入框数据集按钮)
+    _DATA_KINDS = ("测序数据", "参考序列", "任务口径", "元数据", "其他")
+
+    def _data_record(self, item, idx):
+        """收窄一条数据记录; 路径必须是绝对路径且该文件存在。"""
+        if not isinstance(item, dict):
+            return None
+        path = str(item.get("path") or "").strip()
+        if not path or not os.path.isabs(path) or not os.path.isfile(path):
+            return None
+        name = str(item.get("name") or "").strip() or os.path.basename(path)
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            size = 0
+        ext = name.rsplit(".", 1)[-1].upper() if "." in name else "FILE"
+        kind = str(item.get("kind") or "").strip() or "其他"
+        if kind not in self._DATA_KINDS:
+            kind = "其他"
+        return {
+            "id": "ds-deploy-%d" % idx,
+            "name": name[:120],
+            "path": path,
+            "format": (str(item.get("format") or "").strip() or ext)[:12],
+            "size": size,
+            "kind": kind,
+            "description": str(item.get("description") or "").strip()[:160],
+        }
+
+    def data_sets(self):
+        """数据记录: files.dataSets 在前, home.cards[].data 次之(去重保序)。
+
+        只收真实存在的绝对路径 —— 配置写错时的表现是"这条记录不出现", 而不是
+        页面里多一条点开就报错的空记录。
+        """
+        raw = []
+        listed = (self.raw.get("files") or {}).get("dataSets")
+        if isinstance(listed, list):
+            raw.extend(listed[:32])
+        for card in (self.raw.get("home") or {}).get("cards") or []:
+            if isinstance(card, dict) and isinstance(card.get("data"), list):
+                raw.extend(card["data"][:16])
+        out = []
+        seen = set()
+        for item in raw:
+            rec = self._data_record(item, len(out))
+            if not rec or rec["path"] in seen:
+                continue
+            seen.add(rec["path"])
+            out.append(rec)
+        return out
 
     # ---- 首页示例卡片
     _HOME_ICONS = (
@@ -245,10 +340,14 @@ class Deployment:
             "path": self.path,
             "error": self.error,
             # 对外部署的文件边界: 前端据此隐藏"项目目录"选择、只显示个人目录内的默认路径
-            "files": {"publicHome": self.public_home},
+            "files": {
+                "publicHome": self.public_home,
+                "dataRoots": self.data_roots(),
+            },
             # 首页示例卡片: 前端据此替换输入框下方的演示卡(末位"科研工具"恒定保留)
             "homeCards": self.home_cards(),
             "toolsCard": self.tools_card(),
+            "dataSets": self.data_sets(),
         }
 
 

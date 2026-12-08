@@ -2068,6 +2068,11 @@ CS.liveBlocks = {
     if (_zwRef.length) { text = (text ? text.replace(/\s+$/, '') + ' ' : '') + _zwRef.join(' '); CS.ui.pendingUploads = []; CS._persistUploads(); }
     // 隐形续接(压缩完成后): 不插可见用户消息, 历史以压缩摘要卡结尾,
     // 服务端契约把摘要卡组装为 user 末条, 模型基于摘要直接开始下一轮
+    // "选数据集"挑中的公共只读数据: 与上传附件同一套零宽标记注入(模型按路径读),
+    // 展示层剥掉标记后仍是普通附件芯片。演示记录没有真实文件, 不注入。
+    const _dsRef = (datasetIds || []).map(id => (CS.state.datasets || []).find(d => d.id === id))
+      .filter(d => d && d.deploy && d.path).map(d => '\u200B@[[' + d.path + ']]');
+    if (_dsRef.length) { text = (text ? text.replace(/\s+$/, '') + ' ' : '') + _dsRef.join(' '); }
     if (!opts.hiddenContinue) run.messages.push({ role: 'user', content: text, datasetIds: [...datasetIds], at: new Date().toISOString() });
     // @file 引用注入: @路径 在项目目录下读出文件内容, 作为 refContext 附在发送侧
     // (展示仍用原文; 刷新后 refContext 不持久, 模型可再用 read 工具读文件)
@@ -2436,7 +2441,7 @@ CS.liveBlocks = {
       footer = H.btn('close-modal','完成','check','primary');
     } else if (modal.type === 'dataset-picker') {
       title = '将数据加入研究上下文';
-      body = `<p class="small muted mb-20">选择数据记录，附加到当前问题。演示执行不上传原始文件。</p>${CS.state.datasets.map(d => `<button class="dataset-picker-row" data-action="pick-dataset" data-id="${e(d.id)}">${H.tile(d.format === 'H5AD' ? 'cells' : 'file')}<div class="grow"><strong>${e(d.name)}</strong><p>${e(d.format)} · ${d.source === 'demo' ? '合成演示' : '本地导入'}</p></div>${i(CS.ui.attachments.includes(d.id) ? 'checkcircle' : 'plus','',17)}</button>`).join('')}`;
+      body = `<p class="small muted mb-20">选择数据记录，附加到当前问题。演示执行不上传原始文件。</p>${CS.state.datasets.map(d => `<button class="dataset-picker-row" data-action="pick-dataset" data-id="${e(d.id)}">${H.tile(d.format === 'H5AD' ? 'cells' : 'file')}<div class="grow"><strong>${e(d.name)}</strong><p>${e(d.format)} · ${d.deploy ? '公共只读 · ' + d.path : d.source === 'demo' ? '合成演示' : '本地导入'}</p></div>${i(CS.ui.attachments.includes(d.id) ? 'checkcircle' : 'plus','',17)}</button>`).join('')}`;
     } else if (modal.type === 'agent-tools' || modal.type === 'agent-skills') {
       // 会话工具/技能只读展示: 与设置页启用状态一致, 禁用的不显示; 提供入口跳设置
       const isTools = modal.type === 'agent-tools';
@@ -2473,7 +2478,7 @@ CS.liveBlocks = {
       footer = `${H.btn('close-modal','取消','','flat')}<button class="btn primary" type="submit" form="remote-project-form">${i('external','',15)} 连接</button>`;
     } else if (modal.type === 'preview') {
       title = modal.dataset.name; wide = true;
-      body = `<div class="row gap-6 mb-20">${H.pill(modal.dataset.format)}${H.pill(CS.formatBytes(modal.dataset.size))}${H.pill(modal.dataset.source === 'demo' ? '演示数据' : '本地文件',modal.dataset.source === 'demo' ? 'purple' : 'green')}</div>${modal.loading ? '<p class="muted">正在读取本地预览…</p>' : modal.table ? `<div class="table-wrap"><table><thead><tr>${modal.table[0].map(col => `<th>${e(col)}</th>`).join('')}</tr></thead><tbody>${modal.table.slice(1).map(row => `<tr>${row.map(col => `<td title="${e(col)}">${e(col)}</td>`).join('')}</tr>`).join('')}</tbody></table></div><p class="tiny muted mt-12">显示 ${Math.max(0,modal.table.length-1)} 行数据 · 最多预览前 100 行 / 64 KB，不代表完整文件。</p>` : modal.text !== undefined ? `<div class="file-preview"><pre>${e(modal.text)}</pre></div>` : H.notice(modal.message || '此格式仅登记文件元信息。请接入专用后端后进行矩阵解析。')}<div class="mt-20">${H.notice(modal.dataset.description || '已在本地导入的研究文件。')}</div>`;
+      body = `<div class="row gap-6 mb-20">${H.pill(modal.dataset.format)}${H.pill(CS.formatBytes(modal.dataset.size))}${H.pill(modal.dataset.deploy ? '公共只读数据' : modal.dataset.source === 'demo' ? '演示数据' : '本地文件',modal.dataset.deploy ? 'amber' : modal.dataset.source === 'demo' ? 'purple' : 'green')}</div>${modal.loading ? '<p class="muted">正在读取本地预览…</p>' : modal.table ? `<div class="table-wrap"><table><thead><tr>${modal.table[0].map(col => `<th>${e(col)}</th>`).join('')}</tr></thead><tbody>${modal.table.slice(1).map(row => `<tr>${row.map(col => `<td title="${e(col)}">${e(col)}</td>`).join('')}</tr>`).join('')}</tbody></table></div><p class="tiny muted mt-12">显示 ${Math.max(0,modal.table.length-1)} 行数据 · 最多预览前 100 行 / 64 KB，不代表完整文件。</p>` : modal.text !== undefined ? `<div class="file-preview"><pre>${e(modal.text)}</pre></div>` : H.notice(modal.message || '此格式仅登记文件元信息。请接入专用后端后进行矩阵解析。')}<div class="mt-20">${H.notice(modal.dataset.description || '已在本地导入的研究文件。')}</div>`;
       footer = `${H.btn('attach-preview','加入新对话','plus','primary',`data-id="${e(modal.dataset.id)}"`)}${H.btn('close-modal','关闭','','flat')}`;
     } else if (modal.type === 'note') {
       title = '文献阅读笔记';
@@ -2507,7 +2512,18 @@ CS.liveBlocks = {
     CS.showModal('preview', { dataset, loading: true });
     let text, message;
     try {
-      if (dataset.source === 'demo') {
+      if (dataset.deploy && dataset.path) {
+        // 公共只读数据是真实文件: 走 /fs/file 绝对路径读取(受保护路径由服务端拒绝),
+        // 压缩与二进制格式只给一段说明, 不往页面里塞垃圾
+        if (/\.(gz|bz2|xz|zip|h5ad|h5|mtx)$/i.test(dataset.path)) {
+          message = '公共只读数据 · ' + dataset.path + '（压缩或二进制格式，不在页面内展开；可直接让 Agent 读取分析）。';
+        } else {
+          const data = await CS.api.request('/fs/file?path=' + encodeURIComponent(dataset.path), { method: 'GET' });
+          if (data && data.binary) message = '公共只读数据 · ' + dataset.path + '（二进制，不在页面内展开）。';
+          else if (data && typeof data.content === 'string') text = data.content;
+          else message = '公共只读数据 · ' + dataset.path + '（读取失败）。';
+        }
+      } else if (dataset.source === 'demo') {
         if (dataset.format === 'CSV') text = dataset.id === 'ds-plant' ? 'gene,control_1,control_2,control_3,condition_1,condition_2,condition_3\nDEMO_GENE_1,21,34,29,53,49,57\nDEMO_GENE_2,78,81,75,68,64,70\nDEMO_GENE_3,15,18,20,19,21,17\n' : CS.data.sampleCSV;
         else if (dataset.format === 'FASTA') text = CS.data.sampleFASTA;
         else message = '这是元信息示例，不包含真实二进制文件。查看分析结果可体验预设的合成图表。';
@@ -4003,7 +4019,13 @@ CS.liveBlocks = {
     'pick-files': () => chooseFiles(uploadContext),
     'preview-csv-import': () => chooseFiles('preview'),
     'choose-dataset': () => CS.showModal('dataset-picker'),
-    'pick-dataset': id => { if (!CS.ui.attachments.includes(id)) CS.ui.attachments.push(id); CS.closeModal(); CS.render(); CS.toast('数据已加入当前问题。'); },
+    'pick-dataset': id => {
+      const on = CS.ui.attachments.includes(id);
+      if (on) CS.ui.attachments = CS.ui.attachments.filter(x => x !== id);
+      else CS.ui.attachments.push(id);
+      // 一次可以挑多份: 不关弹层, 由勾选状态反馈; 关闭交给右上角
+      CS.render();
+    },
     'remove-attachment': id => { CS.ui.attachments = CS.ui.attachments.filter(x=>x!==id); CS.render(); },
     'attach-dataset': id => { CS.ui.attachments=[id]; CS.state.currentRunId=null; CS.save(); CS.navigate('home'); },
     'attach-preview': id => { CS.closeModal(); actions['attach-dataset'](id); },

@@ -685,10 +685,21 @@ CS.activeProject = () => {
   if (!st.projectId) return null;
   return (st.projects || []).find(p => p.id === st.projectId && !p.archived) || null;
 };
+// 部署配置里的公共只读数据记录(真实文件): 不进 localStorage, 每次按 window.__DEPLOY
+// 重建 —— 配置改了刷新即生效, 也不会被某个账号的旧存档盖住。
+CS.deployDatasets = () => ((typeof window !== 'undefined' && window.__DEPLOY) || {}).dataSets || [];
+CS.applyDeployDatasets = list => {
+  const mine = CS.deployDatasets();
+  if (!mine.length || !Array.isArray(list)) return list;
+  const ids = new Set(mine.map(d => d.id));
+  return [...mine.map(r => ({ ...r, source: 'demo', deploy: true, added: '' })), ...list.filter(d => !ids.has(d.id))];
+};
 CS.defaults = () => ({
     // 新账号不预置任何项目: 首次进入就是空白, 由用户自建。
     // (演示项目仍在 CS.data.projects 里作为演示模板, 但不再写进新账号的默认状态)
-    version: 1, projects: [], datasets: clone(CS.data.datasets), runs: [],
+    // 部署配置里的公共只读数据记录一并进默认数据表: 初始化/重置/换账号都经
+    // 过这里, 否则新账号(无存档, applyStored 提前 return)看不到它们
+    version: 1, projects: [], datasets: CS.applyDeployDatasets(clone(CS.data.datasets)), runs: [],
     bookmarks: [], notes: {}, projectId: null, currentRunId: null,
     settings: { persist: true, contrast: false, reducedMotion: !!((DEPLOY.defaults || {}).reducedMotion), theme: ((DEPLOY.defaults || {}).theme) || 'neumorph', mode: 'local', endpoint: (typeof window !== 'undefined' && window.__API_BASE) || '/sigmaflow/api', inspector: true, model: 'openrouter/free', modelId: null, apiKey: '', lastTest: null, notifySound: true, soundVolume: 1, enterSend: true, autoScroll: true, toolGroupsOpen: {}, uiScale: 100, terminalTheme: 'monokai', navVirtual: {} },
     cacheUser: '',
@@ -702,6 +713,7 @@ CS.defaults = () => ({
   const applyStored = st => {
     if (!st || st.version !== 1) return;
     for (const field of ['projects', 'datasets', 'runs', 'bookmarks']) if (Array.isArray(st[field])) CS.state[field] = st[field];
+    CS.state.datasets = CS.applyDeployDatasets(CS.state.datasets);
     if (st.settings && typeof st.settings === 'object') Object.assign(CS.state.settings, st.settings);
     if (st.notes && typeof st.notes === 'object') CS.state.notes = st.notes;
     CS.state.projectId = st.projectId || null; CS.state.currentRunId = st.currentRunId || null;
@@ -755,7 +767,8 @@ CS.defaults = () => ({
       const bk = CS.bucketKey();
       localStorage.setItem(bk + '.persist', String(CS.state.settings.persist));
       if (!CS.state.settings.persist) { localStorage.removeItem(bk); return; }
-      const state = { ...CS.state, runs: CS.state.runs.slice(-40) };
+      // 部署数据记录是配置派生的, 落盘会把"某次打开时的配置"固化成账号状态
+      const state = { ...CS.state, runs: CS.state.runs.slice(-40), datasets: CS.state.datasets.filter(d => !d.deploy) };
       localStorage.setItem(bk, JSON.stringify(state));
     } catch { CS.storageUnavailable = true; }
   };

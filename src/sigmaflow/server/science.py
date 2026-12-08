@@ -6336,8 +6336,15 @@ def _system_prompt_template() -> str:
         t2,
         count=1,
     )
+    _roots_note = ""
+    try:
+        from .science_deployment import current as _deploy_roots
+
+        _roots_note = _deploy_roots().data_roots_note()
+    except Exception:
+        pass
     return (
-        f"{t2}\n\n{_DIRECTORY_BLOCK}"
+        f"{t2}\n\n{_DIRECTORY_BLOCK}{_roots_note}"
         f"{_MODEL_BLOCK}"
         "\n\n# Memory\nSelected memory records recalled for the current request are injected here. ({memory})"
     )
@@ -6440,6 +6447,14 @@ def _bind_main_system(
     bound_system += "\n\n" + _DIRECTORY_BLOCK.replace(
         "{home}", os.path.expanduser("~")
     ).replace("{workdir}", active_dir)
+    # 部署声明的公共只读数据根: 紧跟在目录段后, 免得"只在工作目录内操作"让模型
+    # 连示例数据都不敢读。未配置时一个字符都不加, 历史行为不变。
+    try:
+        from .science_deployment import current as _deploy_roots
+
+        bound_system += _deploy_roots().data_roots_note()
+    except Exception:
+        pass
     # 当前模型段: 名称/形态/窗口; 私网模型靠 store 显式配置的 contextWindow
     # 兜住 LiteLLM 库缺条目的精度(否则会落到 131072 默认值误导)
     bound_system += _model_caption(model_name, model_ctx)
