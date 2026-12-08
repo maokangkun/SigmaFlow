@@ -15,6 +15,50 @@ from fastapi.testclient import TestClient
 from sigmaflow.server.science_admin_api import build_admin_router
 
 
+def _reset_auth_caches():
+    """清 science_auth 的进程内缓存(底座快照 / 日志重放 / 名字集合)。
+
+    这些缓存按文件 stat 生效, 测试共用一个进程且频繁重建临时 users.json,
+    不清会读到上一个测试的账号表。
+    """
+    from sigmaflow.server import science_auth as auth
+
+    auth._BASE_CACHE.update({"sig": None, "users": {}})
+    auth._LOG_REPLAY.update({"sig": None, "offset": 0, "entries": []})
+    auth._NAME_INDEX.update({"base_sig": None, "log_sig": None, "names": set()})
+
+
+def _effective_users(root):
+    """有效账号集: users.json 底座 + users.json.log 追加记录。
+
+    账号变更走追加日志(science_auth.append_user_record), 只读底座会读到旧值
+    —— 例如刚建的账号根本不在底座里。
+    """
+    path = root / "users.json"
+    try:
+        users = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        users = {}
+    try:
+        lines = (root / "users.json.log").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(item, dict) or "n" not in item:
+            continue
+        if item.get("r") is None:
+            users.pop(str(item["n"]), None)
+        else:
+            users[str(item["n"])] = item["r"]
+    return users
+
+
 def _write(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
@@ -31,6 +75,7 @@ def env(monkeypatch, tmp_path):
         "alice": {"salt": "00", "hash": "bb", "createdAt": "2026-01-02T00:00:00"},
     }
     _write(tmp_path / "users.json", users)
+    _reset_auth_caches()  # 上一个测试的账号表缓存不能漏进来
     # alice 的数据: 一个项目 + 一个带 token 的会话
     now = int(time.time() * 1000)
     _write(
@@ -151,7 +196,7 @@ def test_users_list_and_lifecycle(env):
         "/api/admin/users", json={"username": "bob", "password": "secret123"}
     )
     assert r.status_code == 200, r.text
-    assert "bob" in json.loads((env[1] / "users.json").read_text(encoding="utf-8"))
+    assert "bob" in _effective_users(env[1])
     # 重名
     assert (
         client.post(
@@ -179,13 +224,13 @@ def test_users_list_and_lifecycle(env):
         ).status_code
         == 200
     )
-    users = json.loads((env[1] / "users.json").read_text(encoding="utf-8"))
+    users = _effective_users(env[1])
     assert users["bob"]["hash"] != users["bob"].get("old")
     # 管理员账号不能删
     assert client.delete("/api/admin/users/boss").status_code == 400
     # 删普通账号(保留数据目录)
     assert client.delete("/api/admin/users/bob").status_code == 200
-    assert "bob" not in json.loads((env[1] / "users.json").read_text(encoding="utf-8"))
+    assert "bob" not in _effective_users(env[1])
     assert (env[1] / "users" / "alice").is_dir()
 
 

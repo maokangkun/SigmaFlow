@@ -144,7 +144,34 @@ class Env:
         (self.tmp / "sso.json").write_text(json.dumps(cfg), encoding="utf-8")
 
     def users(self):
-        return json.loads(self.users_path.read_text(encoding="utf-8"))
+        """有效账号集: users.json 底座 + users.json.log 追加记录。
+
+        账号变更走追加日志(见 science_auth.append_user_record), 只读底座会漏掉
+        运行期新建/改动的账号, 因此这里按服务端的语义重放一遍。
+        """
+        try:
+            users = json.loads(self.users_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            users = {}
+        log_path = str(self.users_path) + ".log"
+        try:
+            lines = open(log_path, encoding="utf-8").read().splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(item, dict) or "n" not in item:
+                continue
+            if item.get("r") is None:
+                users.pop(str(item["n"]), None)
+            else:
+                users[str(item["n"])] = item["r"]
+        return users
 
     def start(self):
         """模拟前端: 取跳转地址, 从中抽出 state。"""
@@ -499,5 +526,5 @@ def test_session_from_other_identity_cannot_read_sso_cookie_value(env):
     )
     assert "jwt-" not in r.text
     assert "jwt-" not in env.client.get("/api/auth/me").text
-    # 本地账号表里也不留 JWT
-    assert "jwt-" not in env.users_path.read_text(encoding="utf-8")
+    # 本地账号表里也不留 JWT(账号表 = users.json 底座 + users.json.log 追加记录)
+    assert "jwt-" not in json.dumps(env.users(), ensure_ascii=False)

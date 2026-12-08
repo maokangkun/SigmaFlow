@@ -89,6 +89,38 @@ def test_change_password_requires_login(auth_client):
     assert r.status_code == 401
 
 
+def _effective_user(tmp_path, name):
+    """有效账号记录: users.json 底座 + users.json.log 追加记录。
+
+    账号变更走追加日志(science_auth.append_user_record), 只读底座会读到旧值。
+    """
+    base_path = os.path.join(str(tmp_path), "users.json")
+    try:
+        with open(base_path, encoding="utf-8") as fh:
+            users = json.load(fh)
+    except (OSError, ValueError):
+        users = {}
+    try:
+        with open(base_path + ".log", encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(item, dict) or "n" not in item:
+            continue
+        if item.get("r") is None:
+            users.pop(str(item["n"]), None)
+        else:
+            users[str(item["n"])] = item["r"]
+    return users[name]
+
+
 def test_change_password_sets_password_for_wechat_account(auth_client, tmp_path):
     """微信扫码账户(salt/hash 为空)首次改密跳过旧密码校验。"""
     client = auth_client
@@ -121,8 +153,7 @@ def test_change_password_sets_password_for_wechat_account(auth_client, tmp_path)
         "/api/auth/login", json={"username": "wx_abcd1234", "password": "secret9"}
     )
     assert r.status_code == 200
-    with open(users_path, encoding="utf-8") as fh:
-        record = json.load(fh)["wx_abcd1234"]
+    record = _effective_user(tmp_path, "wx_abcd1234")
     assert record["hash"] and record["salt"]
     assert record["wechat"]["key"] == "union-key"
 

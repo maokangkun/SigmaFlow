@@ -24,6 +24,24 @@ def test_worker_port_base_derived_from_listen_port(monkeypatch):
     assert not (a <= 4110 <= a + 63) and not (b <= 4121 <= b + 63)
 
 
+def test_worker_port_ranges_never_overlap(monkeypatch):
+    """两套部署的号段在 --workers 16/32 时也不能重叠。
+
+    早期写法 20000+port 只留 10 个号: 16 个 worker 时 4110 的号段
+    (24110..24125)会盖住 4121 的起点(24121), 代理就把请求转给
+    "另一套部署的 worker", 共享目录与进程内状态全部串号。
+    """
+    monkeypatch.delenv("SIGMAFLOW_WORKER_PORT_BASE", raising=False)
+    for workers in (4, 16, 32):
+        a = sw.worker_port_base(4110)
+        b = sw.worker_port_base(4121)
+        ra = set(range(a, a + workers))
+        rb = set(range(b, b + workers))
+        assert not (ra & rb), f"workers={workers} 号段重叠"
+        assert 4110 not in ra and 4121 not in rb
+        assert max(ra | rb) <= 65535
+
+
 def test_worker_port_base_env_override_and_guard(monkeypatch):
     monkeypatch.setenv("SIGMAFLOW_WORKER_PORT_BASE", "31000")
     assert sw.worker_port_base(4110) == 31000

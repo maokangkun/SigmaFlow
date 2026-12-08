@@ -26,6 +26,21 @@ os.environ.setdefault(
 
 
 @pytest.fixture(autouse=True)
+def _reset_auth_caches():
+    """每个测试前清账号表缓存: 测试共用进程, 临时 users.json 会互相串。"""
+    try:
+        from sigmaflow.server import science_auth as auth
+
+        auth._BASE_CACHE.update({"sig": None, "users": {}})
+        auth._LOG_REPLAY.update({"sig": None, "offset": 0, "entries": []})
+        auth._NAME_INDEX.update({"version": -1, "names": set()})
+        auth._REGISTRY_VERSION += 1
+    except Exception:
+        pass
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _fake_litellm(monkeypatch):
     mod = types.ModuleType("litellm")
     mod.model_cost = {
