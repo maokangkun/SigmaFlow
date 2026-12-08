@@ -409,6 +409,16 @@
       if (!html) {
         if (kind === 'image') {
           html = payload.dataUrl ? `<img class="present-img" src="${payload.dataUrl}" alt="${e(name)}">` : `<div class="present-preview-note small muted">${e(payload.note || '该图片无法内联预览，点击"查看"。')}</div>`;
+        } else if (payload.kind === 'archive') {
+          // 压缩包: 内联只给条目数与总大小, 清单在弹层里看
+          const n = payload.count ?? (payload.entries || []).length;
+          html = `<div class="present-archive-note small muted">${i('layers', '', 13)} 压缩包 · ${CS.num(n)} 个条目${payload.totalSize ? ' · 解压后 ' + CS.formatBytes(payload.totalSize) : ''}${payload.note ? ' · ' + e(payload.note) : ''} · 点击"查看"看清单</div>`;
+        } else if (payload.kind === 'compressed') {
+          html = payload.binary
+            ? `<div class="present-archive-note small muted">${i('layers', '', 13)} 压缩文件（二进制内容）· 点击"查看"</div>`
+            : (payload.innerKind === 'table'
+                ? CS.csvPreviewTable(String(payload.content || ''), payload.innerName || name)
+                : `<pre class="present-code">${e(String(payload.content || '').slice(0, 4000))}</pre><div class="present-preview-note small muted">已解压开头预览 · ${e(payload.innerName || '')}</div>`);
         } else if (kind === 'table') {
           html = CS.csvPreviewTable(String(payload.content || ''), name);
         } else if (kind === 'json') {
@@ -2415,6 +2425,20 @@ CS.liveBlocks = {
     document.body.style.overflow = '';
     if (modalReturnFocus?.isConnected) modalReturnFocus.focus({ preventScroll: true });
   };
+  // 压缩包清单: 名称 / 大小 / 时间; 文本类条目可点开(服务端按 entry 取开头)
+  CS.views.archiveListing = modal => {
+    const TEXTY = /\.(txt|log|md|markdown|csv|tsv|json|jsonl|ndjson|ya?ml|toml|ini|cfg|conf|py|r|sh|bed|sam|vcf|gff3?|fa|fasta|fna|ffn|faa|fastq|fq|htm?l|xml|tsv|gz)$/i;
+    const rows = (modal.entries || []).map(en => {
+      const clickable = !en.dir && !modal.entriesLocked && en.size <= 4 * 1024 * 1024 && TEXTY.test(en.name) && !/\.(gz|bz2|xz|zip|tar)$/i.test(en.name);
+      return `<tr class="${en.dir ? 'archive-dir' : ''}">${clickable
+        ? `<td><button type="button" class="text-button mono archive-entry" data-action="archive-entry" data-entry="${e(en.name)}" title="预览该条目的开头">${i('file', '', 12)} ${e(en.name)}</button></td>`
+        : `<td class="mono archive-name" title="${e(en.name)}">${i(en.dir ? 'folder' : 'file', '', 12)} ${e(en.name)}</td>`}<td class="muted right">${en.dir ? '—' : CS.formatBytes(en.size)}</td><td class="muted">${e(en.at || '')}</td></tr>`;
+    }).join('');
+    const lockedNote = modal.entriesLocked ? '<p class="small muted mt-12">这个包声称的解压后总大小超过 512 MB：清单照列，但条目内容不在页面内展开。</p>' : '';
+    const truncNote = modal.truncated ? `<p class="small muted mt-12">条目过多，只列出前 ${CS.num((modal.entries || []).length)} 个（共 ${CS.num(modal.count)} 个）。</p>` : '';
+    if (modal.entryError) return `<div class="row-between mb-20"><span class="small mono text-clip">${e(modal.entry)}</span>${H.btn('archive-back', '返回清单', 'arrow', 'small-btn flat')}</div>${H.notice('无法预览该条目：' + modal.entryError)}`;
+    return `<div class="row-between mb-20"><span class="small muted">共 ${CS.num(modal.count)} 个条目 · 解压后 ${modal.totalSize ? CS.formatBytes(modal.totalSize) : '—'}</span><span class="small muted">点文件名预览开头</span></div><div class="fs-table-wrap"><table class="archive-table"><thead><tr><th>名称</th><th class="right">大小</th><th>修改时间</th></tr></thead><tbody>${rows || '<tr><td colspan="3" class="muted">空压缩包</td></tr>'}</tbody></table></div>${lockedNote}${truncNote}`;
+  };
   CS.renderModal = () => {
     const modal = CS.ui.modal; if (!modal) return;
     let title = '', body = '', footer = '', wide = false;
@@ -2437,6 +2461,27 @@ CS.liveBlocks = {
         body = `<div class="modal-pad">${metaBar}<iframe src="${modal.dataUrl}" title="${e(modal.name || 'pdf')}" style="width:100%;height:66vh;border:0;border-radius:8px;background:#fff"></iframe>${modal.note ? `<p class="small muted mt-8">${e(modal.note)}</p>` : ''}</div>`;
       } else if (kind === 'image' && modal.dataUrl) {
         body = `<div class="modal-pad" style="text-align:center">${metaBar}<img src="${modal.dataUrl}" alt="${e(modal.name || '')}" style="max-width:100%;max-height:60vh;border-radius:8px" />${modal.note ? `<p class="small muted mt-8">${e(modal.note)}</p>` : ''}</div>`;
+      } else if (kind === 'table' && !modal.binary) {
+        // TSV/CSV 与内联卡片同一套表格渲染; 弹层里放宽到首 200 行
+        body = `<div class="modal-pad">${metaBar}<div class="fs-table-wrap">${CS.csvPreviewTable(modal.content || '', modal.path || modal.name || '', 200)}</div>${modal.truncated ? '<p class="small muted mt-12">内容过大，仅显示前 512 KB。</p>' : ''}</div>`;
+      } else if (kind === 'archive' && modal.loadingEntry) {
+        body = `<div class="modal-pad">${metaBar}<div class="row-between mb-20"><span class="small mono text-clip">${e(modal.entry)}</span>${H.btn('archive-back', '返回清单', 'arrow', 'small-btn flat')}</div><p class="small muted">正在解压该条目的开头…</p></div>`;
+      } else if (kind === 'archive' && Array.isArray(modal.entries)) {
+        body = `<div class="modal-pad">${metaBar}${CS.views.archiveListing(modal)}</div>`;
+      } else if (kind === 'archive' && modal.entry) {
+        // 压缩包内一个条目的内容: 按 entryKind 分派(表格 / 代码 / 纯文本)
+        const ek = modal.entryKind || 'text';
+        const inner = ek === 'table' ? CS.csvPreviewTable(modal.content || '', modal.entry, 200)
+          : ek === 'json' || ek === 'jsonl' ? `<pre class="code-view" style="max-height:56vh;overflow:auto;margin:0">${CS.fsHighlight(modal.content || '', 'json')}</pre>`
+          : ek === 'markdown' ? `<div class="md-body fs-md" style="max-height:56vh;overflow:auto">${CS.markdown(modal.content || '')}</div>`
+          : `<pre class="code-view" style="max-height:56vh;overflow:auto;margin:0">${CS.fsHighlight(modal.content || '', modal.entryLang || '')}</pre>`;
+        body = `<div class="modal-pad">${metaBar}<div class="row-between mb-20"><span class="small mono text-clip" title="${e(modal.entry)}">${i('layers', '', 13)} ${e(modal.entry)}</span>${H.btn('archive-back', '返回清单', 'arrow', 'small-btn flat')}</div>${inner}${modal.truncated ? '<p class="small muted mt-12">条目过大，仅显示前 512 KB。</p>' : ''}</div>`;
+      } else if (kind === 'compressed' && !modal.binary) {
+        const ik = modal.innerKind || 'text';
+        const inner = ik === 'table' ? CS.csvPreviewTable(modal.content || '', modal.innerName || '', 200)
+          : ik === 'json' || ik === 'jsonl' ? `<pre class="code-view" style="max-height:60vh;overflow:auto;margin:0">${CS.fsHighlight(modal.content || '', 'json')}</pre>`
+          : `<pre class="code-view" style="max-height:60vh;overflow:auto;margin:0">${CS.fsHighlight(modal.content || '', modal.innerLang || '')}</pre>`;
+        body = `<div class="modal-pad">${metaBar}<div class="row-between mb-20"><span class="small muted">已解压开头 ${CS.formatBytes(modal.streamBytes || modal.content.length)} 预览 · 内层类型 ${e(ik.toUpperCase())}</span><span class="pill small">${e((modal.innerName || '').split('/').pop() || '')}</span></div>${inner}<p class="small muted mt-12">流式解压只读取开头，完整内容请让 Agent 处理。</p></div>`;
       } else if (kind === 'markdown' && !modal.binary) {
         body = `<div class="modal-pad">${metaBar}<div class="md-body fs-md" style="max-height:62vh;overflow:auto">${CS.markdown(modal.content || '')}</div>${modal.truncated ? '<p class="small muted mt-12">内容过大，仅显示前 512 KB。</p>' : ''}</div>`;
       } else if ((kind === 'json' || kind === 'jsonl') && !modal.binary) {
@@ -2546,13 +2591,14 @@ CS.liveBlocks = {
       if (dataset.deploy && dataset.path) {
         // 公共只读数据是真实文件: 走 /fs/file 绝对路径读取(受保护路径由服务端拒绝),
         // 压缩与二进制格式只给一段说明, 不往页面里塞垃圾
-        if (/\.(gz|bz2|xz|zip|h5ad|h5|mtx)$/i.test(dataset.path)) {
-          message = '公共只读数据 · ' + dataset.path + '（压缩或二进制格式，不在页面内展开；可直接让 Agent 读取分析）。';
+        // 压缩包/压缩流/表格都交给同一个预览弹层(与 present 卡片一致),
+        // 这里只处理 h5ad 这类确实没有预览器的格式
+        if (/\.(h5ad|h5|mtx)$/i.test(dataset.path)) {
+          message = '公共只读数据 · ' + dataset.path + '（二进制矩阵格式，不在页面内展开；可直接让 Agent 读取分析）。';
         } else {
-          const data = await CS.api.request('/fs/file?path=' + encodeURIComponent(dataset.path), { method: 'GET' });
-          if (data && data.binary) message = '公共只读数据 · ' + dataset.path + '（二进制，不在页面内展开）。';
-          else if (data && typeof data.content === 'string') text = data.content;
-          else message = '公共只读数据 · ' + dataset.path + '（读取失败）。';
+          CS.closeModal();
+          CS.agent.presentPreview({ pid: '', path: dataset.path, klass: '', name: dataset.name, title: dataset.name, size: dataset.size });
+          return;
         }
       } else if (dataset.source === 'demo') {
         if (dataset.format === 'CSV') text = dataset.id === 'ds-plant' ? 'gene,control_1,control_2,control_3,condition_1,condition_2,condition_3\nDEMO_GENE_1,21,34,29,53,49,57\nDEMO_GENE_2,78,81,75,68,64,70\nDEMO_GENE_3,15,18,20,19,21,17\n' : CS.data.sampleCSV;
@@ -2851,6 +2897,18 @@ CS.liveBlocks = {
     'fs-upload': () => { document.getElementById('fs-upload-input')?.click(); },
     'fs-refresh': () => { _fsRefreshAll(); CS.render(); },
     // ---- 文件浏览器右键菜单: 动作全部经 POST /fs/op 白名单(不开放任意 shell) ----
+    // 压缩包清单: 点一个条目 -> 同一个 /fs/file 带 entry 取其开头内容
+    'archive-entry': (id, el) => {
+      const m = CS.ui.modal; if (!m || m.type !== 'fs-preview') return;
+      const name = el?.dataset?.entry || '';
+      if (!name) return;
+      CS.archiveOpenEntry(m, name);
+    },
+    'archive-back': () => {
+      const m = CS.ui.modal; if (!m || m.type !== 'fs-preview') return;
+      if (m._listing) { CS.ui.modal = { ...m._listing, entry: '', entryError: '', loadingEntry: false }; CS.renderModal(); return; }
+      CS.archiveOpenEntry({ ...m, entry: '' }, '');
+    },
     'open-present': (id, el) => {
       // present 卡片点击: entry 的分类信息由渲染层带上, 预览器按 klass 分派
       const d = el ? el.dataset : null;
@@ -4709,6 +4767,26 @@ CS.liveBlocks = {
   };
 
   // present 卡片预览: 与 fs-preview 共用后端(/fs/file), 渲染按 klass 分派
+  // 压缩包清单与条目内容共用一次请求上下文(projectId/path/entry)
+  CS.archiveOpenEntry = async (m, entryName) => {
+    const qs = new URLSearchParams();
+    if (m.projectId) qs.set('projectId', m.projectId);
+    qs.set('path', m.path || '');
+    if (entryName) qs.set('entry', entryName);
+    // 展开条目: 清单留在 _listing 上(返回时直接恢复, 不再请求); 条目视图只带
+    // 识别所需的字段, 不继承清单的 count/totalSize/binary 等展示字段
+    const base = { type: 'fs-preview', name: m.name, path: m.path, projectId: m.projectId, presentKlass: m.presentKlass, presenting: m.presenting };
+    const listing = m._listing || (Array.isArray(m.entries) ? { ...m, entry: '', entryError: '' } : null);
+    CS.ui.modal = { ...base, _listing: listing, loadingEntry: !!entryName, entry: entryName };
+    CS.renderModal();
+    try {
+      const data = await CS.api.request('/fs/file?' + qs.toString(), { method: 'GET', timeout: 30000 });
+      CS.ui.modal = { ...base, ...data, _listing: listing, presentKlass: m.presentKlass, presenting: m.presenting, loadingEntry: false };
+    } catch (err) {
+      CS.ui.modal = { ...base, _listing: listing, entry: entryName, entryError: CS.api.friendlyError ? CS.api.friendlyError(err) : String(err && err.message || err), loadingEntry: false };
+    }
+    CS.renderModal();
+  };
   CS.agent.presentPreview = async entry => {
     // 不在前端按"有没有 pid"拦: 无项目的会话工作目录是个人目录, present 卡片里
     // 是相对该目录的路径 —— 服务端同时掌握项目根与个人目录回退根, 由它判定
@@ -4717,14 +4795,14 @@ CS.liveBlocks = {
     try {
       const qs = (entry.pid ? 'projectId=' + encodeURIComponent(entry.pid) + '&' : '') + 'path=' + encodeURIComponent(entry.path);
       const data = await CS.api.request('/fs/file?' + qs, { method: 'GET' });
-      CS.showModal('fs-preview', { name: entry.title || entry.name, path: entry.path, ...data, presentKlass: entry.klass, presenting: true });
+      CS.showModal('fs-preview', { name: entry.title || entry.name, path: entry.path, projectId: entry.pid || '', ...data, presentKlass: entry.klass, presenting: true });
     } catch (error) { CS.toast('无法读取该文件：' + CS.api.friendlyError(error), 'error'); }
   };
   CS.agent.previewFsFile = async path => {
     const st = CS.ui.fs; if (!st) return;
     try {
       const data = await CS.api.request('/fs/file?projectId=' + encodeURIComponent(st.projectId) + '&path=' + encodeURIComponent(path), { method: 'GET' });
-      CS.showModal('fs-preview', { name: path.split('/').pop(), ...data });
+      CS.showModal('fs-preview', { name: path.split('/').pop(), path, projectId: st.projectId, ...data });
     } catch { CS.toast('无法读取该文件。', 'error'); }
   };
   // 鉴权待定: 从此刻起(端点探测之前)到 /auth/me 返回, 门禁不画页面主体。

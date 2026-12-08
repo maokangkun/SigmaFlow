@@ -2505,7 +2505,9 @@ class ScienceAPI:
             return await asyncio.to_thread(_fs_tree_payload, project, path or "")
 
         @router.get("/fs/file")
-        async def fs_file(request: Request, projectId: str = "", path: str = ""):
+        async def fs_file(
+            request: Request, projectId: str = "", path: str = "", entry: str = ""
+        ):
             _check_origin(request)
             project = scoped_project(
                 self.project_store.projects.get(projectId or ""), _current_user()
@@ -2516,6 +2518,7 @@ class ScienceAPI:
                 project,
                 path or "",
                 user_relative_roots(_current_user()),
+                (entry or "")[:1024],
             )
 
         @router.post("/fs/exec")

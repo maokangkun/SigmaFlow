@@ -632,7 +632,7 @@
     if (field !== '' || row.length) { row.push(field); rows.push(row); }
     return rows;
   };
-  CS.csvPreviewTable = (text, name) => {
+  CS.csvPreviewTable = (text, name, maxRows = 8) => {
     const tsv = /\.tsv$/i.test(name || '');
     const raw = String(text || '');
     if (!raw.trim()) return '<div class="present-preview-note small muted">空文件。</div>';
@@ -644,8 +644,8 @@
     if (!all.length) return '<div class="present-preview-note small muted">空文件。</div>';
     const head = all[0] || [];
     const body = all.slice(1);
-    const FIRST = 8, LAST = 4;
-    const cell = v => `<td>${e(String(v == null ? '' : v).slice(0, 80))}</td>`;
+    const FIRST = Math.max(1, Number(maxRows) || 8), LAST = 4;
+    const cell = v => `<td title="${e(String(v == null ? '' : v).slice(0, 400))}">${e(String(v == null ? '' : v).slice(0, 80))}</td>`;
     let rowsHtml = body.slice(0, FIRST).map(r => '<tr>' + head.map((_, i) => cell(r[i])).join('') + '</tr>').join('');
     if (body.length > FIRST + LAST) {
       rowsHtml += `<tr class="present-table-gap"><td colspan="${head.length || 1}">… 共 ${CS.num(body.length)} 行数据 · 中间行省略 …</td></tr>`;
@@ -712,10 +712,14 @@
     const isCsv = ['csv', 'tsv'].includes(ext);
     const isJson = ['json'].includes(ext);
     const isJsonl = ['jsonl', 'ndjson'].includes(ext);
-    const kind = isImg ? 'image' : isCsv ? 'table' : (isJson || isJsonl) ? 'json' : '';
+    let kind = isImg ? 'image' : isCsv ? 'table' : (isJson || isJsonl) ? 'json' : '';
+    // 压缩包/压缩流: 后端会给出清单或解压后的开头, 内联也加载(_presentLoad 按 payload.kind 分派)
+    if (!kind && /\.(zip|tar|tgz|tbz2|txz|tar\.gz|tar\.bz2|tar\.xz|gz|bz2|xz)$/i.test(name)) kind = 'archive';
     const kb = b.klass && b.klass !== 'other' ? e(b.klass) : (ext ? e(ext.toUpperCase()) : '');
+    const kindLabel = kind === 'archive' ? (b.klass === 'compressed' ? '压缩文件' : '压缩包') : kb;
+
     // 图片的 legend(备注)移到图片下方作图注, 不再挤在标题行
-    const sub = `${kb}${b.size ? ' · ' + CS.formatBytes(b.size) : ''}${(!isImg && b.note) ? ' · ' + e(b.note) : ''}`;
+    const sub = `${kindLabel || kb}${b.size ? ' · ' + CS.formatBytes(b.size) : ''}${(!isImg && b.note) ? ' · ' + e(b.note) : ''}`;
     const preview = kind ? `<div class="present-preview" data-state="idle" data-kind="${kind}" data-path="${e(b.path || '')}" data-pid="${e(b.pid || '')}" data-name="${e(name)}"><div class="present-preview-loading small muted">正在加载预览…</div></div>` : '';
     const caption = isImg && b.note ? `<div class="present-caption small muted">${e(b.note)}</div>` : '';
     return `<div class="present-block" data-bi="${bi}" data-action="open-present" data-path="${e(b.path)}" data-klass="${e(b.klass || 'other')}" data-name="${e(name)}" data-title="${e(b.title || '')}" data-size="${e(String(b.size || 0))}" data-note="${e(b.note || '')}" data-bpid="${e(b.pid || '')}" role="button" tabindex="0" title="点击查看完整内容"><div class="present-head"><div class="present-ic">${i('present', '', 17)}</div><div class="present-body"><div class="present-name">${e(b.title || b.name || b.path)}</div><div class="present-sub small muted">${sub}</div></div><span class="present-open small muted">查看</span></div>${preview}${caption}</div>`;
@@ -761,7 +765,8 @@
       const name = path.split('/').pop();
       const ext = (name.split('.').pop() || '').toLowerCase();
       const isImg = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp'].includes(ext);
-      const klass = isImg ? 'image' : ['csv', 'tsv'].includes(ext) ? 'table' : 'data';
+      const isArchive = /\.(zip|tar|tgz|tbz2|txz|gz|bz2|xz)$/i.test(name);
+      const klass = isImg ? 'image' : ['csv', 'tsv'].includes(ext) ? 'table' : isArchive ? 'archive' : 'data';
       return `<button type="button" class="ref-chip" data-action="open-present" data-path="${e(path)}" data-bpid="${e(pid || '')}" data-klass="${klass}" data-name="${e(name)}" title="查看 ${e(path)}">${isImg ? `<img class="ref-thumb" data-state="idle" data-path="${e(path)}" data-pid="${e(pid || '')}" alt="">` : i(['csv', 'tsv', 'json', 'jsonl'].includes(ext) ? 'chart' : 'file', '', 13)}<span>${e(name)}</span></button>`;
     }).join('');
     return `<div class="ref-chip-list">${chips}</div>`;

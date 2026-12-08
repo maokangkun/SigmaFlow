@@ -3,7 +3,10 @@
 payload 函数由 science.py 路由层调用; PTY 会话跨 websocket 复用。"""
 
 import base64
+import bz2
 import fcntl
+import gzip
+import lzma
 import os
 import shutil
 import pty as _pty_mod
@@ -11,8 +14,10 @@ import select
 import signal
 import struct
 import subprocess
+import tarfile
 import threading
 import time
+import zipfile
 
 from typing import Dict
 
@@ -42,7 +47,13 @@ _IMG_MIME = {
     "bmp": "image/bmp",
     "ico": "image/x-icon",
 }
-_PLAIN_EXTS = {"txt", "log", "csv", "tsv"}
+_TABLE_EXTS = {"csv", "tsv"}
+_PLAIN_EXTS = {"txt", "log"}
+# 压缩包: 多条目(列出清单)与单文件流(解压前若干 KB 直接预览)
+_ARCHIVE_EXTS = {"zip", "tar", "tgz", "tbz2", "txz"}
+_ARCHIVE_LIST_MAX = 2000  # 清单最多列这么多条(防 zip 炸弹撑爆响应)
+_ARCHIVE_ENTRY_MAX = 4 * 1024 * 1024  # 清单内条目可预览的最大解压后大小
+_ARCHIVE_TOTAL_MAX = 512 * 1024 * 1024  # 声称的解压后总大小超过它只列清单不给内容
 _PDF_MAX = 24 * 1024 * 1024
 _IMG_MAX = 8 * 1024 * 1024
 _CODE_EXTS = {
@@ -93,6 +104,154 @@ _CODE_EXTS = {
 }
 
 
+def _archive_format(name: str) -> str:
+    """多条目压缩包的类型(zip / tar / tar.gz / tar.bz2 / tar.xz); 不是则返回 ""。
+
+    只认显式后缀: tar 的魔数在头部、gzip 的在尾部, 靠探测容易把 .fastq.gz
+    这种单文件流误判成 tar。
+    """
+    low = (name or "").lower()
+    for suf, fmt in (
+        (".tar.gz", "tar.gz"),
+        (".tar.bz2", "tar.bz2"),
+        (".tar.xz", "tar.xz"),
+        (".tgz", "tar.gz"),
+        (".tbz2", "tar.bz2"),
+        (".txz", "tar.xz"),
+        (".tar", "tar"),
+        (".zip", "zip"),
+    ):
+        if low.endswith(suf):
+            return fmt
+    return ""
+
+
+def _stream_compressor(name: str):
+    """单文件压缩流(gz / bz2 / xz)的打开函数; 不是则 None。.tar.gz 等归压缩包。"""
+    low = (name or "").lower()
+    if _archive_format(low):
+        return None
+    if low.endswith(".gz"):
+        return gzip.open
+    if low.endswith(".bz2"):
+        return bz2.open
+    if low.endswith(".xz"):
+        return lzma.open
+    return None
+
+
+def _inner_name(name: str) -> str:
+    """去掉单层压缩后缀后的名字(用于按内层扩展名归类)。"""
+    low = (name or "").lower()
+    for suf in (".gz", ".bz2", ".xz"):
+        if low.endswith(suf) and len(low) > len(suf):
+            return name[: -len(suf)]
+    return name
+
+
+def _zip_listing(path: str) -> dict:
+    """zip 的条目清单: 只读中央目录, 不解压任何数据。"""
+    with zipfile.ZipFile(path) as zf:
+        infos = zf.infolist()
+        total = sum(i.file_size for i in infos)
+        truncated = len(infos) > _ARCHIVE_LIST_MAX
+        entries = [
+            {
+                "name": i.filename,
+                "size": i.file_size,
+                "packed": i.compress_size,
+                "dir": i.is_dir(),
+                "at": "%04d-%02d-%02d %02d:%02d" % i.date_time[:5],
+            }
+            for i in infos[:_ARCHIVE_LIST_MAX]
+        ]
+    return {
+        "entries": entries,
+        "total": total,
+        "truncated": truncated,
+        "count": len(infos),
+    }
+
+
+def _tar_listing(path: str, fmt: str) -> dict:
+    """tar(含 gz/bz2/xz)的条目清单: 流式读头, 读到上限即停。
+
+    gz 的成员头分散在整个流里, 必须解压过去才能枚举 —— 所以读到条目上限
+    就停下来并在清单上标"未列完", 不把一个大包整个解压一遍。
+    """
+    mode = {"tar": "r:", "tar.gz": "r:gz", "tar.bz2": "r:bz2", "tar.xz": "r:xz"}[fmt]
+    entries, total, count, truncated = [], 0, 0, False
+    with tarfile.open(path, mode) as tf:
+        while True:
+            try:
+                ti = tf.next()
+            except (tarfile.TarError, EOFError, OSError):
+                truncated = True
+                break
+            if ti is None:
+                break
+            count += 1
+            total += ti.size
+            if len(entries) < _ARCHIVE_LIST_MAX:
+                entries.append(
+                    {
+                        "name": ti.name,
+                        "size": ti.size,
+                        "packed": 0,
+                        "dir": ti.isdir(),
+                        "at": time.strftime("%Y-%m-%d %H:%M", time.gmtime(ti.mtime)),
+                    }
+                )
+            if count >= _ARCHIVE_LIST_MAX:
+                truncated = True
+                break
+    return {"entries": entries, "total": total, "truncated": truncated, "count": count}
+
+
+def _archive_entry_text(path: str, fmt: str, entry: str) -> dict:
+    """取压缩包里一个条目的开头内容(文本类), 供清单点击预览。
+
+    清单里声称的大小不可信(zip 炸弹), 以实际读出的字节为准截断。
+    """
+    limit = _FS_TEXT_MAX
+    hard = _ARCHIVE_ENTRY_MAX
+    if fmt == "zip":
+        with zipfile.ZipFile(path) as zf:
+            try:
+                info = zf.getinfo(entry)
+            except KeyError as err:
+                raise HTTPException(
+                    status_code=404, detail="压缩包内没有这个条目"
+                ) from err
+            if info.is_dir():
+                raise HTTPException(status_code=400, detail="这是一个目录")
+            if info.file_size > hard:
+                raise HTTPException(status_code=413, detail="条目过大，不在页面内展开")
+            with zf.open(info) as fh:
+                data = fh.read(limit + 1)
+    else:
+        mode = {"tar": "r:", "tar.gz": "r:gz", "tar.bz2": "r:bz2", "tar.xz": "r:xz"}[
+            fmt
+        ]
+        with tarfile.open(path, mode) as tf:
+            try:
+                ti = tf.getmember(entry)
+            except KeyError as err:
+                raise HTTPException(
+                    status_code=404, detail="压缩包内没有这个条目"
+                ) from err
+            if not ti.isfile():
+                raise HTTPException(status_code=400, detail="这不是文件")
+            if ti.size > hard:
+                raise HTTPException(status_code=413, detail="条目过大，不在页面内展开")
+            fh = tf.extractfile(ti)
+            if fh is None:
+                raise HTTPException(status_code=400, detail="条目不可读")
+            with fh:
+                data = fh.read(limit + 1)
+    return {"data": data, "truncated": len(data) > limit}
+
+
 def _fs_file_kind(rel: str) -> tuple:
     """Map a path to (kind, lang/mime): markdown | json | jsonl | code | image | pdf | text | binary."""
     name = os.path.basename(rel).lower()
@@ -109,10 +268,16 @@ def _fs_file_kind(rel: str) -> tuple:
         return ("image", _IMG_MIME.get(ext, "application/octet-stream"))
     if ext == "pdf":
         return ("pdf", "")
+    if ext in _TABLE_EXTS:
+        return ("table", ext)
     if ext in _CODE_EXTS:
         return ("code", ext)
     if ext in _PLAIN_EXTS:
         return ("text", "txt")
+    if _archive_format(name):
+        return ("archive", _archive_format(name))
+    if _stream_compressor(name):
+        return ("compressed", name.rsplit(".", 1)[-1].lower())
     return ("text", "")
 
 
@@ -549,7 +714,7 @@ def _fs_tree_payload(project, rel: str) -> dict:
     }
 
 
-def _fs_file_payload(project, rel: str, fallback_dirs=()) -> dict:
+def _fs_file_payload(project, rel: str, fallback_dirs=(), entry: str = "") -> dict:
     """Read one file for the read-only preview modal.
 
     分类预览: markdown/json/代码返回文本给前端渲染; 图片与 PDF 返回 base64
@@ -588,6 +753,108 @@ def _fs_file_payload(project, rel: str, fallback_dirs=()) -> dict:
     size = os.path.getsize(target)
     kind, lang = _fs_file_kind(rel)
     payload = {"path": rel, "size": size, "kind": kind, "lang": lang}
+    if kind == "archive":
+        # 压缩包: 列清单; entry 参数取其中一个文本类条目的开头
+        try:
+            if entry:
+                got = _archive_entry_text(target, lang, entry)
+                raw = got["data"][:_FS_TEXT_MAX]
+                if b"\x00" in raw[:8192]:
+                    payload.update({"binary": True, "content": "", "entry": entry})
+                    return payload
+                inner_kind, inner_lang = _fs_file_kind(_inner_name(entry))
+                payload.update(
+                    {
+                        "binary": False,
+                        "content": raw.decode("utf-8", "replace"),
+                        "truncated": got["truncated"],
+                        "entry": entry,
+                        "entryKind": inner_kind
+                        if inner_kind
+                        in ("table", "text", "code", "json", "jsonl", "markdown")
+                        else "text",
+                        "entryLang": inner_lang,
+                    }
+                )
+                return payload
+            listing = (
+                _zip_listing(target) if lang == "zip" else _tar_listing(target, lang)
+            )
+        except HTTPException:
+            raise
+        except Exception as err:  # 损坏/加密/不支持的压缩格式: 给原因而不是 500
+            payload.update(
+                {
+                    "binary": True,
+                    "content": "",
+                    "note": "压缩包无法读取: %s" % (type(err).__name__),
+                }
+            )
+            return payload
+        payload.update(
+            {
+                "binary": False,
+                "content": "",
+                "entries": listing["entries"],
+                "totalSize": listing["total"],
+                "count": listing["count"],
+                "truncated": listing["truncated"],
+                # 声称的解压后总量过大: 清单照列, 但不再提供条目内容
+                "entriesLocked": listing["total"] > _ARCHIVE_TOTAL_MAX,
+            }
+        )
+        return payload
+    if kind == "compressed":
+        # 单文件压缩流: 解压前若干 KB, 按内层扩展名归类
+        opener = _stream_compressor(target)
+        try:
+            with opener(target, "rb") as fh:
+                head = fh.read(_FS_TEXT_MAX + 64 * 1024)
+        except Exception as err:
+            payload.update(
+                {
+                    "binary": True,
+                    "content": "",
+                    "note": "压缩流无法读取: %s" % (type(err).__name__),
+                }
+            )
+            return payload
+        if b"\x00" in head[:8192]:
+            payload.update({"binary": True, "content": ""})
+            return payload
+        inner = _inner_name(os.path.basename(target))
+        inner_kind, inner_lang = _fs_file_kind(inner)
+        payload.update(
+            {
+                "binary": False,
+                # 流式读取无法得知解压后总长: 只在读满时标"可能更长"
+                "content": head[:_FS_TEXT_MAX].decode("utf-8", "replace"),
+                "truncated": len(head) >= _FS_TEXT_MAX,
+                # 实际解压读取到的字节数(前端显示用; 按字符数会把多字节算少)
+                "streamBytes": min(len(head), _FS_TEXT_MAX),
+                "innerName": inner,
+                "innerKind": inner_kind
+                if inner_kind in ("table", "text", "code", "json", "jsonl", "markdown")
+                else "text",
+                "innerLang": inner_lang,
+            }
+        )
+        return payload
+    if kind == "table":
+        with open(target, "rb") as fh:
+            head = fh.read(min(size, _FS_TEXT_MAX + 64 * 1024))
+        if b"\x00" in head[:8192]:
+            payload.update({"binary": True, "content": ""})
+            return payload
+        payload.update(
+            {
+                "binary": False,
+                "content": head[:_FS_TEXT_MAX].decode("utf-8", "replace"),
+                "truncated": size > _FS_TEXT_MAX,
+                "sep": "\t" if lang == "tsv" else ",",
+            }
+        )
+        return payload
     if kind == "image":
         if size > _IMG_MAX:
             payload.update(

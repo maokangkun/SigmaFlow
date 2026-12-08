@@ -140,3 +140,158 @@ def test_fs_file_payload_project_dir_wins_over_fallback(tmp_path):
     (base / "a.md").write_text("in-home")
     payload = science_fs._fs_file_payload({"dir": str(proj)}, "a.md", [str(base)])
     assert payload["content"] == "in-project"
+
+
+# ---- 预览分类: 表格 / 压缩包 / 单文件压缩流 ----
+
+
+def _kind_of(name):
+    return science_fs._fs_file_kind(name)[0]
+
+
+def test_table_kinds():
+    assert _kind_of("a.tsv") == "table"
+    assert _kind_of("a.csv") == "table"
+    assert _kind_of("notes.txt") == "text"
+
+
+def test_archive_vs_stream_classification():
+    # 多条目压缩包
+    for n in ("p.zip", "p.tar", "p.tar.gz", "p.tgz", "p.tar.bz2", "p.tar.xz"):
+        assert _kind_of(n) == "archive", n
+    # 单文件压缩流: 测序/日志/表格的 gz 很常见, 不能被当成 tar
+    for n in ("reads.fastq.gz", "x.tsv.gz", "log.bz2", "a.xz"):
+        assert _kind_of(n) == "compressed", n
+    assert science_fs._archive_format("reads.fastq.gz") == ""
+
+
+def test_tsv_payload_is_table_with_sep(tmp_path):
+    p = tmp_path / "t.tsv"
+    p.write_text("g\tc1\tc2\nA\t1\t2\n")
+    payload = science_fs._fs_file_payload({"dir": str(tmp_path)}, "t.tsv")
+    assert payload["kind"] == "table"
+    assert payload["sep"] == "\t"
+    assert "A\t1\t2" in payload["content"]
+
+
+def test_stream_compressed_text_preview(tmp_path):
+    import gzip
+
+    p = tmp_path / "reads.fastq.gz"
+    p.write_bytes(gzip.compress(b"@r1\nACGT\n+\nIIII\n"))
+    payload = science_fs._fs_file_payload({"dir": str(tmp_path)}, "reads.fastq.gz")
+    assert payload["kind"] == "compressed"
+    assert payload["binary"] is False
+    assert payload["innerKind"] == "text"
+    assert payload["content"].startswith("@r1")
+
+
+def test_stream_compressed_tsv_inner_kind(tmp_path):
+    import gzip
+
+    p = tmp_path / "x.tsv.gz"
+    p.write_bytes(gzip.compress(b"a\tb\n1\t2\n"))
+    payload = science_fs._fs_file_payload({"dir": str(tmp_path)}, "x.tsv.gz")
+    assert payload["innerKind"] == "table"
+
+
+def test_stream_compressed_binary_is_flagged(tmp_path):
+    import gzip
+
+    p = tmp_path / "blob.bin.gz"
+    p.write_bytes(gzip.compress(b"\x00\x01" * 100))
+    payload = science_fs._fs_file_payload({"dir": str(tmp_path)}, "blob.bin.gz")
+    assert payload["binary"] is True
+
+
+def _make_zip(path):
+    import zipfile
+
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("README.md", "# pack\n")
+        zf.writestr("data/t.tsv", "k\tv\na\t1\n")
+        zf.writestr("bin.dat", b"\x00" * 300)
+        zf.writestr("d/", "")
+    return path
+
+
+def test_zip_listing_and_entries(tmp_path):
+    _make_zip(tmp_path / "p.zip")
+    listing = science_fs._fs_file_payload({"dir": str(tmp_path)}, "p.zip")
+    assert listing["kind"] == "archive"
+    names = [e["name"] for e in listing["entries"]]
+    assert names == ["README.md", "data/t.tsv", "bin.dat", "d/"]
+    assert listing["count"] == 4
+    assert listing["entriesLocked"] is False
+
+    md = science_fs._fs_file_payload({"dir": str(tmp_path)}, "p.zip", (), "README.md")
+    assert md["entry"] == "README.md"
+    assert md["entryKind"] == "markdown"
+    assert "# pack" in md["content"]
+
+    tsv = science_fs._fs_file_payload({"dir": str(tmp_path)}, "p.zip", (), "data/t.tsv")
+    assert tsv["entryKind"] == "table"
+
+    binry = science_fs._fs_file_payload({"dir": str(tmp_path)}, "p.zip", (), "bin.dat")
+    assert binry["binary"] is True
+
+
+def test_zip_missing_entry_and_dir(tmp_path):
+    _make_zip(tmp_path / "p.zip")
+    with pytest.raises(HTTPException) as ei:
+        science_fs._fs_file_payload({"dir": str(tmp_path)}, "p.zip", (), "nope.txt")
+    assert ei.value.status_code == 404
+    with pytest.raises(HTTPException) as ei2:
+        science_fs._fs_file_payload({"dir": str(tmp_path)}, "p.zip", (), "d/")
+    assert ei2.value.status_code == 400
+
+
+def test_tar_gz_listing_and_entry(tmp_path):
+    import io
+    import tarfile
+
+    t = tmp_path / "p.tar.gz"
+    with tarfile.open(t, "w:gz") as tf:
+        body = b"A\n"
+        ti = tarfile.TarInfo("a.txt")
+        ti.size = len(body)
+        tf.addfile(ti, io.BytesIO(body))
+    listing = science_fs._fs_file_payload({"dir": str(tmp_path)}, "p.tar.gz")
+    assert listing["kind"] == "archive"
+    assert [e["name"] for e in listing["entries"]] == ["a.txt"]
+    got = science_fs._fs_file_payload({"dir": str(tmp_path)}, "p.tar.gz", (), "a.txt")
+    assert got["content"] == "A\n"
+    with pytest.raises(HTTPException) as ei:
+        science_fs._fs_file_payload({"dir": str(tmp_path)}, "p.tar.gz", (), "nope")
+    assert ei.value.status_code == 404
+
+
+def test_corrupt_archive_reports_note_not_crash(tmp_path):
+    p = tmp_path / "broken.zip"
+    p.write_bytes(b"PK\x03\x04 not a zip")
+    payload = science_fs._fs_file_payload({"dir": str(tmp_path)}, "broken.zip")
+    assert payload["binary"] is True
+    assert "无法读取" in payload["note"]
+
+
+def test_archive_entry_cannot_escape_listing(tmp_path, monkeypatch):
+    # 条目名只能是包内真实存在的成员: "../x" 之类在 zip 里要么不存在(404),
+    # 要么即便存在也只是包内一个名字, 解出来不会写到磁盘上任何地方
+    _make_zip(tmp_path / "p.zip")
+    with pytest.raises(HTTPException) as ei:
+        science_fs._fs_file_payload(
+            {"dir": str(tmp_path)}, "p.zip", (), "../../etc/hosts"
+        )
+    assert ei.value.status_code == 404
+
+
+def test_archive_entry_size_cap(tmp_path, monkeypatch):
+    import zipfile
+
+    z = tmp_path / "big.zip"
+    with zipfile.ZipFile(z, "w") as zf:
+        zf.writestr("big.txt", "x" * 5000)
+    monkeypatch.setattr(science_fs, "_ARCHIVE_ENTRY_MAX", 1000)
+    with pytest.raises(HTTPException) as ei:
+        science_fs._fs_file_payload({"dir": str(tmp_path)}, "big.zip", (), "big.txt")
+    assert ei.value.status_code == 413
