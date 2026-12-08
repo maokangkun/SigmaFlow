@@ -930,7 +930,13 @@ html[data-motion="reduced"] #anchor-tip{display:none}
 :root[data-theme="dark"] .sq-sp{background:color-mix(in srgb,#b9c2cf 44%,var(--surface))}
 .sq-anno{color:var(--faint);font-size:11px;white-space:pre-wrap;word-break:break-all}
 .sq-fastq{margin-bottom:10px}.sq-fastq:last-child{margin-bottom:0}
-.sq-qual{color:var(--faint);font-size:11px;white-space:pre;padding-left:52px}
+/* FASTQ 质量行: 与碱基同网格、同盒模型; 淡色, 不抢碱基的戏 */
+.sq-qual-line .sq-ln{visibility:hidden}  /* 行号只在碱基行显示一次, 列宽保留 */
+.sq-q{display:inline-block;min-width:.72em;text-align:center;border-radius:3px;padding:0 1px;color:var(--muted);background:transparent}
+.sq-q.q-mid{color:var(--ink);background:color-mix(in srgb,#e2b93b 18%,var(--surface))}
+.sq-q.q-lo{color:var(--ink);background:color-mix(in srgb,#e0703a 26%,var(--surface))}
+:root[data-theme="dark"] .sq-q.q-mid{background:color-mix(in srgb,#e2b93b 34%,var(--surface))}
+:root[data-theme="dark"] .sq-q.q-lo{background:color-mix(in srgb,#e0703a 44%,var(--surface))}
 .sq-legend{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .sq-legend-item{display:inline-flex;align-items:center;gap:4px}
 .sq-legend .sq{min-width:1.1em;font-size:10px}

@@ -684,7 +684,9 @@
         fastqStep++;
         if (fastqStep === 4) {
           const [h, s, , q] = fastqBuf;
-          blocks.push(`<div class="sq-fastq"><div class="sq-head">${e(h)}</div><div class="sq-seq-row">${CS.seqHighlight(s || '', molecule)}</div>${q ? `<div class="sq-qual">${e(q)}</div>` : ''}</div>`);
+          const hid = h.replace(/^@/, '').split(/\s/)[0] || '';
+          const hdesc = h.replace(/^@\S*\s*/, '');
+          blocks.push(`<div class="sq-fastq"><div class="sq-head"><span class="sq-id mono">${e(hid)}</span>${hdesc ? `<span class="sq-desc small muted">${e(hdesc).slice(0, 160)}</span>` : ''}<span class="small muted sq-len">${CS.num((s || '').length)} nt</span></div>${CS.seqPairHTML(s || '', q || '', molecule, 60)}</div>`);
           fastqBuf = []; fastqStep = 0;
         }
         continue;
@@ -768,7 +770,33 @@
     const shown = seq.slice(0, 120);
     return `<div class="row-between gap-6" style="margin-bottom:4px"><span class="mono small" style="color:var(--ink)">${e(id || label)}</span><span class="tiny muted">${e(bits.join(' · '))}</span></div><div class="sq-chars">${CS.seqHighlight(shown, molecule)}${seq.length > 120 ? `<span class="small muted"> …</span>` : ''}</div>`;
   };
-  CS.seqLegend = molecule => {
+  // FASTQ: 碱基与质量值成对显示, 走与 FASTA 完全相同的 60 列网格 ——
+  // 质量字符套 .sq-q(与 .sq 同盒模型), 否则 .sq 的 padding 会让两行逐字符漂移。
+  CS.seqPairHTML = (seq, qual, molecule, COLS) => {
+    const rows = [];
+    for (let i = 0; i < seq.length; i += COLS) {
+      const cs = seq.slice(i, i + COLS);
+      const cq = (qual || '').slice(i, i + COLS);
+      let hs = '', hq = '';
+      for (let j = 0; j < cs.length; j++) {
+        if (j && j % 10 === 0) { hs += '<span class="sq-gap"></span>'; hq += '<span class="sq-gap"></span>'; }
+        hs += `<span class="sq${CS.seqClass(cs[j], molecule)}">${e(cs[j])}</span>`;
+        hq += `<span class="sq-q${CS.qualClass(cq[j])}">${e(cq[j] || ' ')}</span>`;
+      }
+      const ln = `<span class="sq-ln">${i + 1}</span>`;
+      rows.push(`<div class="sq-line">${ln}<span class="sq-chars">${hs}</span><span class="sq-ln sq-ln-r">${i + cs.length}</span></div>`);
+      rows.push(`<div class="sq-line sq-qual-line">${ln}<span class="sq-chars">${hq}</span><span class="sq-ln sq-ln-r"></span></div>`);
+    }
+    return `<div class="sq-seq">${rows.join('')}</div>`;
+  };
+  // Phred 分档: >=30 好 / 20-29 中 / <20 差; 只换字色与一点底色, 宽度不变
+  CS.qualClass = ch => {
+    const c = typeof ch === 'string' && ch.length === 1 ? ch.charCodeAt(0) - 33 : -1;
+    if (c < 0) return '';
+    if (c >= 30) return ' q-hi';
+    if (c >= 20) return ' q-mid';
+    return ' q-lo';
+  };  CS.seqLegend = molecule => {
     const groups = molecule === 'protein'
       ? [['np', '非极性'], ['ar', '芳香'], ['po', '极性'], ['ac', '酸性'], ['ba', '碱性'], ['sp', '特殊']]
       : [['a', 'A'], ['c', 'C'], ['g', 'G'], molecule === 'rna' ? ['u', 'U'] : ['t', 'T'], ['n', 'N']];
