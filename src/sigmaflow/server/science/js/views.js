@@ -1114,10 +1114,18 @@ V.ctxRing = () => {
     <button class="shortcut-card" data-nav="literature">${i('book')}<div><h3>文献研究</h3><p>让证据与思考相连</p></div></button>
     <button class="shortcut-card" data-nav="data">${i('database')}<div><h3>数据探索</h3><p>从一份数据开始</p></div></button>`;
     }
-    return cards.map((c, idx) => `<button class="shortcut-card" data-action="fill-prompt" data-id="${idx}" title="${e(c.prompt)}">${i(c.icon || 'spark')}<div><h3>${e(c.title)}</h3><p class="shortcut-desc">${e(c.subtitle || '')}</p></div></button>`).join('');
+    return cards.map((c, idx) => `<button class="shortcut-card" data-action="fill-prompt" data-id="${idx}" title="${e(c.prompt)}" data-sub2="${e(c.subtitle2 || '')}">${i(c.icon || 'spark')}<div><h3>${e(c.title)}</h3><p class="shortcut-desc${c.subtitle2 ? ' has-sub2' : ''}">${e(c.subtitle || '')}${c.subtitle2 ? `<span class="shortcut-desc-line">${e(c.subtitle2)}</span>` : ''}</p></div></button>`).join('');
+  };
+  // 末位"科研工具"是功能入口, 不属于"示例": 恒定存在, 文案可用部署配置
+  // home.toolsCard 覆盖(两行副标题), 不配置时保持原有文案与样式。
+  V.toolsCard = () => {
+    const t = (CS.deploy && CS.deploy.toolsCard) || {};
+    const line1 = t.subtitle || '轻量、清晰、可追溯';
+    const line2 = t.subtitle2 || '';
+    return `<button class="shortcut-card" data-nav="tools">${i(t.icon || 'dna')}<div><h3>${e(t.title || '科研工具')}</h3><p class="shortcut-desc${line2 ? ' has-sub2' : ''}">${e(line1)}${line2 ? `<span class="shortcut-desc-line">${e(line2)}</span>` : ''}</p></div></button>`;
   };
   V.home = () => `<section class="home-page">${CS.dnaArt()}<div class="home-content"><div class="home-brand"><div class="kicker">${i('dna','',26)}</div><h1>${e(CS.brand.replace(/\s+\S+$/, ''))} <span>${e((CS.brand.match(/\S+$/) || [''])[0])}</span></h1></div>${V.composer(true)}<div class="home-shortcuts">
-    ${V.homeCards()}<button class="shortcut-card" data-nav="tools">${i('dna')}<div><h3>科研工具</h3><p>轻量、清晰、可追溯</p></div></button>
+    ${V.homeCards()}${V.toolsCard()}
   </div></div><div class="home-bottom"><span>FROM DATA TO DISCOVERY</span><span>·</span><button class="text-button" data-nav="help">使用指南 ${i('arrow','',12)}</button></div></section>`;
 
   V.chat = () => {

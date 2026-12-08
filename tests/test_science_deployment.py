@@ -148,7 +148,9 @@ def test_safe_project_name():
     assert dep.safe_project_name("") == "project"
     assert "/" not in dep.safe_project_name("a/b")
 
+
 # ---------------------------------------------------------------- 首页示例卡片
+
 
 def test_home_cards_off_by_default(tmp_path, monkeypatch):
     monkeypatch.delenv("SIGMAFLOW_DEPLOYMENT", raising=False)
@@ -165,11 +167,19 @@ def test_home_cards_parse_and_trim(tmp_path, monkeypatch):
             {
                 "home": {
                     "cards": [
-                        {"title": "病原体识别", "icon": "virus", "prompt": "a\n\n b   c"},
+                        {
+                            "title": "病原体识别",
+                            "icon": "virus",
+                            "prompt": "a\n\n b   c",
+                        },
                         {"title": "", "prompt": "缺标题, 丢弃"},
-                        {"title": "无提示词"},                       # 缺 prompt, 丢弃
-                        "不是对象",                                   # 非 dict, 丢弃
-                        {"title": "候选宿主预测", "icon": "不存在的图标", "prompt": "x" * 30},
+                        {"title": "无提示词"},  # 缺 prompt, 丢弃
+                        "不是对象",  # 非 dict, 丢弃
+                        {
+                            "title": "候选宿主预测",
+                            "icon": "不存在的图标",
+                            "prompt": "x" * 30,
+                        },
                     ]
                 }
             },
@@ -195,10 +205,72 @@ def test_home_cards_explicit_subtitle_wins(tmp_path, monkeypatch):
             {
                 "home": {
                     "cards": [
-                        {"title": "T", "prompt": "很长的提示词" * 20, "subtitle": "自定副标题"}
+                        {
+                            "title": "T",
+                            "prompt": "很长的提示词" * 20,
+                            "subtitle": "自定副标题",
+                        }
                     ]
                 }
             },
         )
     )
     assert d.home_cards()[0]["subtitle"] == "自定副标题"
+
+
+def test_home_cards_subtitle2_second_line(tmp_path, monkeypatch):
+    monkeypatch.delenv("SIGMAFLOW_DEPLOYMENT", raising=False)
+    d = dep.load(
+        _cfg(
+            tmp_path,
+            {
+                "home": {
+                    "cards": [
+                        {
+                            "title": "病原体识别",
+                            "prompt": "p1",
+                            "subtitle": "第一行",
+                            "subtitle2": "第二行",
+                        },
+                        {"title": "溢出风险分析", "prompt": "p2"},
+                    ]
+                }
+            },
+        )
+    )
+    cards = d.home_cards()
+    assert cards[0]["subtitle"] == "第一行"
+    assert cards[0]["subtitle2"] == "第二行"
+    # 未配置第二行时给空串(前端据此只渲染一行), 第一行仍按提示词自动截取
+    assert cards[1]["subtitle2"] == ""
+    assert cards[1]["subtitle"] == "p2"
+
+
+def test_home_tools_card_override(tmp_path, monkeypatch):
+    monkeypatch.delenv("SIGMAFLOW_DEPLOYMENT", raising=False)
+    # 不配置时留空 dict: 前端用内置文案, 行为与改造前一致
+    plain = dep.load(_cfg(tmp_path, {}))
+    assert plain.tools_card() == {}
+    assert plain.public()["toolsCard"] == {}
+
+    d = dep.load(
+        _cfg(
+            tmp_path,
+            {
+                "home": {
+                    "toolsCard": {
+                        "subtitle": "轻量本地计算与公共科研资源。",
+                        "subtitle2": "序列统计、表格预览都在同一处。",
+                        "unknownKey": "忽略",
+                    }
+                }
+            },
+        )
+    )
+    got = d.tools_card()
+    assert got["subtitle"] == "轻量本地计算与公共科研资源。"
+    assert got["subtitle2"] == "序列统计、表格预览都在同一处。"
+    assert "unknownKey" not in got
+    assert d.public()["toolsCard"] == got
+    # 工具卡不进 home.cards
+    assert d.home_cards() == []

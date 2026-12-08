@@ -22,6 +22,10 @@
 ``home.cards`` 换掉首页输入框下面那排示例卡片的前几张(末位"科研工具"恒定保留):
 每张卡配一段内置提示词, 副标题取自提示词开头, 点击只填入输入框 —— 不自动运行,
 把"何时发送"留给用户。不配置时保持原有的三张演示卡。
+``cards[].subtitle2`` 是副标题第二行 —— 卡片副标题恒占两行高度, 只写一行的那张
+与其余保持等高; 两段都不配置时按提示词开头自动截取第一行。
+``home.toolsCard`` 覆盖末位那张"科研工具"入口卡的 title/subtitle/subtitle2 ——
+它是功能入口而不是示例, 恒定存在, 不配置时文案照旧。
 
 ``files`` 面向对外部署: 指定后每个用户只能看到自己的个人目录
 ``<publicHome>/<user>`` —— 项目默认在里面建同名文件夹(目录选项不再提供),
@@ -136,8 +140,24 @@ class Deployment:
         "grid",
     )
 
+    def tools_card(self) -> Dict[str, str]:
+        """末位"科研工具"入口卡的文案覆盖(空 dict 即用内置文案)。
+
+        这张卡恒定存在、不属于"示例", 所以不放进 home.cards; 单独给出
+        title/subtitle/subtitle2 三个可覆盖字段, 收窄规则与示例卡一致。
+        """
+        raw = (self.raw.get("home") or {}).get("toolsCard")
+        if not isinstance(raw, dict):
+            return {}
+        out: Dict[str, str] = {}
+        for key, limit in (("title", 24), ("subtitle", 80), ("subtitle2", 80)):
+            val = str(raw.get(key) or "").strip()
+            if val:
+                out[key] = val[:limit]
+        return out
+
     def home_cards(self) -> List[Dict[str, str]]:
-        """首页示例卡片: [{title, icon, prompt, subtitle}]。
+        """首页示例卡片: [{title, icon, prompt, subtitle, subtitle2}]。
 
         每张卡带一段内置提示词, 点击填进输入框但不发送 —— 是否运行由用户决定。
         配置里的字段逐个收窄(长度、图标白名单), 拼错不会把首页弄坏。
@@ -157,12 +177,14 @@ class Deployment:
             if icon not in self._HOME_ICONS:
                 icon = "spark"
             subtitle = str(item.get("subtitle") or "").strip() or _clip_text(prompt, 56)
+            subtitle2 = str(item.get("subtitle2") or "").strip()
             cards.append(
                 {
                     "title": title[:24],
                     "icon": icon,
                     "prompt": prompt[:4000],
                     "subtitle": subtitle[:80],
+                    "subtitle2": subtitle2[:80],
                 }
             )
         return cards
@@ -226,6 +248,7 @@ class Deployment:
             "files": {"publicHome": self.public_home},
             # 首页示例卡片: 前端据此替换输入框下方的演示卡(末位"科研工具"恒定保留)
             "homeCards": self.home_cards(),
+            "toolsCard": self.tools_card(),
         }
 
 
