@@ -47,12 +47,14 @@ def worker_port_base(listen_port: int) -> int:
     默认用 9000 起的独立段, 可用 SIGMAFLOW_WORKER_PORT_BASE 覆盖。
     """
     raw = str(os.getenv("SIGMAFLOW_WORKER_PORT_BASE", "") or "").strip()
-    # 默认按监听端口派生: 4110->24110.., 4121->24121..
-    # 固定段(如 9000)会让两套部署抢同一批端口 —— 谁的 worker 先绑上,
-    # 另一套的代理就悄悄把流量转给"别人的 worker", 数据目录混用(实测踩到)。
-    base = int(raw) if raw.isdigit() else 20000 + listen_port
+    # 默认按监听端口派生: 4110 -> 61100.., 4121 -> 61210..
+    # 乘 10 是必需的: 早期写法 20000+port 只留 10 个号, --workers 16 时
+    # 4110 的号段(24110..24125)会盖住 4121 的起点(24121), 两套部署抢同一批端口
+    # —— 谁的 worker 先绑上, 另一套的代理就把流量转给"别人的 worker",
+    # 数据目录混用(4 worker 时用固定段 9000 已经实测踩到过一次)。
+    base = int(raw) if raw.isdigit() else 20000 + listen_port * 10
     if base == listen_port or base < 1024 or base > 64000:
-        base = 20000 + listen_port
+        base = 20000 + listen_port * 10
     return base
 
 
@@ -239,6 +241,11 @@ def serve_sharded(port: int, config: Optional[str], workers: int) -> int:
     _reap_stale(port, worker_ports)
     if _port_busy(port):
         raise RuntimeError(f"端口 {port} 已被非本服务进程占用, 请先停掉占用者")
+    if worker_ports[-1] > 65535:
+        raise RuntimeError(
+            f"worker 端口段越界({worker_ports[0]}..{worker_ports[-1]}), "
+            f"调小 --workers 或用 SIGMAFLOW_WORKER_PORT_BASE 指定"
+        )
     busy = [p for p in worker_ports if _port_busy(p)]
     if busy:
         raise RuntimeError(

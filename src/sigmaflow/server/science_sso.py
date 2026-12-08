@@ -28,9 +28,9 @@ from typing import Any, Dict, Optional, Tuple
 
 from .science_auth import (
     _users_registry_guard,
+    append_user_record,
     _load_users,
     _request_base_url,
-    _save_users,
 )
 from .science_common import _clip, _multi_user, _science_data_root
 
@@ -369,18 +369,23 @@ def _sso_bind_account(info: dict) -> dict:
                 break
         if not name:
             name = _sso_account_name(users, info)
-            users[name] = {
+            created = {
                 "salt": "",
                 "hash": "",
                 "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "sso": profile,
             }
+            append_user_record(name, created)
+            users[name] = created
         elif users[name].get("sso") != profile:
-            users[name]["sso"] = profile  # 昵称/头像在 SSO 侧改了, 跟着更新
+            # 昵称/头像在 SSO 侧改了, 跟着更新(只追加这一个账号的记录)
+            updated = dict(users[name])
+            updated["sso"] = profile
+            append_user_record(name, updated)
+            users[name] = updated
         else:
             return {
                 "name": name,
                 "displayName": profile["nickname"] or profile["username"],
             }
-        _save_users(users)
     return {"name": name, "displayName": profile["nickname"] or profile["username"]}

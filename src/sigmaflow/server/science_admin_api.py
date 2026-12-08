@@ -26,10 +26,11 @@ from pydantic import BaseModel
 
 from .science_auth import (
     _users_registry_guard,
+    _user_names,
+    append_user_record,
     _cookie_user,
     _hash_password,
     _load_users,
-    _save_users,
 )
 from .science_common import _multi_user, _science_data_root
 from .science_metrics import ACCESS, audit, audit_read, health as host_health
@@ -487,15 +488,14 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
         # 与注册接口同理: PBKDF2 出事件循环, 锁只护 users.json 读改写
         digest = await asyncio.to_thread(_hash_password, password, salt)
         with _users_registry_guard():
-            users = _load_users()
-            if name in users:
+            if name in _user_names():
                 raise HTTPException(status_code=409, detail="用户名已存在")
-            users[name] = {
+            record = {
                 "salt": salt.hex(),
                 "hash": digest,
                 "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
             }
-            _save_users(users)
+            append_user_record(name, record)
         if ensure_user_data:
             try:
                 ensure_user_data(name)
@@ -515,9 +515,10 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
             users = _load_users()
             if name not in users:
                 raise HTTPException(status_code=404, detail="用户不存在")
-            users[name]["salt"] = salt.hex()
-            users[name]["hash"] = digest
-            _save_users(users)
+            record = dict(users[name])
+            record["salt"] = salt.hex()
+            record["hash"] = digest
+            append_user_record(name, record)
         audit("user.reset_password", actor=_cookie_user(request) or "", target=name)
         return {"ok": True}
 
@@ -530,8 +531,7 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
             users = _load_users()
             if name not in users:
                 raise HTTPException(status_code=404, detail="用户不存在")
-            users.pop(name, None)
-            _save_users(users)
+            append_user_record(name, None)  # record=None 即删除标记
         audit(
             "user.delete",
             actor=_cookie_user(request) or "",

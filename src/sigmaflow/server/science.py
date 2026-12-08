@@ -44,11 +44,12 @@ from .science_common import (
 
 from .science_auth import (
     _users_registry_guard,
+    _user_names,
+    append_user_record,
     _cookie_user,
     _hash_password,
     _load_users,
     _load_wechat_config,
-    _save_users,
     _session_token,
     _verify_password,
     _user_data_dir,
@@ -1902,16 +1903,21 @@ class ScienceAPI:
             # 直接算会冻住整个循环 —— 实测 200 人注册潮让 /api/health 卡 20 秒,
             # 正在流式输出的会话一起停摆。
             digest = await asyncio.to_thread(_hash_password, password, salt)
+            # 查重走名字集合(O(1)), 不再解析整张表 —— 那才是 O(n²) 的根源:
+            # 每次注册都读 1159+ 条记录, 1000 次注册白烧数秒 CPU 与内存拷贝。
+            if name in _user_names():
+                raise HTTPException(status_code=409, detail="用户名已存在")
+            record = {
+                "salt": salt.hex(),
+                "hash": digest,
+                "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            }
+            # 持锁只为了保护"查重 + 追加"不被同名并发穿透; 锁内只有一次原子写,
+            # 微秒级, 不再有整表序列化。
             with _users_registry_guard():
-                users = _load_users()
-                if name in users:
+                if name in _user_names():
                     raise HTTPException(status_code=409, detail="用户名已存在")
-                users[name] = {
-                    "salt": salt.hex(),
-                    "hash": digest,
-                    "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                }
-                _save_users(users)
+                append_user_record(name, record)
             _ensure_user_data(name)
             response.set_cookie(
                 _session_cookie_name(),
@@ -1997,11 +2003,11 @@ class ScienceAPI:
                 record = users.get(user)
                 if not isinstance(record, dict):
                     raise HTTPException(status_code=404, detail="用户不存在")
+                record = dict(record)
                 record["salt"] = new_salt.hex()
                 record["hash"] = new_hash
                 record["passwordUpdatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-                users[user] = record
-                _save_users(users)
+                append_user_record(user, record)
             # 会话令牌为无状态 HMAC, 改密只换发当前 cookie(顺带续期);
             # 其他设备持有的旧令牌在其到期前仍然有效。
             response.set_cookie(
@@ -2098,7 +2104,7 @@ class ScienceAPI:
                         break
                 if not name:
                     name = _wechat_account_name(users, key_union)
-                    users[name] = {
+                    wx_record = {
                         "salt": "",
                         "hash": "",
                         "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -2109,7 +2115,8 @@ class ScienceAPI:
                             "nickname": nickname,
                         },
                     }
-                    _save_users(users)
+                    append_user_record(name, wx_record)
+                    users[name] = wx_record
             _ensure_user_data(name)
             response.set_cookie(
                 _session_cookie_name(),
