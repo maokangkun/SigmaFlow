@@ -14,8 +14,14 @@
       "features": {"terminal": false, "fileUpload": true},
       "systemPrompt": {"firstLine": "You are a pathogen expert.",
                        "prompt": "<完整系统提示词, 优先于 firstLine>"},
-      "files":   {"publicHome": "/srv/pathoseer-home"}
+      "files":   {"publicHome": "/srv/pathoseer-home"},
+      "home":    {"cards": [{"title": "病原体识别", "icon": "virus",
+                             "prompt": "<内置提示词, 点击卡片即填入输入框, 不自动运行>"}]}
     }
+
+``home.cards`` 换掉首页输入框下面那排示例卡片的前几张(末位"科研工具"恒定保留):
+每张卡配一段内置提示词, 副标题取自提示词开头, 点击只填入输入框 —— 不自动运行,
+把"何时发送"留给用户。不配置时保持原有的三张演示卡。
 
 ``files`` 面向对外部署: 指定后每个用户只能看到自己的个人目录
 ``<publicHome>/<user>`` —— 项目默认在里面建同名文件夹(目录选项不再提供),
@@ -111,6 +117,56 @@ class Deployment:
             return None
         return raw.rstrip("/") or None
 
+    # ---- 首页示例卡片
+    _HOME_ICONS = (
+        "virus",
+        "network",
+        "shield",
+        "spark",
+        "bolt",
+        "layers",
+        "globe",
+        "dna",
+        "flask",
+        "cells",
+        "chart",
+        "search",
+        "book",
+        "database",
+        "grid",
+    )
+
+    def home_cards(self) -> List[Dict[str, str]]:
+        """首页示例卡片: [{title, icon, prompt, subtitle}]。
+
+        每张卡带一段内置提示词, 点击填进输入框但不发送 —— 是否运行由用户决定。
+        配置里的字段逐个收窄(长度、图标白名单), 拼错不会把首页弄坏。
+        """
+        raw = (self.raw.get("home") or {}).get("cards")
+        if not isinstance(raw, list):
+            return []
+        cards: List[Dict[str, str]] = []
+        for item in raw[:8]:
+            if not isinstance(item, dict):
+                continue
+            prompt = str(item.get("prompt") or "").strip()
+            title = str(item.get("title") or "").strip()
+            if not prompt or not title:
+                continue
+            icon = str(item.get("icon") or "spark").strip()
+            if icon not in self._HOME_ICONS:
+                icon = "spark"
+            subtitle = str(item.get("subtitle") or "").strip() or _clip_text(prompt, 56)
+            cards.append(
+                {
+                    "title": title[:24],
+                    "icon": icon,
+                    "prompt": prompt[:4000],
+                    "subtitle": subtitle[:80],
+                }
+            )
+        return cards
+
     # ---- 默认值
     def defaults(self) -> Dict[str, Any]:
         src = self.raw.get("defaults") or {}
@@ -168,6 +224,8 @@ class Deployment:
             "error": self.error,
             # 对外部署的文件边界: 前端据此隐藏"项目目录"选择、只显示个人目录内的默认路径
             "files": {"publicHome": self.public_home},
+            # 首页示例卡片: 前端据此替换输入框下方的演示卡(末位"科研工具"恒定保留)
+            "homeCards": self.home_cards(),
         }
 
 
@@ -187,6 +245,14 @@ def current() -> Deployment:
     if _DEPLOY is None:
         _DEPLOY = load()
     return _DEPLOY
+
+
+def _clip_text(text: str, limit: int) -> str:
+    """压掉换行与多余空白后截断 —— 副标题只留一行长度。"""
+    flat = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(flat) <= limit:
+        return flat
+    return flat[: max(1, limit - 1)].rstrip() + "…"
 
 
 def _safe_segment(name: str, limit: int = 64, keep_dots: bool = False) -> str:

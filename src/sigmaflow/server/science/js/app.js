@@ -3957,6 +3957,20 @@ CS.liveBlocks = {
         CS.toast('归档失败：' + CS.api.friendlyError(err), 'error');
       }
     },
+    // 首页示例卡片: 只把内置提示词填进输入框, 不自动发送 —— 让用户自己决定何时运行。
+    // 用 CS.render() 而不是直接改 textarea.value, 是因为状态在 CS.ui.composer,
+    // 只改 DOM 的话下一次重渲染会把内容冲掉。
+    'fill-prompt': idx => {
+      const card = ((CS.deploy && CS.deploy.homeCards) || [])[Number(idx)];
+      if (!card || !card.prompt) return;
+      CS.ui.composer = card.prompt;
+      CS.state.currentRunId = null;      // 首页填词 = 准备新会话
+      CS.save();
+      CS.render();
+      const ta = document.getElementById('composer-text');
+      if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
+      CS.toast('已填入提示词，确认后点发送。', 'info');
+    },
     'demo-start': () => openNewTask('请使用 PBMC 演示数据，展示从质量检查、细胞图谱到表达特征和分析记录的完整过程。执行前先让我确认计划。','singlecell',['ds-pbmc','ds-meta'].filter(id=>CS.state.datasets.some(d=>d.id===id))),
     'literature-plan': () => openNewTask('围绕单细胞 RNA-seq 数据分析，整理一份可追溯的文献阅读清单。','literature'),
     'close-modal': () => CS.closeModal(),

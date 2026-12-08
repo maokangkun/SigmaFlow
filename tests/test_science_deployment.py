@@ -147,3 +147,58 @@ def test_safe_project_name():
     assert dep.safe_project_name("研究 一") == "研究_一"
     assert dep.safe_project_name("") == "project"
     assert "/" not in dep.safe_project_name("a/b")
+
+# ---------------------------------------------------------------- 首页示例卡片
+
+def test_home_cards_off_by_default(tmp_path, monkeypatch):
+    monkeypatch.delenv("SIGMAFLOW_DEPLOYMENT", raising=False)
+    d = dep.load(None)
+    assert d.home_cards() == []
+    assert d.public()["homeCards"] == []
+
+
+def test_home_cards_parse_and_trim(tmp_path, monkeypatch):
+    monkeypatch.delenv("SIGMAFLOW_DEPLOYMENT", raising=False)
+    d = dep.load(
+        _cfg(
+            tmp_path,
+            {
+                "home": {
+                    "cards": [
+                        {"title": "病原体识别", "icon": "virus", "prompt": "a\n\n b   c"},
+                        {"title": "", "prompt": "缺标题, 丢弃"},
+                        {"title": "无提示词"},                       # 缺 prompt, 丢弃
+                        "不是对象",                                   # 非 dict, 丢弃
+                        {"title": "候选宿主预测", "icon": "不存在的图标", "prompt": "x" * 30},
+                    ]
+                }
+            },
+        )
+    )
+    cards = d.home_cards()
+    # 只有两条有效: 缺标题与缺 prompt 的都被丢掉
+    assert [c["title"] for c in cards] == ["病原体识别", "候选宿主预测"]
+    # 副标题缺省时从提示词自动截取, 且压掉换行与多余空白
+    assert cards[0]["subtitle"] == "a b c"
+    # 未知图标回落 spark, 不把首页弄坏
+    assert cards[0]["icon"] == "virus"
+    assert cards[1]["icon"] == "spark"
+    # public 里同步可见
+    assert len(d.public()["homeCards"]) == 2
+
+
+def test_home_cards_explicit_subtitle_wins(tmp_path, monkeypatch):
+    monkeypatch.delenv("SIGMAFLOW_DEPLOYMENT", raising=False)
+    d = dep.load(
+        _cfg(
+            tmp_path,
+            {
+                "home": {
+                    "cards": [
+                        {"title": "T", "prompt": "很长的提示词" * 20, "subtitle": "自定副标题"}
+                    ]
+                }
+            },
+        )
+    )
+    assert d.home_cards()[0]["subtitle"] == "自定副标题"
