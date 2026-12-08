@@ -4710,10 +4710,10 @@ CS.liveBlocks = {
 
   // present 卡片预览: 与 fs-preview 共用后端(/fs/file), 渲染按 klass 分派
   CS.agent.presentPreview = async entry => {
-    // 项目外文件(如 /tmp 产物)以绝对路径展示: 无 projectId 也可预览(服务端
-    // 对绝对路径走同一黑名单护栏); 相对路径仍必须携带项目
-    const abs = /^[/~]/.test(entry.path || '');
-    if (!entry.pid && !abs) { CS.toast('该文件不在项目目录内，无法预览。', 'error'); return; }
+    // 不在前端按"有没有 pid"拦: 无项目的会话工作目录是个人目录, present 卡片里
+    // 是相对该目录的路径 —— 服务端同时掌握项目根与个人目录回退根, 由它判定
+    // (越界 403 / 不存在 404)。早先这里一句"相对路径且无 pid 即报错"让这类
+    // 卡片连请求都发不出去, 而内联缩略图走另一条路径反而能显示。
     try {
       const qs = (entry.pid ? 'projectId=' + encodeURIComponent(entry.pid) + '&' : '') + 'path=' + encodeURIComponent(entry.path);
       const data = await CS.api.request('/fs/file?' + qs, { method: 'GET' });
