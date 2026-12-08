@@ -27,6 +27,22 @@ from fastapi import (
 
 from ..utils import is_protected_path
 
+_SEVEN_ZIP_BIN = None
+# rar 解码器在 optional 组 archive-preview 里: 缺失时 .rar 不识别(与改动前一致)
+try:
+    import rarfile as _rarfile
+except Exception:  # pragma: no cover - 取决于是否装了 extra
+    _rarfile = None
+
+
+def _seven_zip_bin() -> str:
+    """系统 7z 可执行文件路径; 没有则空串。结果缓存: 每次预览都 which 一次没必要。"""
+    global _SEVEN_ZIP_BIN
+    if _SEVEN_ZIP_BIN is None:
+        _SEVEN_ZIP_BIN = shutil.which("7z") or shutil.which("7za") or ""
+    return _SEVEN_ZIP_BIN
+
+
 _FS_HIDDEN_NAMES = {".git", "__pycache__", "node_modules", ".DS_Store"}
 _GIT_STATUS_TTL = 3.0
 _GIT_STATUS_CACHE: Dict[str, tuple] = {}
@@ -123,6 +139,11 @@ def _archive_format(name: str) -> str:
     ):
         if low.endswith(suf):
             return fmt
+    # 7z / rar: 没有对应工具/库就不认(与改动前一致), 而不是认了再在读取时失败
+    if low.endswith(".7z") and _seven_zip_bin():
+        return "7z"
+    if low.endswith(".rar") and _rarfile is not None:
+        return "rar"
     return ""
 
 
@@ -173,6 +194,96 @@ def _zip_listing(path: str) -> dict:
     }
 
 
+def _7z_listing(path: str) -> dict:
+    """7z 清单: ``7z l -slt`` 只读头不解数据。
+
+    输出的第一块是压缩包自身的属性(Type = Archive), 要跳过。
+    """
+    bin_ = _seven_zip_bin()
+    try:
+        proc = subprocess.run(
+            [bin_, "l", "-slt", "-p", path],
+            capture_output=True,
+            timeout=30,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.TimeoutExpired) as err:
+        raise RuntimeError("7z listing failed: %s" % type(err).__name__) from err
+    if proc.returncode != 0:
+        raise RuntimeError("7z cannot open archive")
+    text = proc.stdout.decode("utf-8", "replace")
+    body = text.split("----------", 1)[-1]  # 头部是版本横幅, 分隔线之后才是条目
+    entries, total, count = [], 0, 0
+    for block in body.split("\n\n"):
+        rec = {}
+        for line in block.splitlines():
+            if " = " in line:
+                k, _, v = line.partition(" = ")
+                rec[k.strip()] = v.strip()
+        if "Path" not in rec or rec.get("Type") == "Archive":
+            continue
+        count += 1
+        size = int(rec.get("Size") or 0)
+        total += size
+        if len(entries) < _ARCHIVE_LIST_MAX:
+            entries.append(
+                {
+                    "name": rec["Path"],
+                    "size": size,
+                    "packed": int(rec.get("Packed Size") or 0),
+                    "dir": rec.get("Attributes", "").startswith("D"),
+                    "at": rec.get("Modified", "")[:16],
+                }
+            )
+    return {
+        "entries": entries,
+        "total": total,
+        "truncated": count > _ARCHIVE_LIST_MAX,
+        "count": count,
+    }
+
+
+def _rar_backend() -> str:
+    """rarfile 当前可用的外部后端; 空串表示只有纯 Python(够 store 条目)。"""
+    try:
+        return _rarfile.tool_setup() or ""
+    except Exception:
+        return ""
+
+
+def _rar_listing(path: str) -> dict:
+    """rar 清单: 读头不解数据。压缩条目需系统 unrar/unar, 缺失时标 needsTool。"""
+    with _rarfile.RarFile(path, mode="r") as rf:
+        infos = rf.infolist()
+    total = sum(i.file_size for i in infos)
+    entries = [
+        {
+            "name": i.filename,
+            "size": i.file_size,
+            "packed": i.compress_size,
+            "dir": i.is_dir(),
+            "at": "%04d-%02d-%02d %02d:%02d"
+            % (
+                i.date_time[0],
+                i.date_time[1],
+                i.date_time[2],
+                i.date_time[3],
+                i.date_time[4],
+            ),
+        }
+        for i in infos[:_ARCHIVE_LIST_MAX]
+    ]
+    # compress_type 0x30 = store(不压缩); 其它都是压缩方法, 纯 Python 解不了
+    compressed = any(i.compress_type != 0x30 for i in infos if not i.is_dir())
+    return {
+        "entries": entries,
+        "total": total,
+        "truncated": len(infos) > _ARCHIVE_LIST_MAX,
+        "count": len(infos),
+        "needsTool": bool(compressed and not _rar_backend()),
+    }
+
+
 def _tar_listing(path: str, fmt: str) -> dict:
     """tar(含 gz/bz2/xz)的条目清单: 流式读头, 读到上限即停。
 
@@ -215,7 +326,56 @@ def _archive_entry_text(path: str, fmt: str, entry: str) -> dict:
     """
     limit = _FS_TEXT_MAX
     hard = _ARCHIVE_ENTRY_MAX
-    if fmt == "zip":
+    if fmt == "7z":
+        bin_ = _seven_zip_bin()
+        if entry.startswith("-"):
+            raise HTTPException(status_code=400, detail="条目名无效")
+        try:
+            proc = subprocess.Popen(
+                [bin_, "x", "-so", "-p", "--", path, entry],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env={**os.environ, "LC_ALL": "C"},
+            )
+        except OSError as err:
+            raise HTTPException(status_code=500, detail="无法调用 7z") from err
+        try:
+            data = proc.stdout.read(limit + 1)  # 读够即止, 之后关管道让 7z 退出
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        if not data:
+            # 区分「条目不存在」与「空文件」: 再问一次清单
+            names = _7z_listing(path)["entries"]
+            if entry not in {e["name"] for e in names}:
+                raise HTTPException(status_code=404, detail="压缩包内没有这个条目")
+    elif fmt == "rar":
+        with _rarfile.RarFile(path, mode="r") as rf:
+            try:
+                info = rf.getinfo(entry)
+            except KeyError as err:
+                raise HTTPException(
+                    status_code=404, detail="压缩包内没有这个条目"
+                ) from err
+            if info.is_dir():
+                raise HTTPException(status_code=400, detail="这是一个目录")
+            if info.file_size > hard:
+                raise HTTPException(status_code=413, detail="条目过大，不在页面内展开")
+            if info.compress_type != 0x30 and not _rar_backend():
+                raise HTTPException(
+                    status_code=501,
+                    detail="RAR 压缩内容需要系统安装 unrar 或 unar 才能预览；清单可正常查看",
+                )
+            with rf.open(info) as fh:
+                data = fh.read(limit + 1)
+    elif fmt == "zip":
         with zipfile.ZipFile(path) as zf:
             try:
                 info = zf.getinfo(entry)
@@ -250,6 +410,17 @@ def _archive_entry_text(path: str, fmt: str, entry: str) -> dict:
             with fh:
                 data = fh.read(limit + 1)
     return {"data": data, "truncated": len(data) > limit}
+
+
+def _archive_listing(path: str, fmt: str) -> dict:
+    """按格式分派清单读取。"""
+    if fmt == "zip":
+        return _zip_listing(path)
+    if fmt == "7z":
+        return _7z_listing(path)
+    if fmt == "rar":
+        return _rar_listing(path)
+    return _tar_listing(path, fmt)
 
 
 def _fs_file_kind(rel: str) -> tuple:
@@ -777,9 +948,7 @@ def _fs_file_payload(project, rel: str, fallback_dirs=(), entry: str = "") -> di
                     }
                 )
                 return payload
-            listing = (
-                _zip_listing(target) if lang == "zip" else _tar_listing(target, lang)
-            )
+            listing = _archive_listing(target, lang)
         except HTTPException:
             raise
         except Exception as err:  # 损坏/加密/不支持的压缩格式: 给原因而不是 500
@@ -803,6 +972,10 @@ def _fs_file_payload(project, rel: str, fallback_dirs=(), entry: str = "") -> di
                 "entriesLocked": listing["total"] > _ARCHIVE_TOTAL_MAX,
             }
         )
+        if listing.get("needsTool"):
+            payload["note"] = (
+                "RAR 压缩包：清单可查看，条目内容需要系统安装 unrar 或 unar"
+            )
         return payload
     if kind == "compressed":
         # 单文件压缩流: 解压前若干 KB, 按内层扩展名归类

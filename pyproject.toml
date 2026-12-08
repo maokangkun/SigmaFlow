@@ -43,8 +43,11 @@ Homepage = "https://sigmaflows.github.io/"
 Repository = "https://github.com/maokangkun/SigmaFlow"
 
 [project.optional-dependencies]
-all = ["pymupdf4llm", "cryptography"]
+all = ["pymupdf4llm", "cryptography", "rarfile"]
 mods-sign = ["cryptography"]
+# 文件预览: 7z 用系统 7z 命令流式读取(不落盘, 不依赖 Python 库);
+# rar 用 rarfile —— 清单纯 Python 可读, RAR5 的压缩数据需要系统 unrar/unar
+archive-preview = ["rarfile"]
 
 [dependency-groups]
 dev = [

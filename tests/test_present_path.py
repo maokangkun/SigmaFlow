@@ -3,6 +3,9 @@
 同时覆盖 /fs/file 的绝对路径取件(present 卡片预览的数据通道): 同一黑名单。
 """
 
+import shutil
+import subprocess
+
 import pytest
 from fastapi import HTTPException
 
@@ -295,3 +298,125 @@ def test_archive_entry_size_cap(tmp_path, monkeypatch):
     with pytest.raises(HTTPException) as ei:
         science_fs._fs_file_payload({"dir": str(tmp_path)}, "big.zip", (), "big.txt")
     assert ei.value.status_code == 413
+
+
+# ---- 7z(系统命令) / rar(rarfile) ----
+
+_7Z = shutil.which("7z") or shutil.which("7za")
+
+
+def _make_7z(path, files):
+    src = path.parent / "_src"
+    for name, body in files.items():
+        p = src / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(body if isinstance(body, bytes) else body.encode())
+    subprocess.run(
+        ["7z", "a", "-bso0", "-bsp0", str(path)] + sorted(files),
+        cwd=str(src),
+        check=True,
+        capture_output=True,
+    )
+    shutil.rmtree(src)
+    return path
+
+
+@pytest.mark.skipif(not _7Z, reason="no 7z binary")
+def test_7z_listing_and_entries(tmp_path):
+    _make_7z(
+        tmp_path / "p.7z",
+        {"README.md": "# 7z\n", "d/t.tsv": "k\tv\na\t1\n", "b.bin": b"\x00" * 300},
+    )
+    listing = science_fs._fs_file_payload({"dir": str(tmp_path)}, "p.7z")
+    assert listing["kind"] == "archive"
+    names = sorted(e["name"] for e in listing["entries"])
+    assert names == ["README.md", "b.bin", "d/t.tsv"]
+    got = science_fs._fs_file_payload({"dir": str(tmp_path)}, "p.7z", (), "README.md")
+    assert got["entryKind"] == "markdown" and "# 7z" in got["content"]
+    tsv = science_fs._fs_file_payload({"dir": str(tmp_path)}, "p.7z", (), "d/t.tsv")
+    assert tsv["entryKind"] == "table"
+    assert (
+        science_fs._fs_file_payload({"dir": str(tmp_path)}, "p.7z", (), "b.bin")[
+            "binary"
+        ]
+        is True
+    )
+
+
+@pytest.mark.skipif(not _7Z, reason="no 7z binary")
+def test_7z_missing_dir_and_dash_names(tmp_path):
+    _make_7z(tmp_path / "p.7z", {"a.txt": "A\n"})
+    with pytest.raises(HTTPException) as ei:
+        science_fs._fs_file_payload({"dir": str(tmp_path)}, "p.7z", (), "nope")
+    assert ei.value.status_code == 404
+    with pytest.raises(HTTPException) as ei2:
+        science_fs._fs_file_payload({"dir": str(tmp_path)}, "p.7z", (), "-x")
+    assert ei2.value.status_code == 400
+
+
+@pytest.mark.skipif(not _7Z, reason="no 7z binary")
+def test_7z_corrupt_reports_note(tmp_path):
+    p = tmp_path / "broken.7z"
+    p.write_bytes(b"7z\xbc\xaf\x27\x1c nope")
+    payload = science_fs._fs_file_payload({"dir": str(tmp_path)}, "broken.7z")
+    assert payload["binary"] is True and "无法读取" in payload["note"]
+
+
+@pytest.mark.skipif(not _7Z, reason="no 7z binary")
+def test_7z_stream_read_stops_at_limit(tmp_path, monkeypatch):
+    # 声称很大的条目: 只读上限字节就关管道, 不会把整个条目解完
+    _make_7z(tmp_path / "p.7z", {"big.txt": "x" * 3_000_000})
+    monkeypatch.setattr(science_fs, "_FS_TEXT_MAX", 4096)
+    got = science_fs._fs_file_payload({"dir": str(tmp_path)}, "p.7z", (), "big.txt")
+    assert len(got["content"]) == 4096
+    assert got["truncated"] is True
+
+
+def test_7z_recognition_requires_binary(tmp_path, monkeypatch):
+    monkeypatch.setattr(science_fs, "_SEVEN_ZIP_BIN", "")
+    assert science_fs._fs_file_kind("a.7z") == ("text", "")
+    if _7Z:
+        monkeypatch.setattr(science_fs, "_SEVEN_ZIP_BIN", _7Z)
+        assert science_fs._fs_file_kind("a.7z") == ("archive", "7z")
+
+
+# rarfile 只读不写, 宿主也没有 rar 工具造样本: 用 monkeypatch 喂一个假的 infolist,
+# 直接验证 _rar_listing 对 needsTool 的判定。
+def test_rar_listing_needs_tool_logic(tmp_path, monkeypatch):
+    class Info:
+        def __init__(self, ct):
+            self.filename = "a.txt"
+            self.file_size = 3
+            self.compress_size = 3
+            self.compress_type = ct
+            self.date_time = (2026, 12, 8, 10, 30, 0)
+
+        def is_dir(self):
+            return False
+
+    class RF:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def infolist(self):
+            return [Info(0x30), Info(0x35)]  # 一个 store, 一个压缩
+
+    monkeypatch.setattr(
+        science_fs, "_rarfile", type("M", (), {"RarFile": RF, "tool_setup": lambda: ""})
+    )
+    listing = science_fs._rar_listing(str(tmp_path / "x.rar"))
+    assert listing["needsTool"] is True  # 有压缩条目且无外部工具
+    assert [e["name"] for e in listing["entries"]] == ["a.txt", "a.txt"]
+    monkeypatch.setattr(science_fs._rarfile, "tool_setup", lambda: "unrar")
+    assert science_fs._rar_listing(str(tmp_path / "x.rar"))["needsTool"] is False
+
+
+def test_rar_recognition_requires_lib(tmp_path, monkeypatch):
+    monkeypatch.setattr(science_fs, "_rarfile", None)
+    assert science_fs._fs_file_kind("a.rar") == ("text", "")

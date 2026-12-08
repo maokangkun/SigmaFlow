@@ -714,7 +714,7 @@
     const isJsonl = ['jsonl', 'ndjson'].includes(ext);
     let kind = isImg ? 'image' : isCsv ? 'table' : (isJson || isJsonl) ? 'json' : '';
     // 压缩包/压缩流: 后端会给出清单或解压后的开头, 内联也加载(_presentLoad 按 payload.kind 分派)
-    if (!kind && /\.(zip|tar|tgz|tbz2|txz|tar\.gz|tar\.bz2|tar\.xz|gz|bz2|xz)$/i.test(name)) kind = 'archive';
+    if (!kind && /\.(zip|7z|rar|tar|tgz|tbz2|txz|tar\.gz|tar\.bz2|tar\.xz|gz|bz2|xz)$/i.test(name)) kind = 'archive';
     const kb = b.klass && b.klass !== 'other' ? e(b.klass) : (ext ? e(ext.toUpperCase()) : '');
     const kindLabel = kind === 'archive' ? (b.klass === 'compressed' ? '压缩文件' : '压缩包') : kb;
 
@@ -765,7 +765,7 @@
       const name = path.split('/').pop();
       const ext = (name.split('.').pop() || '').toLowerCase();
       const isImg = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp'].includes(ext);
-      const isArchive = /\.(zip|tar|tgz|tbz2|txz|gz|bz2|xz)$/i.test(name);
+      const isArchive = /\.(zip|7z|rar|tar|tgz|tbz2|txz|gz|bz2|xz)$/i.test(name);
       const klass = isImg ? 'image' : ['csv', 'tsv'].includes(ext) ? 'table' : isArchive ? 'archive' : 'data';
       return `<button type="button" class="ref-chip" data-action="open-present" data-path="${e(path)}" data-bpid="${e(pid || '')}" data-klass="${klass}" data-name="${e(name)}" title="查看 ${e(path)}">${isImg ? `<img class="ref-thumb" data-state="idle" data-path="${e(path)}" data-pid="${e(pid || '')}" alt="">` : i(['csv', 'tsv', 'json', 'jsonl'].includes(ext) ? 'chart' : 'file', '', 13)}<span>${e(name)}</span></button>`;
     }).join('');

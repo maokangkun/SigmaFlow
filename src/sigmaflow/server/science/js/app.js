@@ -2435,9 +2435,11 @@ CS.liveBlocks = {
         : `<td class="mono archive-name" title="${e(en.name)}">${i(en.dir ? 'folder' : 'file', '', 12)} ${e(en.name)}</td>`}<td class="muted right">${en.dir ? '—' : CS.formatBytes(en.size)}</td><td class="muted">${e(en.at || '')}</td></tr>`;
     }).join('');
     const lockedNote = modal.entriesLocked ? '<p class="small muted mt-12">这个包声称的解压后总大小超过 512 MB：清单照列，但条目内容不在页面内展开。</p>' : '';
+    // RAR: 清单可看, 但压缩条目需要系统 unrar —— 服务端给了明确提示就显示出来
+    const toolNote = modal.note ? `<p class="small muted mt-12">${e(modal.note)}</p>` : '';
     const truncNote = modal.truncated ? `<p class="small muted mt-12">条目过多，只列出前 ${CS.num((modal.entries || []).length)} 个（共 ${CS.num(modal.count)} 个）。</p>` : '';
     if (modal.entryError) return `<div class="row-between mb-20"><span class="small mono text-clip">${e(modal.entry)}</span>${H.btn('archive-back', '返回清单', 'arrow', 'small-btn flat')}</div>${H.notice('无法预览该条目：' + modal.entryError)}`;
-    return `<div class="row-between mb-20"><span class="small muted">共 ${CS.num(modal.count)} 个条目 · 解压后 ${modal.totalSize ? CS.formatBytes(modal.totalSize) : '—'}</span><span class="small muted">点文件名预览开头</span></div><div class="fs-table-wrap"><table class="archive-table"><thead><tr><th>名称</th><th class="right">大小</th><th>修改时间</th></tr></thead><tbody>${rows || '<tr><td colspan="3" class="muted">空压缩包</td></tr>'}</tbody></table></div>${lockedNote}${truncNote}`;
+    return `<div class="row-between mb-20"><span class="small muted">共 ${CS.num(modal.count)} 个条目 · 解压后 ${modal.totalSize ? CS.formatBytes(modal.totalSize) : '—'}</span><span class="small muted">点文件名预览开头</span></div><div class="fs-table-wrap"><table class="archive-table"><thead><tr><th>名称</th><th class="right">大小</th><th>修改时间</th></tr></thead><tbody>${rows || '<tr><td colspan="3" class="muted">空压缩包</td></tr>'}</tbody></table></div>${lockedNote}${toolNote}${truncNote}`;
   };
   CS.renderModal = () => {
     const modal = CS.ui.modal; if (!modal) return;
