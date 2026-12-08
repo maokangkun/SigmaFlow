@@ -632,6 +632,151 @@
     if (field !== '' || row.length) { row.push(field); rows.push(row); }
     return rows;
   };
+  // 序列文件预览(FASTA / FASTQ / GenBank / PDB): 按残基着色 + 60 列折行 + 行号。
+  // 着色用"浅底色块 + 深色字"而不是只换字色: 在 5 套主题(含深色)下都能读,
+  // 也是用户说的"彩虹色块"的来源。颜色按化学性质分组, 不按单字母随意分配。
+  CS.SEQ_PALETTE = {
+    dna: { A: 'a', C: 'c', G: 'g', T: 't', U: 'u', N: 'n' },
+    rna: { A: 'a', C: 'c', G: 'g', U: 'u', T: 't', N: 'n' },
+    // 氨基酸按性质: 非极性 / 芳香 / 极性 / 酸性 / 碱性 / 特殊(G P C)
+    protein: {
+      A: 'np', V: 'np', L: 'np', I: 'np', M: 'np',
+      F: 'ar', W: 'ar', Y: 'ar',
+      S: 'po', T: 'po', N: 'po', Q: 'po',
+      D: 'ac', E: 'ac',
+      K: 'ba', R: 'ba', H: 'ba',
+      G: 'sp', P: 'sp', C: 'sp',
+      X: 'n', U: 'sp', B: 'n', Z: 'n', O: 'n', J: 'n',
+    },
+  };
+  CS.seqClass = (res, molecule) => {
+    const pal = CS.SEQ_PALETTE[molecule] || CS.SEQ_PALETTE.protein;
+    const c = pal[res.toUpperCase()];
+    return c ? ' sq-' + c : ' sq-n';
+  };
+  CS.seqHighlight = (seq, molecule) => {
+    let out = '';
+    for (const ch of seq) out += `<span class="sq${CS.seqClass(ch, molecule)}">${e(ch)}</span>`;
+    return out;
+  };
+  CS.seqPreview = (text, opts) => {
+    const molecule = (opts && opts.molecule) || 'dna';
+    const stats = (opts && opts.stats) || {};
+    const ext = (opts && opts.ext) || '';
+    const lines = String(text || '').split(/\r?\n/);
+    const isFastq = /fastq|fq$/i.test(ext) || (lines[0] || '').startsWith('@');
+    const COLS = 60;
+    const blocks = [];
+    let rec = null;        // 当前记录
+    let seqLines = [];     // 当前记录的序列行
+    let fastqStep = 0;     // FASTQ 4 行一组的步进
+    let fastqBuf = [];
+    const flushRecord = () => {
+      if (!rec) return;
+      const seq = seqLines.join('');
+      blocks.push(CS.seqRecordHTML(rec, seq, molecule, COLS));
+      rec = null; seqLines = [];
+    };
+    for (const raw of lines) {
+      const line = raw.replace(/\s+$/, '');
+      if (isFastq) {
+        fastqBuf.push(line);
+        fastqStep++;
+        if (fastqStep === 4) {
+          const [h, s, , q] = fastqBuf;
+          blocks.push(`<div class="sq-fastq"><div class="sq-head">${e(h)}</div><div class="sq-seq-row">${CS.seqHighlight(s || '', molecule)}</div>${q ? `<div class="sq-qual">${e(q)}</div>` : ''}</div>`);
+          fastqBuf = []; fastqStep = 0;
+        }
+        continue;
+      }
+      if (line.startsWith('>')) {
+        flushRecord();
+        rec = line;
+        continue;
+      }
+      if (line.startsWith(';')) continue;  // 旧式 FASTA 注释
+      if (/^(gb|genbank|gbk|pdb|cif|mmcif)$/i.test(ext)) {
+        // 结构/GenBank 文件: 只对明确的序列行着色, 其它行当注释。
+        // GenBank 的序列行: ORIGIN 之后, 形如 "  1 atga..." 每行以数字开头;
+        // PDB 的序列行: SEQRES 开头。两者都去掉编号后只剩字母。
+        if (/^ORIGIN/.test(line)) { rec = line; continue; }
+        if (/^SEQRES/.test(line)) {
+          const letters = line.split(/\s+/).slice(5).join('');
+          seqLines.push(letters); if (!rec) rec = 'SEQRES';
+          continue;
+        }
+        if (rec && /^\s*\d+\s+[a-zA-Z]/.test(line)) {
+          seqLines.push(line.replace(/^\s*\d+/, '').replace(/\/\/.*$/, '').replace(/\s+/g, ''));
+          continue;
+        }
+        if (rec && /^\/\//.test(line)) { flushRecord(); continue; }
+        blocks.push(`<div class="sq-anno">${e(line)}</div>`);
+        continue;
+      }
+      if (line === '') continue;
+      if (rec === null) { blocks.push(`<div class="sq-anno">${e(line)}</div>`); continue; }
+      seqLines.push(line.replace(/\s+/g, ''));
+    }
+    flushRecord();
+    if (fastqStep) blocks.push(`<div class="sq-anno small muted">（末尾有未完成的 FASTQ 记录，已省略）</div>`);
+    const label = { dna: 'DNA', rna: 'RNA', protein: '蛋白质', unknown: '序列' }[molecule] || '序列';
+    const chips = [`<span class="pill small">${label}</span>`];
+    if (stats.records != null) chips.push(`<span class="small muted">${CS.num(stats.records)} 条序列</span>`);
+    if (stats.reads != null) chips.push(`<span class="small muted">${CS.num(stats.reads)} 条 reads · 读长 ${stats.readLen || '—'}</span>`);
+    if (stats.residues != null) chips.push(`<span class="small muted">${CS.num(stats.residues)} 残基</span>`);
+    if (stats.gc != null) chips.push(`<span class="small muted">GC ${stats.gc}%</span>`);
+    if (stats.maxLen && stats.records > 1) chips.push(`<span class="small muted">长度 ${CS.num(stats.minLen)}–${CS.num(stats.maxLen)}</span>`);
+    const legend = CS.seqLegend(molecule);
+    return `<div class="seq-view"><div class="row-between mb-12"><div class="row gap-6 wrap">${chips.join('')}</div>${legend}</div><div class="seq-body">${blocks.join('') || '<div class="small muted">空文件。</div>'}</div></div>`;
+  };
+  CS.seqRecordHTML = (header, seq, molecule, COLS) => {
+    const rows = [];
+    for (let i = 0; i < seq.length; i += COLS) {
+      const chunk = seq.slice(i, i + COLS);
+      // 每 10 个残基插一个窄间隔, 便于数位
+      let html = '';
+      for (let j = 0; j < chunk.length; j++) {
+        if (j && j % 10 === 0) html += '<span class="sq-gap"></span>';
+        html += `<span class="sq${CS.seqClass(chunk[j], molecule)}">${e(chunk[j])}</span>`;
+      }
+      rows.push(`<div class="sq-line"><span class="sq-ln">${i + 1}</span><span class="sq-chars">${html}</span><span class="sq-ln sq-ln-r">${i + chunk.length}</span></div>`);
+    }
+    const id = (header.replace(/^>/, '').split(/\s/)[0]) || '';
+    const desc = header.replace(/^>\S*\s*/, '');
+    return `<div class="sq-rec"><div class="sq-head"><span class="sq-id mono">${e(id)}</span>${desc ? `<span class="sq-desc small muted">${e(desc).slice(0, 160)}</span>` : ''}<span class="small muted sq-len">${CS.num(seq.length)} ${molecule === 'protein' ? 'aa' : 'nt'}</span></div><div class="sq-seq">${rows.join('')}</div></div>`;
+  };
+  // 内联摘要(卡片里不点开时): 第一条记录的 ID、长度、前 120 个残基着色 + 一行统计。
+  CS.seqInline = payload => {
+    const molecule = payload.innerMolecule || payload.molecule || 'dna';
+    const stats = payload.innerStats || payload.stats || {};
+    const text = String(payload.content || '');
+    const lines = text.split(/\r?\n/);
+    let head = '', seq = '';
+    if (lines[0] && lines[0].startsWith('@')) { head = lines[0]; seq = lines[1] || ''; }
+    else {
+      let i = 0; while (i < lines.length && !lines[i].startsWith('>')) i++;
+      head = lines[i] || '';
+      for (let j = i + 1; j < lines.length && seq.length < 400; j++) { const l = lines[j].trim(); if (l.startsWith('>')) break; if (l) seq += l.replace(/\s+/g, ''); }
+    }
+    const id = head.replace(/^[>@]/, '').split(/\s/)[0] || '';
+    const label = { dna: 'DNA', rna: 'RNA', protein: '蛋白质', unknown: '序列' }[molecule] || '序列';
+    const bits = [label];
+    if (stats.records != null) bits.push(CS.num(stats.records) + ' 条');
+    if (stats.reads != null) bits.push(CS.num(stats.reads) + ' reads');
+    if (stats.residues != null) bits.push(CS.num(stats.residues) + (molecule === 'protein' ? ' aa' : ' nt'));
+    if (stats.gc != null) bits.push('GC ' + stats.gc + '%');
+    const shown = seq.slice(0, 120);
+    return `<div class="row-between gap-6" style="margin-bottom:4px"><span class="mono small" style="color:var(--ink)">${e(id || label)}</span><span class="tiny muted">${e(bits.join(' · '))}</span></div><div class="sq-chars">${CS.seqHighlight(shown, molecule)}${seq.length > 120 ? `<span class="small muted"> …</span>` : ''}</div>`;
+  };
+  CS.seqLegend = molecule => {
+    const groups = molecule === 'protein'
+      ? [['np', '非极性'], ['ar', '芳香'], ['po', '极性'], ['ac', '酸性'], ['ba', '碱性'], ['sp', '特殊']]
+      : [['a', 'A'], ['c', 'C'], ['g', 'G'], molecule === 'rna' ? ['u', 'U'] : ['t', 'T'], ['n', 'N']];
+    return `<div class="sq-legend">${groups.map(([k, lab]) => molecule === 'protein'
+      ? `<span class="sq-legend-item"><span class="sq sq-${k}">●</span><span class="tiny muted">${e(lab)}</span></span>`
+      : `<span class="sq-legend-item"><span class="sq sq-${k}">${e(lab)}</span></span>`).join('')}</div>`;
+  };
+
   CS.csvPreviewTable = (text, name, maxRows = 8) => {
     const tsv = /\.tsv$/i.test(name || '');
     const raw = String(text || '');
@@ -712,11 +857,12 @@
     const isCsv = ['csv', 'tsv'].includes(ext);
     const isJson = ['json'].includes(ext);
     const isJsonl = ['jsonl', 'ndjson'].includes(ext);
-    let kind = isImg ? 'image' : isCsv ? 'table' : (isJson || isJsonl) ? 'json' : '';
+    const isSeq = ['fa', 'fasta', 'fna', 'ffn', 'faa', 'frn', 'fas', 'fastq', 'fq', 'gb', 'genbank', 'gbk', 'pdb', 'cif', 'mmcif'].includes(ext);
+    let kind = isImg ? 'image' : isCsv ? 'table' : (isJson || isJsonl) ? 'json' : isSeq ? 'sequence' : '';
     // 压缩包/压缩流: 后端会给出清单或解压后的开头, 内联也加载(_presentLoad 按 payload.kind 分派)
     if (!kind && /\.(zip|7z|rar|tar|tgz|tbz2|txz|tar\.gz|tar\.bz2|tar\.xz|gz|bz2|xz)$/i.test(name)) kind = 'archive';
     const kb = b.klass && b.klass !== 'other' ? e(b.klass) : (ext ? e(ext.toUpperCase()) : '');
-    const kindLabel = kind === 'archive' ? (b.klass === 'compressed' ? '压缩文件' : '压缩包') : kb;
+    const kindLabel = kind === 'archive' ? (b.klass === 'compressed' ? '压缩文件' : '压缩包') : kind === 'sequence' ? '序列' : kb;
 
     // 图片的 legend(备注)移到图片下方作图注, 不再挤在标题行
     const sub = `${kindLabel || kb}${b.size ? ' · ' + CS.formatBytes(b.size) : ''}${(!isImg && b.note) ? ' · ' + e(b.note) : ''}`;
@@ -766,7 +912,7 @@
       const ext = (name.split('.').pop() || '').toLowerCase();
       const isImg = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp'].includes(ext);
       const isArchive = /\.(zip|7z|rar|tar|tgz|tbz2|txz|gz|bz2|xz)$/i.test(name);
-      const klass = isImg ? 'image' : ['csv', 'tsv'].includes(ext) ? 'table' : isArchive ? 'archive' : 'data';
+      const klass = isImg ? 'image' : ['csv', 'tsv'].includes(ext) ? 'table' : isArchive ? 'archive' : /^(fa|fasta|fna|ffn|faa|frn|fastq|fq|gb|pdb)$/i.test(ext) ? 'sequence' : 'data';
       return `<button type="button" class="ref-chip" data-action="open-present" data-path="${e(path)}" data-bpid="${e(pid || '')}" data-klass="${klass}" data-name="${e(name)}" title="查看 ${e(path)}">${isImg ? `<img class="ref-thumb" data-state="idle" data-path="${e(path)}" data-pid="${e(pid || '')}" alt="">` : i(['csv', 'tsv', 'json', 'jsonl'].includes(ext) ? 'chart' : 'file', '', 13)}<span>${e(name)}</span></button>`;
     }).join('');
     return `<div class="ref-chip-list">${chips}</div>`;

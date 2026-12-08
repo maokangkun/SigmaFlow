@@ -120,6 +120,183 @@ _CODE_EXTS = {
 }
 
 
+_SEQ_EXTS = {
+    "fa",
+    "fasta",
+    "fna",
+    "ffn",
+    "faa",
+    "frn",
+    "fas",  # FASTA 各变体
+    "fastq",
+    "fq",  # FASTQ
+    "gb",
+    "genbank",
+    "gbk",  # GenBank
+    "pdb",
+    "cif",
+    "mmcif",  # 结构文件(序列在 SEQRES/ATOM 里)
+}
+
+
+def _seq_molecule(text: str, ext: str) -> str:
+    """从开头几 KB 判断分子类型: dna / rna / protein / unknown。
+
+    看残基字母表而不是扩展名: .fa 既可能是核酸也可能是蛋白。核酸严格只有
+    ACGTN(允许 U 少量、以及 IUPAC 模糊码); 出现 E/F/I/L/P/Q/Z 这类蛋白特有
+    字母就是蛋白。比例阈值留余量, 因为序列里有 N 与换行。
+    """
+    if ext == "faa":
+        return "protein"
+    if ext == "frn":
+        return "rna"
+    lines = text.splitlines()
+    body = []
+    if ext in ("fastq", "fq"):
+        # FASTQ 严格 4 行一组; 质量行(I/!/F 等打分字符)会被误当蛋白, 必须跳过
+        body = [
+            lines[i + 1]
+            for i in range(0, len(lines) - 1, 4)
+            if lines[i].startswith("@")
+        ]
+    elif ext in ("gb", "genbank", "gbk"):
+        # 只取 ORIGIN 到 // 之间的行(序列带编号, 后面只保留字母)
+        taking = False
+        for line in lines:
+            if line.startswith("ORIGIN"):
+                taking = True
+                continue
+            if not taking:
+                continue
+            if line.startswith("//"):
+                break
+            body.append("".join(ch for ch in line if ch.isalpha()))
+    elif ext in ("pdb", "cif", "mmcif"):
+        body = [line for line in lines if line.startswith("SEQRES")]
+    else:
+        body = [line for line in lines if not line.startswith((">", "@", ";"))]
+    sample = "".join(body)[:20000].upper()
+    letters = {c: sample.count(c) for c in set(sample) if c.isalpha()}
+    n = sum(letters.values())
+    if n == 0:
+        return "unknown"
+    nucl_letters = sum(letters.get(c, 0) for c in "ACGTUN")
+    if n < 20:
+        # 样本太小: 显式序列格式(fastq/fasta)下字母表纯是核酸字母就按核酸判,
+        # 否则不猜
+        if ext in ("fastq", "fq", "fa", "fasta", "fna", "ffn") and nucl_letters == n:
+            return "rna" if letters.get("U", 0) > letters.get("T", 0) else "dna"
+        return "unknown"
+    nucl = sum(letters.get(c, 0) for c in "ACGTUN")
+    prot_only = sum(letters.get(c, 0) for c in "EFILPQZBJOX")
+    if prot_only / n > 0.02:
+        return "protein"
+    if nucl / n > 0.85:
+        return "rna" if letters.get("U", 0) > letters.get("T", 0) else "dna"
+    return (
+        "protein"
+        if sum(letters.get(c, 0) for c in "ACDEFGHIKLMNPQRSTVWY") / n > 0.9
+        else "unknown"
+    )
+
+
+def _seq_stats(text: str, molecule: str, ext: str = "") -> dict:
+    """轻量统计: 序列条数、残基数、GC%(仅核酸)、长度分布。给弹层头部显示。
+
+    FASTQ 是严格的 4 行一组(header/seq/plus/qual), 质量行也可能以 '@' 开头,
+    所以按组计数而不是按前缀猜。
+    """
+    records, cur_len, lengths, in_seq = 0, 0, [], False
+    gc = at = 0
+    lines = text.splitlines()
+    if ext in ("fastq", "fq"):
+        for i in range(0, len(lines) - 1, 4):
+            if lines[i].startswith("@") and i + 1 < len(lines):
+                records += 1
+                u = lines[i + 1].strip().upper()
+                lengths.append(len(u))
+                gc += u.count("G") + u.count("C")
+                at += u.count("A") + u.count("T") + u.count("U")
+        total = sum(lengths)
+        return {
+            "reads": records,
+            "residues": total,
+            "readLen": lengths[0] if lengths else 0,
+            "gc": round(100.0 * gc / (gc + at), 1) if (gc + at) else None,
+        }
+    if ext in ("gb", "genbank", "gbk", "pdb", "cif", "mmcif"):
+        for line in lines:
+            s = line.strip()
+            if s.startswith("LOCUS"):
+                if in_seq:
+                    lengths.append(cur_len)
+                records += 1
+                cur_len, in_seq = 0, False
+                continue
+            if s.startswith("ORIGIN"):
+                in_seq = True
+                continue
+            if s.startswith("SEQRES"):
+                if not in_seq:
+                    records += 1
+                    in_seq = True
+                cur_len += sum(len(tok) for tok in s.split()[5:] if tok.isalpha())
+                continue
+            if s.startswith("//"):
+                if in_seq:
+                    lengths.append(cur_len)
+                cur_len, in_seq = 0, False
+                continue
+            if in_seq and s and s[0].isdigit():
+                u = "".join(ch for ch in s if ch.isalpha()).upper()
+                cur_len += len(u)
+                if molecule in ("dna", "rna"):
+                    gc += u.count("G") + u.count("C")
+                    at += u.count("A") + u.count("T") + u.count("U")
+        if in_seq:
+            lengths.append(cur_len)
+        total = sum(lengths)
+        return {
+            "records": records,
+            "residues": total,
+            "minLen": min(lengths) if lengths else 0,
+            "maxLen": max(lengths) if lengths else 0,
+            **(
+                {"gc": round(100.0 * gc / (gc + at), 1)}
+                if (molecule in ("dna", "rna") and gc + at)
+                else {}
+            ),
+        }
+    for line in lines:
+        s = line.strip()
+        if s.startswith(">"):
+            if in_seq:
+                lengths.append(cur_len)
+            records += 1
+            cur_len, in_seq = 0, True
+            continue
+        if not s:
+            continue
+        if in_seq:
+            cur_len += len(s)
+            if molecule in ("dna", "rna"):
+                u = s.upper()
+                gc += u.count("G") + u.count("C")
+                at += u.count("A") + u.count("T") + u.count("U")
+    if in_seq:
+        lengths.append(cur_len)
+    total = sum(lengths)
+    out = {
+        "records": records,
+        "residues": total,
+        "minLen": min(lengths) if lengths else 0,
+        "maxLen": max(lengths) if lengths else 0,
+    }
+    if molecule in ("dna", "rna") and (gc + at):
+        out["gc"] = round(100.0 * gc / (gc + at), 1)
+    return out
+
+
 def _archive_format(name: str) -> str:
     """多条目压缩包的类型(zip / tar / tar.gz / tar.bz2 / tar.xz); 不是则返回 ""。
 
@@ -441,6 +618,8 @@ def _fs_file_kind(rel: str) -> tuple:
         return ("pdf", "")
     if ext in _TABLE_EXTS:
         return ("table", ext)
+    if ext in _SEQ_EXTS:
+        return ("sequence", ext)
     if ext in _CODE_EXTS:
         return ("code", ext)
     if ext in _PLAIN_EXTS:
@@ -942,11 +1121,25 @@ def _fs_file_payload(project, rel: str, fallback_dirs=(), entry: str = "") -> di
                         "entry": entry,
                         "entryKind": inner_kind
                         if inner_kind
-                        in ("table", "text", "code", "json", "jsonl", "markdown")
+                        in (
+                            "table",
+                            "text",
+                            "code",
+                            "json",
+                            "jsonl",
+                            "markdown",
+                            "sequence",
+                        )
                         else "text",
                         "entryLang": inner_lang,
                     }
                 )
+                if inner_kind == "sequence":
+                    _text = raw.decode("utf-8", "replace")
+                    payload["entryMolecule"] = _seq_molecule(_text, inner_lang)
+                    payload["entryStats"] = _seq_stats(
+                        _text, payload["entryMolecule"], inner_lang
+                    )
                 return payload
             listing = _archive_listing(target, lang)
         except HTTPException:
@@ -1007,9 +1200,35 @@ def _fs_file_payload(project, rel: str, fallback_dirs=(), entry: str = "") -> di
                 "streamBytes": min(len(head), _FS_TEXT_MAX),
                 "innerName": inner,
                 "innerKind": inner_kind
-                if inner_kind in ("table", "text", "code", "json", "jsonl", "markdown")
+                if inner_kind
+                in ("table", "text", "code", "json", "jsonl", "markdown", "sequence")
                 else "text",
                 "innerLang": inner_lang,
+            }
+        )
+        if inner_kind == "sequence":
+            _iname = _inner_name(os.path.basename(target))
+            _iext = _iname.rsplit(".", 1)[-1].lower() if "." in _iname else ""
+            payload["innerMolecule"] = _seq_molecule(payload["content"], _iext)
+            payload["innerStats"] = _seq_stats(
+                payload["content"], payload["innerMolecule"], _iext
+            )
+        return payload
+    if kind == "sequence":
+        with open(target, "rb") as fh:
+            head = fh.read(min(size, _FS_TEXT_MAX + 64 * 1024))
+        if b"\x00" in head[:8192]:
+            payload.update({"binary": True, "content": ""})
+            return payload
+        text = head[:_FS_TEXT_MAX].decode("utf-8", "replace")
+        molecule = _seq_molecule(text, lang)
+        payload.update(
+            {
+                "binary": False,
+                "content": text,
+                "truncated": size > _FS_TEXT_MAX,
+                "molecule": molecule,
+                "stats": _seq_stats(text, molecule, lang),
             }
         )
         return payload

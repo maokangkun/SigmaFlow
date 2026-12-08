@@ -185,7 +185,9 @@ def test_stream_compressed_text_preview(tmp_path):
     payload = science_fs._fs_file_payload({"dir": str(tmp_path)}, "reads.fastq.gz")
     assert payload["kind"] == "compressed"
     assert payload["binary"] is False
-    assert payload["innerKind"] == "text"
+    # .fastq.gz 的内层是序列格式: 按序列预览(彩虹色块), 不是纯文本
+    assert payload["innerKind"] == "sequence"
+    assert payload["innerMolecule"] == "dna"
     assert payload["content"].startswith("@r1")
 
 
@@ -420,3 +422,86 @@ def test_rar_listing_needs_tool_logic(tmp_path, monkeypatch):
 def test_rar_recognition_requires_lib(tmp_path, monkeypatch):
     monkeypatch.setattr(science_fs, "_rarfile", None)
     assert science_fs._fs_file_kind("a.rar") == ("text", "")
+
+
+# ---- 序列文件(fasta / fastq / genbank): 归为 sequence, 探测分子类型, 给统计 ----
+
+_SEQ_CASES = [
+    ("g.fna", ">vb\nATGCAAACGTTACGTAGCTACGTACGTAG\n", "dna", 1, 28),
+    ("p.faa", ">p\nMSKGEELFTGVVPILVELDGDVNNGHKFSVS\n", "protein", 1, 31),
+    ("r.fa", ">r\nAUGCAAACGUUACGUAGCUACGUACGUAG\n", "rna", 1, 29),
+]
+
+
+@pytest.mark.parametrize("name,text,mol,nrec,nres", _SEQ_CASES)
+def test_sequence_kinds_and_molecule(tmp_path, name, text, mol, nrec, nres):
+    p = tmp_path / name
+    p.write_text(text)
+    assert science_fs._fs_file_kind(name) == ("sequence", name.rsplit(".", 1)[-1])
+    payload = science_fs._fs_file_payload({"dir": str(tmp_path)}, name)
+    assert payload["kind"] == "sequence"
+    assert payload["molecule"] == mol
+    assert payload["stats"]["records"] == nrec
+    assert payload["stats"]["residues"] == nres
+
+
+def test_sequence_gc_only_for_nucleic(tmp_path):
+    (tmp_path / "a.fna").write_text(">a\nATGC\n")
+    (tmp_path / "b.faa").write_text(">b\nMSKG\n")
+    dna = science_fs._fs_file_payload({"dir": str(tmp_path)}, "a.fna")
+    prot = science_fs._fs_file_payload({"dir": str(tmp_path)}, "b.faa")
+    assert dna["stats"]["gc"] == 50.0
+    assert "gc" not in prot["stats"]
+
+
+def test_fastq_molecule_ignores_quality_lines(tmp_path):
+    # 质量行是 IIII... / FFFF..., 字母表与蛋白重叠; 必须按 4 行一组只看序列行
+    fq = "".join(f"@r{i}\nACGTACGTAC\n+\nIIIIIIIIII\n" for i in range(3))
+    (tmp_path / "r.fastq").write_text(fq)
+    payload = science_fs._fs_file_payload({"dir": str(tmp_path)}, "r.fastq")
+    assert payload["molecule"] == "dna"
+    assert payload["stats"]["reads"] == 3
+    assert payload["stats"]["readLen"] == 10
+    assert payload["stats"]["residues"] == 30
+
+
+def test_fastq_gz_inherits_sequence_kind(tmp_path):
+    import gzip
+
+    fq = "@r1\nACGTACGTACGT\n+\nIIIIIIIIIIII\n"
+    (tmp_path / "r.fastq.gz").write_bytes(gzip.compress(fq.encode()))
+    payload = science_fs._fs_file_payload({"dir": str(tmp_path)}, "r.fastq.gz")
+    assert payload["kind"] == "compressed"
+    assert payload["innerKind"] == "sequence"
+    assert payload["innerMolecule"] == "dna"
+    assert payload["innerStats"]["reads"] == 1
+
+
+def test_genbank_sequence_lines_and_stats(tmp_path):
+    gb = (
+        "LOCUS       test                100 bp    DNA\n"
+        "DEFINITION  a test record\n"
+        "ORIGIN      \n"
+        "        1 atgcaaacgt tacgtagcta cgtacgtacg\n"
+        "       41 tagctagcta gcatcgatcg\n"
+        "//\n"
+    )
+    (tmp_path / "t.gb").write_text(gb)
+    payload = science_fs._fs_file_payload({"dir": str(tmp_path)}, "t.gb")
+    assert payload["kind"] == "sequence"
+    assert payload["molecule"] == "dna"
+    assert payload["stats"]["records"] == 1
+    assert payload["stats"]["residues"] == 50
+
+
+def test_plain_text_not_sequence(tmp_path):
+    (tmp_path / "n.txt").write_text("hello\n")
+    assert (
+        science_fs._fs_file_payload({"dir": str(tmp_path)}, "n.txt")["kind"] == "text"
+    )
+
+
+def test_sequence_binary_guard(tmp_path):
+    (tmp_path / "x.fna").write_bytes(b"\x00\x01\x02" * 100)
+    payload = science_fs._fs_file_payload({"dir": str(tmp_path)}, "x.fna")
+    assert payload["binary"] is True

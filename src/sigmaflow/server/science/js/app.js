@@ -416,9 +416,13 @@
         } else if (payload.kind === 'compressed') {
           html = payload.binary
             ? `<div class="present-archive-note small muted">${i('layers', '', 13)} 压缩文件（二进制内容）· 点击"查看"</div>`
-            : (payload.innerKind === 'table'
+            : (payload.innerKind === 'sequence' ? `<div class="present-code-seq">${CS.seqInline(payload)}</div>`
+                : payload.innerKind === 'table'
                 ? CS.csvPreviewTable(String(payload.content || ''), payload.innerName || name)
                 : `<pre class="present-code">${e(String(payload.content || '').slice(0, 4000))}</pre><div class="present-preview-note small muted">已解压开头预览 · ${e(payload.innerName || '')}</div>`);
+        } else if (kind === 'sequence' || payload.kind === 'sequence' || payload.innerKind === 'sequence') {
+          // 序列: 内联只给第一条记录的前 120 个残基 + 统计, 完整内容在弹层
+          html = `<div class="present-code-seq">${CS.seqInline(payload)}</div>`;
         } else if (kind === 'table') {
           html = CS.csvPreviewTable(String(payload.content || ''), name);
         } else if (kind === 'json') {
@@ -2463,6 +2467,9 @@ CS.liveBlocks = {
         body = `<div class="modal-pad">${metaBar}<iframe src="${modal.dataUrl}" title="${e(modal.name || 'pdf')}" style="width:100%;height:66vh;border:0;border-radius:8px;background:#fff"></iframe>${modal.note ? `<p class="small muted mt-8">${e(modal.note)}</p>` : ''}</div>`;
       } else if (kind === 'image' && modal.dataUrl) {
         body = `<div class="modal-pad" style="text-align:center">${metaBar}<img src="${modal.dataUrl}" alt="${e(modal.name || '')}" style="max-width:100%;max-height:60vh;border-radius:8px" />${modal.note ? `<p class="small muted mt-8">${e(modal.note)}</p>` : ''}</div>`;
+      } else if (kind === 'sequence' && !modal.binary) {
+        // 序列文件: 按残基着色的彩虹色块 + 60 列折行 + 行号; 头部给条数/残基数/GC
+        body = `<div class="modal-pad">${metaBar}${CS.seqPreview(modal.content || '', { molecule: modal.molecule, stats: modal.stats, ext: modal.path || modal.name || '' })}${modal.truncated ? '<p class="small muted mt-12">文件较大，仅显示前 512 KB。</p>' : ''}</div>`;
       } else if (kind === 'table' && !modal.binary) {
         // TSV/CSV 与内联卡片同一套表格渲染; 弹层里放宽到首 200 行
         body = `<div class="modal-pad">${metaBar}<div class="fs-table-wrap">${CS.csvPreviewTable(modal.content || '', modal.path || modal.name || '', 200)}</div>${modal.truncated ? '<p class="small muted mt-12">内容过大，仅显示前 512 KB。</p>' : ''}</div>`;
@@ -2473,14 +2480,16 @@ CS.liveBlocks = {
       } else if (kind === 'archive' && modal.entry) {
         // 压缩包内一个条目的内容: 按 entryKind 分派(表格 / 代码 / 纯文本)
         const ek = modal.entryKind || 'text';
-        const inner = ek === 'table' ? CS.csvPreviewTable(modal.content || '', modal.entry, 200)
+        const inner = ek === 'sequence' ? CS.seqPreview(modal.content || '', { molecule: modal.entryMolecule, stats: modal.entryStats, ext: modal.entry })
+          : ek === 'table' ? CS.csvPreviewTable(modal.content || '', modal.entry, 200)
           : ek === 'json' || ek === 'jsonl' ? `<pre class="code-view" style="max-height:56vh;overflow:auto;margin:0">${CS.fsHighlight(modal.content || '', 'json')}</pre>`
           : ek === 'markdown' ? `<div class="md-body fs-md" style="max-height:56vh;overflow:auto">${CS.markdown(modal.content || '')}</div>`
           : `<pre class="code-view" style="max-height:56vh;overflow:auto;margin:0">${CS.fsHighlight(modal.content || '', modal.entryLang || '')}</pre>`;
         body = `<div class="modal-pad">${metaBar}<div class="row-between mb-20"><span class="small mono text-clip" title="${e(modal.entry)}">${i('layers', '', 13)} ${e(modal.entry)}</span>${H.btn('archive-back', '返回清单', 'arrow', 'small-btn flat')}</div>${inner}${modal.truncated ? '<p class="small muted mt-12">条目过大，仅显示前 512 KB。</p>' : ''}</div>`;
       } else if (kind === 'compressed' && !modal.binary) {
         const ik = modal.innerKind || 'text';
-        const inner = ik === 'table' ? CS.csvPreviewTable(modal.content || '', modal.innerName || '', 200)
+        const inner = ik === 'sequence' ? CS.seqPreview(modal.content || '', { molecule: modal.innerMolecule, stats: modal.innerStats, ext: modal.innerName || '' })
+          : ik === 'table' ? CS.csvPreviewTable(modal.content || '', modal.innerName || '', 200)
           : ik === 'json' || ik === 'jsonl' ? `<pre class="code-view" style="max-height:60vh;overflow:auto;margin:0">${CS.fsHighlight(modal.content || '', 'json')}</pre>`
           : `<pre class="code-view" style="max-height:60vh;overflow:auto;margin:0">${CS.fsHighlight(modal.content || '', modal.innerLang || '')}</pre>`;
         body = `<div class="modal-pad">${metaBar}<div class="row-between mb-20"><span class="small muted">已解压开头 ${CS.formatBytes(modal.streamBytes || modal.content.length)} 预览 · 内层类型 ${e(ik.toUpperCase())}</span><span class="pill small">${e((modal.innerName || '').split('/').pop() || '')}</span></div>${inner}<p class="small muted mt-12">流式解压只读取开头，完整内容请让 Agent 处理。</p></div>`;

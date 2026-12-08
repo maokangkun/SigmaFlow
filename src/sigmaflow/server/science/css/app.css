@@ -888,7 +888,53 @@ html[data-motion="reduced"] #anchor-tip{display:none}
 .present-table{border-collapse:collapse;font-size:10.5px;font-family:var(--mono);width:100%}
 .present-table th{position:sticky;top:0;background:var(--surface);text-align:left;padding:5px 9px;border-bottom:1px solid var(--line);white-space:nowrap}
 .present-table td{padding:4px 9px;border-bottom:1px solid var(--line-soft);white-space:nowrap;max-width:260px;overflow:hidden;text-overflow:ellipsis}
-.present-table tr.present-table-gap td{color:var(--faint);text-align:center;font-size:10px}.present-archive-note{display:flex;align-items:center;gap:6px;padding:10px 12px;color:var(--faint);font-size:10.5px}.present-code{margin:0;padding:10px 12px;max-height:220px;overflow:auto;font-family:var(--mono);font-size:10.5px;line-height:1.5;background:var(--inset);border-radius:8px;white-space:pre}.fs-table-wrap{max-height:60vh;overflow:auto;border:1px solid var(--panel-line);border-radius:8px}.fs-table-wrap .present-table-wrap{max-height:none}.archive-table{border-collapse:collapse;width:100%;font-size:11px}.archive-table th{position:sticky;top:0;background:var(--surface);text-align:left;padding:7px 11px;border-bottom:1px solid var(--line);white-space:nowrap}.archive-table td{padding:5px 11px;border-bottom:1px solid var(--line-soft);white-space:nowrap;max-width:0}.archive-table td.archive-name{overflow:hidden;text-overflow:ellipsis}.archive-table tr.archive-dir td{color:var(--faint)}.archive-table .archive-entry{max-width:100%;overflow:hidden;text-overflow:ellipsis;text-align:left}.archive-table .icon{width:12px;height:12px;vertical-align:-1px;margin-right:5px}
+.present-table tr.present-table-gap td{color:var(--faint);text-align:center;font-size:10px}/* 序列预览: 残基色块。底色由"该残基的色调 + 主题 surface"混合而成, 字色用主题
+   ink —— 浅色主题下是淡彩底深字, 深色主题下是暗彩底浅字, 5 套主题都可读。 */
+.seq-view{display:flex;flex-direction:column;gap:8px}
+.seq-body{max-height:60vh;overflow:auto;border:1px solid var(--panel-line);border-radius:8px;background:var(--inset);padding:10px 12px;font-family:var(--mono);font-size:12px;line-height:1.6}
+.sq-rec{margin-bottom:12px}.sq-rec:last-child{margin-bottom:0}
+.sq-head{display:flex;align-items:baseline;gap:10px;margin:4px 0 4px;flex-wrap:wrap}
+.sq-id{font-weight:600;color:var(--ink)}
+.sq-desc{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sq-len{margin-left:auto;white-space:nowrap}
+.sq-seq{display:flex;flex-direction:column}
+.sq-line{display:flex;align-items:baseline;gap:8px;white-space:pre}
+.sq-ln{color:var(--faint);font-size:10px;min-width:44px;text-align:right;user-select:none;font-variant-numeric:tabular-nums}
+.sq-ln-r{min-width:44px;text-align:left}
+.sq-chars{letter-spacing:.02em}
+.sq{display:inline-block;min-width:.72em;text-align:center;border-radius:3px;padding:0 1px;color:var(--ink)}
+.sq-gap{display:inline-block;width:.5em}
+.sq-a{background:color-mix(in srgb,#4f9cf0 22%,var(--surface))}
+.sq-c{background:color-mix(in srgb,#e2b93b 26%,var(--surface))}
+.sq-g{background:color-mix(in srgb,#e0703a 22%,var(--surface))}
+.sq-t{background:color-mix(in srgb,#4fb67a 22%,var(--surface))}
+.sq-u{background:color-mix(in srgb,#8d6bd1 22%,var(--surface))}
+.sq-n{background:color-mix(in srgb,var(--faint) 14%,var(--surface));color:var(--faint)}
+.sq-np{background:color-mix(in srgb,#8fb8e8 26%,var(--surface))}
+.sq-ar{background:color-mix(in srgb,#c9a2e6 26%,var(--surface))}
+.sq-po{background:color-mix(in srgb,#7fd1c0 26%,var(--surface))}
+.sq-ac{background:color-mix(in srgb,#ef8a7a 26%,var(--surface))}
+.sq-ba{background:color-mix(in srgb,#f0c56a 28%,var(--surface))}
+.sq-sp{background:color-mix(in srgb,#b9c2cf 28%,var(--surface))}
+:root[data-theme="dark"] .sq-a{background:color-mix(in srgb,#4f9cf0 42%,var(--surface))}
+:root[data-theme="dark"] .sq-c{background:color-mix(in srgb,#e2b93b 46%,var(--surface))}
+:root[data-theme="dark"] .sq-g{background:color-mix(in srgb,#e0703a 42%,var(--surface))}
+:root[data-theme="dark"] .sq-t{background:color-mix(in srgb,#4fb67a 42%,var(--surface))}
+:root[data-theme="dark"] .sq-u{background:color-mix(in srgb,#8d6bd1 42%,var(--surface))}
+:root[data-theme="dark"] .sq-n{background:color-mix(in srgb,var(--faint) 22%,var(--surface))}
+:root[data-theme="dark"] .sq-np{background:color-mix(in srgb,#8fb8e8 40%,var(--surface))}
+:root[data-theme="dark"] .sq-ar{background:color-mix(in srgb,#c9a2e6 40%,var(--surface))}
+:root[data-theme="dark"] .sq-po{background:color-mix(in srgb,#7fd1c0 40%,var(--surface))}
+:root[data-theme="dark"] .sq-ac{background:color-mix(in srgb,#ef8a7a 40%,var(--surface))}
+:root[data-theme="dark"] .sq-ba{background:color-mix(in srgb,#f0c56a 44%,var(--surface))}
+:root[data-theme="dark"] .sq-sp{background:color-mix(in srgb,#b9c2cf 44%,var(--surface))}
+.sq-anno{color:var(--faint);font-size:11px;white-space:pre-wrap;word-break:break-all}
+.sq-fastq{margin-bottom:10px}.sq-fastq:last-child{margin-bottom:0}
+.sq-qual{color:var(--faint);font-size:11px;white-space:pre;padding-left:52px}
+.sq-legend{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.sq-legend-item{display:inline-flex;align-items:center;gap:4px}
+.sq-legend .sq{min-width:1.1em;font-size:10px}
+.present-code-seq{max-height:260px;overflow:auto;padding:10px 12px;font-family:var(--mono);font-size:11.5px;line-height:1.6;background:var(--inset);border-radius:8px;white-space:pre}.present-archive-note{display:flex;align-items:center;gap:6px;padding:10px 12px;color:var(--faint);font-size:10.5px}.present-code{margin:0;padding:10px 12px;max-height:220px;overflow:auto;font-family:var(--mono);font-size:10.5px;line-height:1.5;background:var(--inset);border-radius:8px;white-space:pre}.fs-table-wrap{max-height:60vh;overflow:auto;border:1px solid var(--panel-line);border-radius:8px}.fs-table-wrap .present-table-wrap{max-height:none}.archive-table{border-collapse:collapse;width:100%;font-size:11px}.archive-table th{position:sticky;top:0;background:var(--surface);text-align:left;padding:7px 11px;border-bottom:1px solid var(--line);white-space:nowrap}.archive-table td{padding:5px 11px;border-bottom:1px solid var(--line-soft);white-space:nowrap;max-width:0}.archive-table td.archive-name{overflow:hidden;text-overflow:ellipsis}.archive-table tr.archive-dir td{color:var(--faint)}.archive-table .archive-entry{max-width:100%;overflow:hidden;text-overflow:ellipsis;text-align:left}.archive-table .icon{width:12px;height:12px;vertical-align:-1px;margin-right:5px}
 .present-json{margin:0;padding:12px 14px;font-size:11px;line-height:1.6;max-height:340px;overflow:auto;white-space:pre}
 .present-preview-note{padding:6px 12px;color:var(--faint);text-align:right}
 .upload-strip{display:flex;flex-wrap:wrap;gap:8px;padding:2px 0 10px}
