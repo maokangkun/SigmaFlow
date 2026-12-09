@@ -376,7 +376,8 @@ def _session_secret() -> bytes:
         # 宿主账号跑运维脚本时读到 EACCES, 旧实现在锁里又写了一把新的)。
         raise RuntimeError(
             "会话签名密钥存在但当前进程读不出来(%s: %s)。"
-            "请以服务账号运行, 不要用其他账号覆盖它。" % (path, value)
+            "请以服务账号运行, 或把密钥属主改成运行身份"
+            "(sudo chown <运行账号> %s); 不要用别的账号覆盖它。" % (path, value, path)
         )
     if state == "empty":
         raise RuntimeError(
@@ -405,7 +406,9 @@ def _session_secret() -> bytes:
         if state == "unreadable":
             raise RuntimeError(
                 "会话签名密钥存在但当前进程读不出来(%s: %s)。"
-                "请以服务账号运行, 不要用其他账号覆盖它。" % (path, value)
+                "请以服务账号运行, 或把密钥属主改成运行身份"
+                "(sudo chown <运行账号> %s); 不要用别的账号覆盖它。"
+                % (path, value, path)
             )
         if value:
             return value.encode("utf-8")

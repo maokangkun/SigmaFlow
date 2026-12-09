@@ -674,3 +674,46 @@ def test_session_secret_created_once_when_missing(tmp_path, monkeypatch):
     assert secret.exists() and len(first) == 64
     assert stat.S_IMODE(os.stat(secret).st_mode) == 0o600
     assert auth._session_secret() == first
+
+
+def _system_client() -> TestClient:
+    """只挂 /api/system 一条路由(轻量, 不装配整个 ScienceAPI)。"""
+    from fastapi import APIRouter, FastAPI
+
+    from sigmaflow.server.science import ScienceAPI
+
+    api = object.__new__(ScienceAPI)
+    router = APIRouter(prefix="/api")
+    ScienceAPI._register_system_routes(api, router)
+    app = FastAPI()
+    app.include_router(router)
+    return TestClient(app, raise_server_exceptions=False)
+
+
+def test_system_endpoint_hidden_when_hardware_bar_disabled(tmp_path, monkeypatch):
+    """features.hardwareBar=false → /api/system 直接 404, 不再返回资源画像。
+
+    这条是用户点出来的: 界面上的硬件条关掉之后, 接口还照常能取到宿主机信息
+    (核数/内存/磁盘占用/几张 GPU)。没有消费方的部署不该继续提供这份画像 ——
+    而且没人渲染它, 泄露不会被任何界面注意到。默认(true)时行为不变。
+    """
+    from sigmaflow.server import science_deployment as dep
+
+    cfg = tmp_path / "dep.json"
+    cfg.write_text(json.dumps({"features": {"hardwareBar": False}}), encoding="utf-8")
+    monkeypatch.setenv("SIGMAFLOW_DEPLOYMENT", str(cfg))
+    dep.load(str(cfg))
+    try:
+        r = _system_client().get("/api/system")
+        assert r.status_code == 404
+        assert "未启用" in r.json()["detail"]
+    finally:
+        dep.load(None)
+        monkeypatch.delenv("SIGMAFLOW_DEPLOYMENT", raising=False)
+
+    # 关掉开关的部署不该再暴露这些字段(确认 404 不是碰巧)
+    dep.load(None)
+    r = _system_client().get("/api/system")
+    assert r.status_code == 200
+    body = r.json()
+    assert "cpu" in body and "gpus" in body

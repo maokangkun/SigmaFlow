@@ -2,20 +2,40 @@
 
 ## 测试完成后必须重启线上服务
 
-凡改动 `src/sigmaflow/**` 并完成测试后，**必须重启本机 science 服务**让线上
-生效（服务为用户级 systemd 单元，editable 安装直跑本仓库代码）：
+凡改动 `src/sigmaflow/**` 并完成测试后，**必须重启线上服务**让改动生效
+（editable 安装直跑本仓库代码）。
+
+**当前线上只有 PathoSeer 一套**（sigmaflow science 已下线：`sigmaflow-web`
+stop + disable，4110 不再监听，`/sigmaflow/*` 在 8888 上是 502）：
 
 ```bash
-export XDG_RUNTIME_DIR=/run/user/$(id -u)
-systemctl --user restart sigmaflow-web.service   # sigmaflow serve, 端口 4110
+sudo systemctl restart pathoseer-web.service   # PathoSeer, 端口 4121
 ```
 
-验证：`curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4110/api/health`
-应为 200。相关单元：`sigmaflow-proxy`(4111→4110)、`epp-web`(独立实例, 端口
-4185, 与本仓库共用代码 — 重启 sigmaflow-web 时一并考虑是否需要重启 epp-web)。
+验证：`curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4121/api/health`
+应为 200（实测 7–75s 起来）；入口 `https://<host>:8888/pathoseer/` 同为 200。
+**不要再重启 `sigmaflow-web`**（已 disable），也**不要动**用户级 `sigmaflow-proxy`
+(4111) / `pathoseer-proxy` (4122) —— 它们是前缀代理，停掉会让对应入口 502。
 
 线上为多用户模式（SIGMAFLOW_MULTI_USER=1），未登录调用受鉴权接口返回 401
 属正常；判定新代码是否上线用 `GET /api/mods`（401=新代码在跑, 404=旧代码）。
+
+### 降权后的坑: 服务账号读不到自己的密钥
+
+服务跑在专用账号 `sigmaflow`（系统单元 `User=sigmaflow`），而数据根里早期
+落下的 `session_secret` 可能属主仍是宿主账号、权限 0600 —— **服务读不出来时
+登录直接失败**（`science_auth._session_secret()` 对此是 hard error，故意不自动
+轮换，见该函数注释；2026-12-09 就因此故障过一次）。
+
+重启前后跑一次自检，或直接修：
+
+```bash
+sudo bash scripts/security/check-service-secrets.sh          # 只检查
+sudo bash scripts/security/check-service-secrets.sh --fix    # 改属主为其运行账号
+```
+
+只改属主/权限、**不动内容**，现有会话不受影响。启动日志里出现
+`[session] 严重: 会话签名密钥存在但当前进程读不出来` 就是这个问题。
 
 ## science dist 提交约定
 

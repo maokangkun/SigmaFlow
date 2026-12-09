@@ -1679,6 +1679,11 @@ class ScienceAPI:
             # 走 127.0.0.1:<自身端口>——此时端口可能还没监听, 首次列工具会落空。
             # 监听就绪后再重挂一次, 顺便把远端 MCP(rcsb/anysearch) 的临时失败补上。
             asyncio.create_task(asyncio.to_thread(_safe_rebuild_agent_mcp))
+            # 会话密钥自检: 降权(H1)之后服务账号与数据根属主可能不是同一个 ——
+            # 密钥是 0600, 读不出来时登录会直接失败(hard error, 见 _probe_session_secret),
+            # 但那是**用到才报**。启动时先探一次, 让运维在 systemctl status/日志里
+            # 立刻看到"谁读不了、要 chown 给谁", 而不是等用户报登录不进。
+            _warn_if_session_secret_unusable()
 
         @router.on_event("shutdown")
         async def shutdown_event():
@@ -2406,6 +2411,16 @@ class ScienceAPI:
 
         @router.get("/system")
         async def system_stats():
+            # 硬件信息条关掉的部署(如 PathoSeer)整条都不展示, 这个接口也就没有
+            # 消费方了 —— 直接 404, 而不是"照常返回一份脱敏视图"。理由:
+            # 它描述的是宿主机(核数/内存/磁盘占用/几张 GPU), 对不需要它的部署
+            # 只是白送一份资源画像; 而且没人渲染它, 泄露也不会被任何界面注意到。
+            # 404(而非 403)是"这个资源在本部署不存在"的准确表达, 也不暗示
+            # "存在但你没权限"从而引导去翻权限配置。
+            from .science_deployment import current as _deploy
+
+            if not _deploy().feature("hardwareBar", True):
+                raise HTTPException(status_code=404, detail="本部署未启用系统状态接口")
             data = await asyncio.to_thread(_system_stats)
             return _redact_system_stats(data)
 
@@ -8244,6 +8259,44 @@ def _gpu_stats() -> list:
         gpus = []
     _sys_state["gpu"], _sys_state["gpu_at"] = gpus, now
     return gpus
+
+
+def _warn_if_session_secret_unusable() -> None:
+    """启动自检: 会话签名密钥读不出来时在日志里点名(不阻止启动)。
+
+    H1 降权后服务跑在专用账号, 而数据根(以及早期落下、属主仍是宿主账号的
+    session_secret)未必跟着改 —— 实测踩过: 密钥 own=maokangkun 0600, 服务账号
+    读不到, 重启后所有人登录失败。这里只**报**不修: 权限是运维决定, 改密钥
+    属主属于需要人确认的动作。文案直接给出可执行的修法。
+    """
+    try:
+        import getpass as _getpass
+
+        from .science_auth import _probe_session_secret as _probe
+        from .science_common import _science_data_root as _root
+
+        path = os.path.join(_root(), "session_secret")
+        state, detail = _probe(path)
+        if state in ("unreadable", "empty"):
+            owner = "?"
+            try:
+                import pwd as _pwd
+
+                st = os.stat(path)
+                owner = "%s:%s" % (
+                    _pwd.getpwuid(st.st_uid).pw_name,
+                    __import__("grp").getgrgid(st.st_gid).gr_name,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            print(
+                "[session] 严重: 会话签名密钥存在但当前进程读不出来 (%s: %s, 属主 %s, "
+                "运行身份 %s)。登录会失败。修法: sudo chown %s %s"
+                % (path, detail, owner, _getpass.getuser(), _getpass.getuser(), path),
+                flush=True,
+            )
+    except Exception:  # noqa: BLE001 —— 自检永不阻断启动
+        pass
 
 
 def _redact_system_stats(data: Dict[str, Any]) -> Dict[str, Any]:
