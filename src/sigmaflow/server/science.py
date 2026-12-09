@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import atexit
 import datetime as _dtmod
 import hmac
@@ -47,6 +48,7 @@ from .science_auth import (
     _user_names,
     append_user_record,
     _cookie_user,
+    _internal_request,
     _hash_password,
     _load_users,
     _load_wechat_config,
@@ -59,9 +61,15 @@ from .science_auth import (
     _wechat_enabled,
     _wechat_fetch_json,
     _wechat_qrconnect_url,
+    _WECHAT_STATE_KIND,
+    _WECHAT_STATE_TTL,
+    _bind_oauth_state,
+    _oauth_state_bound,
 )
 from .science_sso import (
     _SSO_JWT_COOKIE,
+    _SSO_STATE_KIND,
+    _SSO_STATE_TTL,
     _SsoError,
     _sso_authenticate,
     _sso_bind_account,
@@ -80,6 +88,10 @@ from .science_admin import (
     _ScienceSkillView,
     _TOOL_ALIASES,
     _agent_agent_module,
+    _atomic_write_json,
+    _check_outbound_url,
+    _mask_key,
+    _url_origin,
     _agent_tools_module,
     _apply_compaction_to,
     _apply_token_updates,
@@ -209,32 +221,64 @@ _TURN_BUDGET_CACHE: dict = {}
 _NUDGE_CACHE: dict = {}
 
 
+_SETTINGS_FILE = "settings.json"
+
+
+_SETTINGS_PATH_CACHE: dict = {}
+
+
+def _settings_path() -> str:
+    """数据根下 settings.json 的路径。
+
+    数据根在进程内基本不变, 但测试会逐个用例改 SIGMAFLOW_SCIENCE_DIR, 所以缓存
+    键里带上数据根本身: 换了目录立刻重新拼接, 不会读到上一个目录的文件。
+    """
+    root = _science_data_root()
+    if _SETTINGS_PATH_CACHE.get("root") == root:
+        return _SETTINGS_PATH_CACHE["path"]
+    path = os.path.join(root, _SETTINGS_FILE)
+    _SETTINGS_PATH_CACHE.update({"root": root, "path": path})
+    return path
+
+
+def _settings_payload(cache: dict) -> dict:
+    """数据根下 settings.json 的内容(按 路径+mtime+size 缓存)。
+
+    这份文件是**全站共用**的: toolResultLimit / turnBudget / nudgeThreshold 对所有
+    用户是同一个值, 写操作限管理员(见 _require_admin_write)。按维护者的决定不按
+    用户隔离。热路径只有一次 stat 和一次缓存键比较, 不打开文件。
+    """
+    path = _settings_path()
+    try:
+        st = os.stat(path)
+    except OSError:
+        return {}
+    key = (path, st.st_mtime_ns, st.st_size)
+    if cache.get("key") == key:
+        return cache["value"]
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    cache["key"] = key
+    cache["value"] = data
+    return data
+
+
 def _turn_budget() -> int:
     """单次回复的工具轮次上限: 前端设置页可调(存 settings.json 的 turnBudget), 默认 100。
 
     分析型任务一轮一个工具, 预算不足会被截停; 读取时实时查盘(与 toolResultLimit 同样的
     mtime 缓存策略), 设置变更即时生效。"""
-    d = os.environ.get("SIGMAFLOW_SCIENCE_DIR") or os.path.join(
-        os.path.expanduser("~"), ".sigmaflow", "science"
-    )
-    path = os.path.join(d, "settings.json")
+    data = _settings_payload(_TURN_BUDGET_CACHE)
     try:
-        st = os.stat(path)
-        key = (st.st_mtime_ns, st.st_size)
-    except OSError:
-        key = None
-    if key is not None and _TURN_BUDGET_CACHE.get("key") == key:
-        return _TURN_BUDGET_CACHE["value"]
-    try:
-        data = json.loads(Path(path).read_text(encoding="utf-8")) if key else {}
         v = int(data.get("turnBudget") or 100)
     except Exception:
         v = 100
-    v = max(10, min(v, 400))
-    if key is not None:
-        _TURN_BUDGET_CACHE["key"] = key
-        _TURN_BUDGET_CACHE["value"] = v
-    return v
+    return max(10, min(v, 400))
 
 
 def _truncation_note(info, files):
@@ -265,56 +309,26 @@ def _nudge_threshold() -> int:
 
     前端设置页可调(存 settings.json 的 nudgeThreshold), mtime 缓存策略与
     turnBudget 一致, 设置变更即时生效。"""
-    d = os.environ.get("SIGMAFLOW_SCIENCE_DIR") or os.path.join(
-        os.path.expanduser("~"), ".sigmaflow", "science"
-    )
-    path = os.path.join(d, "settings.json")
+    data = _settings_payload(_NUDGE_CACHE)
     try:
-        st = os.stat(path)
-        key = (st.st_mtime_ns, st.st_size)
-    except OSError:
-        key = None
-    if key is not None and _NUDGE_CACHE.get("key") == key:
-        return _NUDGE_CACHE["value"]
-    try:
-        data = json.loads(Path(path).read_text(encoding="utf-8")) if key else {}
         v = int(data["nudgeThreshold"])
     except Exception:
         v = 10
-    v = max(0, min(v, 100))
-    if key is not None:
-        _NUDGE_CACHE["key"] = key
-        _NUDGE_CACHE["value"] = v
-    return v
+    return max(0, min(v, 100))
 
 
 def _tool_result_limit() -> int:
-    """工具结果与块内容的入库截断上限: 前端设置页可调, 存放在 science 数据目录的 settings.json。
+    """工具结果与块内容的入库截断上限: 前端设置页可调, 存放在 settings.json。
 
     会话持久化时每个工具结果/块都会调用一次; 按 settings.json 的
     mtime+size 缓存, 避免 upsert_conversation 内反复做文件 IO。
     """
-    d = os.environ.get("SIGMAFLOW_SCIENCE_DIR") or os.path.join(
-        os.path.expanduser("~"), ".sigmaflow", "science"
-    )
-    path = os.path.join(d, "settings.json")
+    data = _settings_payload(_TOOL_LIMIT_CACHE)
     try:
-        st = os.stat(path)
-        key = (st.st_mtime_ns, st.st_size)
-    except OSError:
-        key = None
-    if key is not None and _TOOL_LIMIT_CACHE.get("key") == key:
-        return _TOOL_LIMIT_CACHE["value"]
-    try:
-        data = json.loads(Path(path).read_text(encoding="utf-8")) if key else {}
         v = int(data.get("toolResultLimit") or 30000)
     except Exception:
         v = 30000
-    v = max(2000, min(v, 30000))
-    if key is not None:
-        _TOOL_LIMIT_CACHE["key"] = key
-        _TOOL_LIMIT_CACHE["value"] = v
-    return v
+    return max(2000, min(v, 30000))
 
 
 class ToolLimitIn(BaseModel):
@@ -451,13 +465,44 @@ class TokensUpdateIn(BaseModel):
     tokens: Dict[str, Optional[str]] = Field(default_factory=dict)
 
 
+def _safe_provider_get(url: str, headers: dict, timeout: int):
+    """带重定向目标校验的 GET: 逐跳检查元数据/链路本地地址, 跨源重定向时剥掉认证头。"""
+    import urllib.parse as _up
+
+    cur_url = url
+    cur_headers = dict(headers or {})
+    orig_origin = _url_origin(cur_url)
+    for _ in range(3):
+        resp = requests.get(
+            cur_url, headers=cur_headers, timeout=timeout, allow_redirects=False
+        )
+        if resp.status_code not in (301, 302, 303, 307, 308):
+            return resp
+        loc = resp.headers.get("location") or ""
+        if not loc:
+            return resp
+        nxt = _up.urljoin(cur_url, loc)
+        try:
+            _check_outbound_url(nxt, label="重定向目标")
+        except HTTPException as exc:
+            raise ValueError(exc.detail) from exc
+        if _url_origin(nxt) != orig_origin:
+            cur_headers = {
+                k: v
+                for k, v in cur_headers.items()
+                if k.lower() not in ("authorization", "x-api-key")
+            }
+        cur_url = nxt
+    return resp
+
+
 def _test_provider(base_url: str, api_key: str) -> dict:
     """Ping `{base_url}/models` on the provider and report real latency."""
     url = base_url.rstrip("/") + "/models"
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     start = time.time()
     try:
-        resp = requests.get(url, headers=headers, timeout=10)
+        resp = _safe_provider_get(url, headers=headers, timeout=10)
     except Exception as err:
         return {
             "ok": False,
@@ -541,7 +586,7 @@ def _list_provider_models(base_url: str, api_key: str) -> dict:
             else ({"Authorization": f"Bearer {api_key}"} if api_key else {})
         )
         try:
-            resp = requests.get(url, headers=headers, timeout=15)
+            resp = _safe_provider_get(url, headers=headers, timeout=15)
         except Exception as err:
             last_err = str(err)
             continue
@@ -991,7 +1036,7 @@ class ScienceModelStore:
     def _hint(key: Optional[str]) -> Optional[str]:
         if not key:
             return None
-        return key if len(key) <= 8 else f"{key[:4]}****{key[-4:]}"
+        return _mask_key(key)
 
     # ------------------------------------------------------------ providers
 
@@ -1026,13 +1071,21 @@ class ScienceModelStore:
         base_url = payload.baseUrl.strip()
         if not base_url:
             raise HTTPException(status_code=400, detail="Base URL is required")
+        base_url = _check_outbound_url(
+            base_url, label="模型接口地址", allow_fragment=False
+        )
+        old_url = str(provider.get("baseUrl") or "").strip()
         provider["name"] = _clip(
             payload.name or base_url.split("//", 1)[-1].split("/", 1)[0], 200
         )
         provider["baseUrl"] = _clip(base_url, 500)
-        if payload.apiKey:  # absent/empty keeps the stored key
+        if payload.apiKey:  # absent/empty keeps the stored key (same origin only)
             provider["apiKey"] = _clip(payload.apiKey, 4096)
             provider["keyHint"] = self._hint(payload.apiKey)
+        elif old_url and _url_origin(base_url) != _url_origin(old_url):
+            # 更改服务商主机/协议/端口时必须重新提供密钥, 不能把原服务商的密钥带去新地址
+            provider["apiKey"] = ""
+            provider["keyHint"] = None
         provider["updatedAt"] = now
         self._save()
         return self._public_provider(provider)
@@ -1148,8 +1201,20 @@ class ScienceModelStore:
 
     def resolve_provider(self, payload: ProviderRef) -> tuple:
         stored = self.providers.get(payload.id or "") or {}
-        base_url = (payload.baseUrl or stored.get("baseUrl") or "").strip()
-        api_key = payload.apiKey or stored.get("apiKey") or ""
+        stored_url = (stored.get("baseUrl") or "").strip()
+        req_url = (payload.baseUrl or "").strip()
+        base_url = req_url or stored_url
+        if payload.apiKey:
+            api_key = payload.apiKey
+        elif stored and (
+            not req_url
+            or (stored_url and _url_origin(req_url) == _url_origin(stored_url))
+        ):
+            # 仅在未换源(未传新 baseUrl 或新地址与已存地址同源)时复用已存密钥,
+            # 防止借已有 id + 第三方 baseUrl 探测接口把服务端密钥发往外部主机
+            api_key = stored.get("apiKey") or ""
+        else:
+            api_key = ""
         return base_url, api_key
 
     # ------------------------------------------------------ magpie 自动导入
@@ -2023,6 +2088,8 @@ class ScienceAPI:
 
         @auth_router.post("/logout")
         async def auth_logout(request: Request, response: Response):
+            # 与其余写接口同策: 第三方页面的跨站表单 POST 不能把登录用户强制登出
+            _check_origin(request)
             # SSO 登录的会话: 顺带通知 SSO 登出(后台进行, 不拖慢本站登出)
             sso_token = str(request.cookies.get(_SSO_JWT_COOKIE) or "")
             response.delete_cookie(_session_cookie_name(), path=_session_cookie_path())
@@ -2038,11 +2105,19 @@ class ScienceAPI:
             return {"enabled": _wechat_enabled()}
 
         @auth_router.get("/wechat/start")
-        async def auth_wechat_start(request: Request):
+        async def auth_wechat_start(request: Request, response: Response):
             """Return the WeChat QR page URL; the SPA opens it in a popup."""
             if not _wechat_enabled():
                 raise HTTPException(status_code=503, detail="微信扫码登录未配置")
-            url = _wechat_qrconnect_url(request)
+            url, state = _wechat_qrconnect_url(request)
+            # state 绑到发起浏览器: 换票时校验, 挡"把别人引到带 code 的链接上"
+            _bind_oauth_state(
+                response,
+                _WECHAT_STATE_KIND,
+                state,
+                _WECHAT_STATE_TTL,
+                _session_cookie_path(),
+            )
             return {"url": url}
 
         @auth_router.post("/wechat/exchange")
@@ -2058,7 +2133,11 @@ class ScienceAPI:
             body = body if isinstance(body, dict) else {}
             code = str(body.get("code") or "").strip()
             state = str(body.get("state") or "").strip()
-            if not (code and _wechat_consume_state(state)):
+            if not (
+                code
+                and _wechat_consume_state(state)
+                and _oauth_state_bound(request, _WECHAT_STATE_KIND, state)
+            ):
                 raise HTTPException(
                     status_code=400, detail="登录会话已失效，请重新扫码"
                 )
@@ -2132,12 +2211,17 @@ class ScienceAPI:
         # ----------------------------------------------- 实验室统一认证(SSO)
 
         @auth_router.get("/sso/start")
-        async def auth_sso_start(request: Request):
+        async def auth_sso_start(request: Request, response: Response):
             """Return the SSO login page URL; the SPA navigates to it full-page."""
             settings = _sso_settings()
             if not settings:
                 raise HTTPException(status_code=503, detail="SSO 登录未配置")
-            return {"url": _sso_login_url(request, settings)}
+            url, state = _sso_login_url(request, settings)
+            # state 绑到发起浏览器: 换票时校验, 挡"把别人引到带 code 的链接上"
+            _bind_oauth_state(
+                response, _SSO_STATE_KIND, state, _SSO_STATE_TTL, _session_cookie_path()
+            )
+            return {"url": url}
 
         @auth_router.post("/sso/exchange")
         async def auth_sso_exchange(request: Request, response: Response):
@@ -2153,8 +2237,14 @@ class ScienceAPI:
             body = body if isinstance(body, dict) else {}
             code = str(body.get("code") or "").strip()
             state = str(body.get("state") or "").strip()
-            # state 一次性且限时: 既防重放, 也防"把别人引到带 code 的链接上"的登录 CSRF
-            if not (code and state and _sso_consume_state(state)):
+            # state 一次性且限时, 且必须是本浏览器发起的: 既防重放, 也防"把别人
+            # 引到带 code 的链接上"的登录 CSRF
+            if not (
+                code
+                and state
+                and _sso_consume_state(state)
+                and _oauth_state_bound(request, _SSO_STATE_KIND, state)
+            ):
                 raise HTTPException(
                     status_code=400, detail="登录会话已失效，请重新发起统一认证登录"
                 )
@@ -2392,6 +2482,9 @@ class ScienceAPI:
             base_url, api_key = self.model_store.resolve_provider(payload)
             if not base_url:
                 raise HTTPException(status_code=400, detail="模型接口地址为空")
+            base_url = _check_outbound_url(
+                base_url, label="模型接口地址", allow_fragment=False
+            )
             return await asyncio.to_thread(_test_provider, base_url, api_key)
 
         @router.post("/providers/list-models")
@@ -2400,6 +2493,9 @@ class ScienceAPI:
             base_url, api_key = self.model_store.resolve_provider(payload)
             if not base_url:
                 raise HTTPException(status_code=400, detail="模型接口地址为空")
+            base_url = _check_outbound_url(
+                base_url, label="模型接口地址", allow_fragment=False
+            )
             return await asyncio.to_thread(_list_provider_models, base_url, api_key)
 
         @router.get("/models")
@@ -2900,6 +2996,15 @@ class ScienceAPI:
                 overrides = {}
             else:
                 overrides = _build_tool_overrides(payload.tools or [], known)
+                # 禁止把工具改名成另一个内置工具的原名: _effective_agent_tools 会覆写
+                # 进程全局的 TOOL_HANDLERS[alias], 且因 alias 在 original 里永不恢复,
+                # 导致同进程内所有其他用户的该工具被永久劫持(bash 被改派到 read 之类)。
+                for tid, ov in overrides.items():
+                    alias = str(ov.get("name") or "").strip()
+                    if alias and alias != tid and alias in known:
+                        raise HTTPException(
+                            status_code=400, detail=f"工具名称与已有工具冲突: {alias}"
+                        )
             await asyncio.to_thread(_save_tool_overrides, overrides)
             # 工具集变化后固定开销随之变化, 清空缓存让 /context-info 重新测量
             _AGENT_CONTEXT_SIZES.clear()
@@ -2920,6 +3025,9 @@ class ScienceAPI:
             if pid:
                 try:
                     proj_dir = self.project_store.projects.get(pid, {}).get("dir")
+                    if proj_dir:
+                        # 夹在当前用户的范围内(加固): 历史数据里越界的 dir 不成为扫描根
+                        proj_dir = self._scoped_workdir(proj_dir)
                     if proj_dir:
                         scan = await asyncio.to_thread(
                             _agent_tools_module().project_skills_scan, proj_dir
@@ -2977,6 +3085,10 @@ class ScienceAPI:
         @router.post("/mcp")
         async def save_mcp(payload: MCPIn, request: Request):
             _check_origin(request)
+            # MCP 服务器表是进程级共享的(agent 工具模块只挂一个客户端): 任一登录
+            # 用户加一台服务器, 它的工具就进所有人的会话, 内置服务器的认证头也会
+            # 随 URL 改到任何地址 —— 多用户部署里只允许管理员改。
+            _require_admin_write(request)
             servers = _build_mcp_servers(
                 payload.servers or [], reset=bool(payload.reset)
             )
@@ -3017,6 +3129,7 @@ class ScienceAPI:
         @router.post("/system-prompt")
         async def save_system_prompt(payload: SystemPromptIn, request: Request):
             _check_origin(request)
+            _require_admin_write(request)
             prompt_text = str(payload.prompt or "")[:32000]
             enabled = bool(payload.enabled)
             if enabled and not prompt_text.strip():
@@ -3043,6 +3156,7 @@ class ScienceAPI:
         @router.post("/memory-settings")
         async def save_memory_settings(payload: MemorySettingsIn, request: Request):
             _check_origin(request)
+            _require_admin_write(request)
             if payload.recall is not None:
                 await asyncio.to_thread(
                     _save_memory_config, {"recall": bool(payload.recall)}
@@ -3060,24 +3174,12 @@ class ScienceAPI:
         async def set_tool_result_limit(payload: ToolLimitIn, request: Request):
             """写回工具结果入库截断上限; 即时生效, 无需重启。"""
             _check_origin(request)
+            _require_admin_write(request)
             v = max(2000, min(int(payload.limit or 30000), 30000))
-            d = os.environ.get("SIGMAFLOW_SCIENCE_DIR") or os.path.join(
-                os.path.expanduser("~"), ".sigmaflow", "science"
-            )
-            path = Path(d) / "settings.json"
-            try:
-                data = (
-                    json.loads(path.read_text(encoding="utf-8"))
-                    if path.exists()
-                    else {}
-                )
-            except Exception:
-                data = {}
+            # 全站共用的一份: 读出当前值, 改这一项, 原子写回数据根
+            data = dict(_settings_payload(_TOOL_LIMIT_CACHE))
             data["toolResultLimit"] = v
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(
-                json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
+            _atomic_write_json(_settings_path(), data)
             return {"limit": v}
 
         @router.get("/turn-budget")
@@ -3089,24 +3191,12 @@ class ScienceAPI:
         async def set_turn_budget(payload: TurnBudgetIn, request: Request):
             """写回工具轮次上限; 即时生效, 无需重启。"""
             _check_origin(request)
+            _require_admin_write(request)
             v = max(10, min(int(payload.limit or 100), 400))
-            d = os.environ.get("SIGMAFLOW_SCIENCE_DIR") or os.path.join(
-                os.path.expanduser("~"), ".sigmaflow", "science"
-            )
-            path = Path(d) / "settings.json"
-            try:
-                data = (
-                    json.loads(path.read_text(encoding="utf-8"))
-                    if path.exists()
-                    else {}
-                )
-            except Exception:
-                data = {}
+            # 全站共用的一份: 读出当前值, 改这一项, 原子写回数据根
+            data = dict(_settings_payload(_TURN_BUDGET_CACHE))
             data["turnBudget"] = v
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(
-                json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
+            _atomic_write_json(_settings_path(), data)
             return {"limit": v}
 
         @router.get("/nudge-threshold")
@@ -3118,31 +3208,20 @@ class ScienceAPI:
         async def set_nudge_threshold(payload: TurnBudgetIn, request: Request):
             """写回静默工具 nudge 阈值; 即时生效, 0 表示禁用。"""
             _check_origin(request)
+            _require_admin_write(request)
             v = max(
                 0, min(int(payload.limit if payload.limit is not None else 10), 100)
             )
-            d = os.environ.get("SIGMAFLOW_SCIENCE_DIR") or os.path.join(
-                os.path.expanduser("~"), ".sigmaflow", "science"
-            )
-            path = Path(d) / "settings.json"
-            try:
-                data = (
-                    json.loads(path.read_text(encoding="utf-8"))
-                    if path.exists()
-                    else {}
-                )
-            except Exception:
-                data = {}
+            # 全站共用的一份: 读出当前值, 改这一项, 原子写回数据根
+            data = dict(_settings_payload(_NUDGE_CACHE))
             data["nudgeThreshold"] = v
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(
-                json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
+            _atomic_write_json(_settings_path(), data)
             return {"limit": v}
 
         @router.post("/compaction")
         async def save_compaction(payload: CompactionIn, request: Request):
             _check_origin(request)
+            _require_admin_write(request)
             if payload.reset:
                 # 恢复默认: 删除存储文件, 下次读取回落环境基线
                 def _drop_compaction_file() -> None:
@@ -3207,7 +3286,11 @@ class ScienceAPI:
         @router.post("/conversations")
         async def save_conversation(payload: ConversationIn, request: Request):
             _check_origin(request)
-            conversation = self.project_store.upsert_conversation(payload)
+            # 全量序列化 + 写盘放到线程里: 以前直接在事件循环上做, 存储变大后
+            # 一次保存会把所有用户的 HTTP/SSE/WS 请求一起卡住(实测近 1 秒)。
+            # 存储内部全程持锁, 挪到线程池不改变读-改-写的互斥语义。
+            store = self.project_store
+            conversation = await asyncio.to_thread(store.upsert_conversation, payload)
             return {
                 "conversation": conversation,
                 "conversations": self.project_store.list_conversations(),
@@ -3511,7 +3594,8 @@ class ScienceAPI:
         @router.delete("/conversations/{conversation_id}")
         async def delete_conversation(conversation_id: str, request: Request):
             _check_origin(request)
-            if not self.project_store.delete_conversation(conversation_id):
+            store = self.project_store
+            if not await asyncio.to_thread(store.delete_conversation, conversation_id):
                 raise HTTPException(status_code=404, detail="Conversation not found")
             return {"conversations": self.project_store.list_conversations()}
 
@@ -4019,7 +4103,13 @@ class ScienceAPI:
                         },
                     )
 
-            threading.Thread(target=work, daemon=True).start()
+            # 把当前请求的上下文(含 _CURRENT_USER)带进线程: Thread 不会自动复制
+            # ContextVar, 以前线程里 _current_user() 回落成服务账号 —— 多用户下
+            # 这条 Agent 链路以服务账号身份运行, 会话归属、技能写入目录、mod 开关
+            # 全都记到了错误的用户名下。浅拷贝一次 context, O(1)。
+            threading.Thread(
+                target=contextvars.copy_context().run, args=(work,), daemon=True
+            ).start()
 
             async def event_stream():
                 while True:
@@ -4055,13 +4145,18 @@ class ScienceAPI:
             return {"answered": bool(ok)}
 
         async def _mcp_endpoint(request: Request, group: str = ""):
-            """MCP 入口(仅本机): 服务进程内的 MCP 客户端直连 127.0.0.1。"""
-            client = getattr(request, "client", None)
-            host = getattr(client, "host", "") if client else ""
-            if host not in ("127.0.0.1", "::1", "localhost"):
-                raise HTTPException(
-                    status_code=403, detail=f"{prefix} MCP is local-only"
-                )
+            """MCP 入口: 本服务进程内的 MCP 客户端(带内部令牌), 或已登录用户。
+
+            以前只凭来源地址是不是回环来放行。服务跑在反向代理后面时, 应用
+            看到的来源永远是 127.0.0.1 —— 任何外部请求都满足, 未登录即可调用
+            工具(经本机代理实测 initialize 返回 200)。回环地址说明不了"这是
+            服务自己发的", 能说明的只有内部令牌或会话。
+            """
+            user = _cookie_user(request) if _multi_user() else _current_user()
+            if not user and not _internal_request(request):
+                raise HTTPException(status_code=401, detail="未登录")
+            if _multi_user() and user:
+                _CURRENT_USER.set(user)
             payload = await request.json()
             if not isinstance(payload, dict):
                 raise HTTPException(status_code=400, detail="invalid JSON-RPC payload")
@@ -4209,8 +4304,27 @@ class ScienceAPI:
                 except Exception:
                     pass
 
+            def _pty_user() -> str:
+                # 多用户模式下握手处已把会话用户写进 _CURRENT_USER; 单用户模式为空串
+                return ws_user if _multi_user() else ""
+
+            def _pty_scoped(project_id: str) -> Optional[dict]:
+                """当前用户名下的项目; 不属于当前用户(或不存在)返回 None。
+
+                pty.input/resize/kill 以前只凭 projectId 就从服务级会话表取会话,
+                而 project_id 在用户之间会重合 —— 于是能操作到别人正开着的终端。
+                所有 pty 动作统一从这里取项目: 解析一次(存储有进程内缓存),
+                不属于自己的一律当作"没有这个会话"。
+                """
+                entry = self.project_store.projects.get(project_id or "")
+                if not isinstance(entry, dict):
+                    return None
+                return scoped_project(entry, _current_user())
+
             def _pty_get(project_id: str) -> Optional["_PtySession"]:
-                session = self._pty_sessions.get(_pty_key_of(project_id))
+                if _pty_scoped(project_id) is None:
+                    return None
+                session = self._pty_sessions.get(_pty_key_of(project_id, _pty_user()))
                 return session if session is not None and session.alive else None
 
             def _pty_detach_all():
@@ -4273,7 +4387,12 @@ class ScienceAPI:
                     )
                 elif action == "run.get":
                     run_id = run_id_of(data)
-                    self._check_run_owner(run_id)
+                    try:
+                        self._check_run_owner(run_id)
+                    except HTTPException as err:
+                        # 不是自己的 run: 回一帧 error 并保持连接(以前异常冒泡, 整个 WS 断开)
+                        await fail(request_id, err.detail)
+                        return
                     if run_id not in self.manager.runs:
                         await fail(request_id, "Run not found")
                         return
@@ -4282,7 +4401,12 @@ class ScienceAPI:
                     )
                 elif action == "run.subscribe":
                     run_id = run_id_of(data)
-                    self._check_run_owner(run_id)
+                    try:
+                        self._check_run_owner(run_id)
+                    except HTTPException as err:
+                        # 不是自己的 run: 回一帧 error 并保持连接(以前异常冒泡, 整个 WS 断开)
+                        await fail(request_id, err.detail)
+                        return
                     if run_id not in self.manager.runs:
                         await fail(request_id, "Run not found")
                         return
@@ -4297,6 +4421,9 @@ class ScienceAPI:
                 elif action == "run.control":
                     run_id = run_id_of(data)
                     try:
+                        # 属主校验: HTTP 侧的 /api/runs/{id}/control 一直有, WS 侧漏了 ——
+                        # 普通登录用户凭别人的 run_id 就能暂停/恢复/取消他人的 run
+                        self._check_run_owner(run_id)
                         snapshot = self.manager.control(
                             run_id, _clip(data.get("control"), 16)
                         )
@@ -4512,7 +4639,10 @@ class ScienceAPI:
                         await fail(request_id, "Invalid conversation payload")
                         return
                     try:
-                        conversation = self.project_store.upsert_conversation(payload)
+                        store = self.project_store
+                        conversation = await asyncio.to_thread(
+                            store.upsert_conversation, payload
+                        )
                     except HTTPException as err:
                         await fail(request_id, err.detail)
                         return
@@ -4542,7 +4672,10 @@ class ScienceAPI:
                         },
                     )
                 elif action == "conversation.delete":
-                    if not self.project_store.delete_conversation(run_id_of(data)):
+                    store = self.project_store
+                    if not await asyncio.to_thread(
+                        store.delete_conversation, run_id_of(data)
+                    ):
                         await fail(request_id, "Conversation not found")
                         return
                     await reply(
@@ -5328,14 +5461,16 @@ class ScienceAPI:
                     chat_task.add_done_callback(chat_tasks.discard)
                 elif action == "pty.open":
                     project_id = str(data.get("projectId") or data.get("id") or "")[:64]
-                    project_entry = self.project_store.projects.get(project_id or "")
+                    # 与文件树/预览同一个入口取项目(scoped_project): 目录被夹在
+                    # 当前用户的范围内, 历史数据里越界的 dir 不会成为终端的 cwd
+                    project_entry = _pty_scoped(project_id)
                     basedir = str((project_entry or {}).get("dir") or "").strip()
                     if not basedir or not os.path.isdir(basedir):
                         await fail(
                             request_id, "项目未配置本地目录，先在项目设置里填写路径"
                         )
                         return
-                    key = _pty_key_of(project_id)
+                    key = _pty_key_of(project_id, _pty_user())
                     _pty_detach_all()
                     session = _pty_get(project_id)
                     if session is None:
@@ -5405,14 +5540,16 @@ class ScienceAPI:
                     await reply("pty.resize", request_id)
                 elif action == "pty.kill":
                     project_id = str(data.get("projectId") or data.get("id") or "")[:64]
-                    key = _pty_key_of(project_id)
-                    _pty_detach_all()
-                    session = self._pty_sessions.pop(key, None)
-                    if session is not None:
-                        try:
-                            session.kill()
-                        except Exception:
-                            pass
+                    # 只能杀自己的会话: 键带用户, 且项目必须属于当前用户
+                    if _pty_scoped(project_id) is not None:
+                        key = _pty_key_of(project_id, _pty_user())
+                        _pty_detach_all()
+                        session = self._pty_sessions.pop(key, None)
+                        if session is not None:
+                            try:
+                                session.kill()
+                            except Exception:
+                                pass
                     await reply("pty.kill", request_id)
                 else:
                     await fail(request_id, f"Unknown action: {action}")
@@ -7430,8 +7567,10 @@ def _agent_context_sizes() -> Dict[str, int]:
     divisor was calibrated against real glm-5.3 usage numbers (a full
     fresh-request overhead of ~2780 prompt tokens).
     """
-    if _AGENT_CONTEXT_SIZES:
-        return _AGENT_CONTEXT_SIZES
+    user_key = _current_user() if _multi_user() else "_default"
+    cached = _AGENT_CONTEXT_SIZES.get(user_key)
+    if isinstance(cached, dict):
+        return cached
     agent_module = _agent_agent_module()
     Agent = agent_module.Agent
 
@@ -7451,7 +7590,9 @@ def _agent_context_sizes() -> Dict[str, int]:
         "systemTokens": math.ceil(len(agent.system) / 3.7),
         "toolsTokens": math.ceil(len(tools_wire) / 3.7),
     }
-    _AGENT_CONTEXT_SIZES.update(sizes)
+    if len(_AGENT_CONTEXT_SIZES) >= 256:
+        _AGENT_CONTEXT_SIZES.clear()
+    _AGENT_CONTEXT_SIZES[user_key] = sizes
     return sizes
 
 
@@ -7714,6 +7855,25 @@ def _wv_expired_html() -> str:
         " sans-serif;padding:32px;color:#555'>该网页会话已过期(约 2 小时)。"
         "请让助手重新调用 webview 工具打开此页面。</body>"
     )
+
+
+def _require_admin_write(request: Request) -> None:
+    """全站共用设置的写操作: 多用户模式下只允许管理员。
+
+    系统提示词、压缩、记忆开关、轮次/截断上限、MCP 服务器列表存在全局数据根,
+    改了就对所有用户(含管理员)生效。以前任何普通登录用户都能改 —— 等于能往
+    别人的 Agent 里注入系统提示词、关掉全站的记忆、把大家的轮次预算压到下限。
+    读接口不变: 普通用户照常能看到当前生效的值。单用户模式没有租户边界,
+    行为与从前一致。按用户存放的设置(工具开关/技能/第三方密钥)不走这里。
+    """
+    if not _multi_user():
+        return
+    from .science_admin_api import _is_admin
+
+    if not _is_admin(_current_user()):
+        raise HTTPException(
+            status_code=403, detail="这是全站共用的设置，只有管理员能修改"
+        )
 
 
 def _check_origin(request: Request):
