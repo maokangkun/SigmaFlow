@@ -7,6 +7,7 @@ import base64
 import random
 import traceback
 import threading
+import contextvars
 from typing import Any, Dict
 import concurrent.futures
 from rich import print
@@ -192,7 +193,10 @@ def _call_with_timeout(fn, seconds, label):
         except BaseException as e:  # noqa: BLE001
             box["err"] = e
 
-    t = threading.Thread(target=_run, daemon=True)
+    # 工具跑在新线程里: 不把当前上下文带过去, 请求级绑定(沙箱账号 / 会话作用域 /
+    # run 上下文)在新线程里全是默认值 —— 命令沙箱会因此算不出 --user。
+    ctx = contextvars.copy_context()
+    t = threading.Thread(target=ctx.run, args=(_run,), daemon=True)
     t.start()
     t.join(seconds)
     if "out" in box:

@@ -83,6 +83,25 @@ sudo -u sigmaflow sudo -n -l | grep -c sf-sandbox     # 应为 2
 `/etc/systemd/system/*.bak-*` 与 `~/.config/systemd/user/*.bak-*`），`daemon-reload`
 后重启即可；sudoers 与 nft 规则可直接删除。
 
+## 账号绑定与线程边界（踩过的坑）
+
+沙箱账号是"每请求"绑定的（`contextvars`：HTTP 依赖与 WebSocket 握手各绑一次）。
+**线程不继承 `ContextVar`** —— 后台任务线程、工具超时包装线程、线程池都拿不到，
+`sf-sandbox` 在参数解析阶段就要求 `--user`，于是拼出的 argv 会被拒掉：
+`sf-sandbox: --user required`，连 `true` 都跑不了（上线实测过一次，智能体的 bash
+整条通道不可用）。现在三道一起上：
+
+1. **绑定时记一份**：`set_sandbox_user()` 除了设置上下文，还更新进程级"最近一次
+   绑定"（`_LAST_BOUND`）。取账号走 `current_account()`：先看上下文，再回落。
+2. **起线程带上下文**：后台任务（`background_run`）、收养超时进程、工具调用的超时
+   包装，都用 `contextvars.copy_context().run(...)` 起线程 —— 与 chat 线程同一口径。
+3. **算不出就退回原生 bash**：`sandbox_argv()` 拿不到账号时返回 `bash -c`，并打一条
+   限频告警（`[sandbox] 严重: …未经隔离`）。宁可少一层隔离也不能让整条通道挂掉。
+
+启动自检（`_probe_sandbox_chain`）在单用户部署里跑一次 `true` 探针，不通就以
+`[sandbox] 严重: 沙箱链路自检失败 (rc=…, user=…): …` 写进日志；多用户部署的账号
+按请求绑定，启动阶段不探（日志里会说明跳过原因）。
+
 ## 应急开关
 
 - `SIGMAFLOW_SANDBOX=0`：三处入口退回原生 bash（行为与改造前完全一致）。

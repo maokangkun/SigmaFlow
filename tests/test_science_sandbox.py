@@ -7,9 +7,11 @@
   显式设了 ``SIGMAFLOW_SANDBOX_TEST=1`` 时跑, 否则跳过(CI 里没有 root)。
 """
 
+import contextvars
 import os
 import shutil
 import subprocess
+import threading
 
 import pytest
 
@@ -20,8 +22,11 @@ from sigmaflow.server import science_sandbox as sb
 def _fresh(monkeypatch):
     monkeypatch.delenv("SIGMAFLOW_SANDBOX", raising=False)
     monkeypatch.delenv("SIGMAFLOW_SANDBOX_RO", raising=False)
+    monkeypatch.setattr(sb, "_LAST_BOUND", "")
+    sb._SANDBOX_USER.set("")  # 上下文变量不会随 monkeypatch 复位, 每条用例自己清
     sb.reset_cache()
     yield
+    sb._SANDBOX_USER.set("")
     sb.reset_cache()
 
 
@@ -100,6 +105,80 @@ def test_missing_workdir_falls_back_instead_of_breaking_execution(
     sb.reset_cache()
     argv = sb.sandbox_argv("ls", workdir=str(tmp_path / "nope"))
     assert argv == ["bash", "-c", "ls"]
+
+
+def _enable_with_fake_helper(monkeypatch, tmp_path):
+    monkeypatch.setenv("SIGMAFLOW_SANDBOX", "1")
+    helper = tmp_path / "sf-sandbox"
+    helper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    helper.chmod(0o755)
+    monkeypatch.setenv("SIGMAFLOW_SANDBOX_HELPER", str(helper))
+    sb.reset_cache()
+    return helper
+
+
+def test_no_account_falls_back_to_plain_bash_instead_of_broken_argv(
+    monkeypatch, tmp_path
+):
+    """算不出账号时退回原生 bash, 绝不拼一条缺 --user 的 argv。
+
+    启动器在参数解析阶段就要求 --user: 残缺 argv 会让**每条**命令以
+    ``sf-sandbox: --user required`` 失败(线上实测, 连 `true` 都跑不了)。
+    """
+    _enable_with_fake_helper(monkeypatch, tmp_path)
+    assert sb.current_account() == ""
+    argv = sb.sandbox_argv("true", workdir=str(tmp_path))
+    assert argv == ["bash", "-c", "true"]
+    assert "--user" not in argv
+
+
+def test_request_context_binding_survives_thread_with_copied_context(
+    monkeypatch, tmp_path
+):
+    """后台任务/超时包装线程按 contextvars.copy_context().run 起线程 —— 账号要跟过去。"""
+    _enable_with_fake_helper(monkeypatch, tmp_path)
+    sb.set_sandbox_user("alice-sf")
+    seen = {}
+
+    def child():
+        seen["argv"] = sb.sandbox_argv("true", workdir=str(tmp_path))
+
+    ctx = contextvars.copy_context()
+    worker = threading.Thread(target=ctx.run, args=(child,))
+    worker.start()
+    worker.join()
+    argv = seen["argv"]
+    assert argv[argv.index("--user") + 1] == "alice-sf"
+
+
+def test_lost_context_falls_back_to_last_bound_account(monkeypatch, tmp_path):
+    """线程完全不带上下文(定时任务/线程池)时, 参数里也要有账号。
+
+    "没绑定" 不等于 "该跑在服务身份下" —— 账号是部署期确定的, 退回最近一次绑定。
+    """
+    _enable_with_fake_helper(monkeypatch, tmp_path)
+    sb.set_sandbox_user("alice-sf")
+    seen = {}
+
+    def child():
+        seen["current"] = sb.current_account()
+        seen["argv"] = sb.sandbox_argv("true", workdir=str(tmp_path))
+
+    worker = threading.Thread(target=child)  # 故意不用 copy_context
+    worker.start()
+    worker.join()
+    assert seen["current"] == "alice-sf"
+    argv = seen["argv"]
+    assert argv[argv.index("--user") + 1] == "alice-sf"
+
+
+def test_last_bound_is_not_cleared_by_reset_token(monkeypatch, tmp_path):
+    """请求结束 reset 上下文变量后, 进程级兜底仍保住账号(下一个后台任务用得上)。"""
+    _enable_with_fake_helper(monkeypatch, tmp_path)
+    token = sb.set_sandbox_user("bob-sf")
+    sb._SANDBOX_USER.reset(token)
+    assert sb.sandbox_user() == ""
+    assert sb.current_account() == "bob-sf"
 
 
 def test_sandbox_user_contextvar_round_trip():

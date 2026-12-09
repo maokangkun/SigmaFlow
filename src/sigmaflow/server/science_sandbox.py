@@ -32,6 +32,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 from typing import Iterable, List, Optional
 
 #: 启动器的默认安装路径(sudoers 里也写这个路径, 两处必须一致)。
@@ -50,14 +51,40 @@ _SANDBOX_USER: contextvars.ContextVar[str] = contextvars.ContextVar(
 )
 
 
+#: 最近一次成功绑定的账号。contextvar 只活在"设置它的那个上下文"里: 后台任务线程、
+#: 线程池、定时任务都不继承它, 于是这些路径上的 sandbox_user() 是空串。账号本身
+#: 是部署期确定的(登录名 → <名>-sf 的纯函数), 而 "未绑定" 从不意味着 "该跑在服务
+#: 身份下" —— 请求级绑定随请求消失时, 回落到这里; 服务启动时也会种一次。
+_LAST_BOUND: str = ""
+
+
+def last_bound_user() -> str:
+    """最近一次绑定的沙箱账号(无则空串); 供不继承 contextvar 的线程回落。"""
+    return _LAST_BOUND
+
+
+def current_account() -> str:
+    """本进程当前该用的沙箱账号: 先看上下文, 再回落到最近一次绑定。"""
+    return sandbox_user() or _LAST_BOUND
+
+
 def sandbox_user() -> str:
     """当前请求的沙箱账号; 未设置时返回空串(启动器会拒绝没有 --user 的调用)。"""
     return _SANDBOX_USER.get() or ""
 
 
 def set_sandbox_user(name: str):
-    """设置当前请求的沙箱账号, 返回 token(调用方 finally 里 reset)。"""
-    return _SANDBOX_USER.set(str(name or ""))
+    """设置当前请求的沙箱账号, 返回 token(调用方 finally 里 reset)。
+
+    同时记下"最近一次绑定": 后台任务线程 / 线程池不继承 contextvar, 它们靠这个
+    回落, 否则每条命令都会算不出 ``--user``(见 :func:`current_account`)。
+    """
+    global _LAST_BOUND
+    text = str(name or "")
+    token = _SANDBOX_USER.set(text)
+    if text:
+        _LAST_BOUND = text
+    return token
 
 
 _helper_ok: Optional[bool] = None
@@ -165,6 +192,44 @@ def sandbox_account(user: str) -> str:
     return base + "-sf"
 
 
+_warn_lock = threading.Lock()
+_last_warn = 0.0
+
+
+def _note_missing_account(command: str) -> None:
+    """算不出沙箱账号时告警(每 60s 至多一条, 免得把日志刷满)。"""
+    global _last_warn
+    now = time.time()
+    with _warn_lock:
+        if now - _last_warn < 60.0:
+            return
+        _last_warn = now
+    print(
+        "[sandbox] 严重: 当前上下文取不到沙箱账号, 命令以服务进程身份直接执行(未经隔离): "
+        f"{str(command)[:80]!r}",
+        flush=True,
+    )
+
+
+def install_for_os_user() -> str:
+    """把服务的 OS 账号折算成沙箱账号并种进本进程(单用户部署用)。
+
+    多用户部署里服务账号(sigmaflow)自己**没有**沙箱账号(启动器明确拒绝把服务账号
+    当目标), 所以调用方要先确认部署形态; 这里只负责"算、种、返回"。
+    """
+    name = ""
+    try:
+        import pwd
+
+        name = pwd.getpwuid(os.getuid()).pw_name
+    except Exception:  # noqa: BLE001 —— 查不到就退回环境变量
+        name = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
+    account = sandbox_account(name)
+    if account:
+        set_sandbox_user(account)
+    return account
+
+
 def sandbox_argv(
     command: str,
     *,
@@ -177,6 +242,10 @@ def sandbox_argv(
     ``workdir`` 是用户可写的唯一目录(会话工作目录)。``ro_roots`` 不给时按
     :func:`_ro_roots` 取。``user`` 可以是登录名也可以是沙箱账号 —— 这里统一
     折算成 ``<名>-sf``(启动器只认这个形态)。
+
+    **算不出账号时退回原生 ``bash -c``**(并记一条告警): 启动器在参数解析阶段就
+    要求 ``--user``, 拼一条 ``--user-dir … -- <命令>`` 的残缺 argv 只会让每条命令
+    以 ``sf-sandbox: --user required`` 失败, 把"取不到账号"变成"整个 bash 通道不可用"。
     """
     if not enabled():
         return ["bash", "-c", command]
@@ -184,12 +253,14 @@ def sandbox_argv(
     if not base or not os.path.isdir(base):
         return ["bash", "-c", command]
     roots = list(ro_roots) if ro_roots is not None else _ro_roots()
-    account = sandbox_account(user or sandbox_user())
+    account = sandbox_account(user or current_account())
+    if not account:
+        _note_missing_account(command)
+        return ["bash", "-c", command]
     argv: List[str] = []
     sudo = shutil.which("sudo") or "/usr/bin/sudo"
     argv += [sudo, "-n", helper_path()]
-    if account:
-        argv += ["--user", account]
+    argv += ["--user", account]
     argv += ["--user-dir", base]
     lib, venv = lib_dir(), venv_dir()
     if lib:

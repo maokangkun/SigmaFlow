@@ -12,6 +12,7 @@ import difflib
 import arxiv
 import requests
 import threading
+import contextvars
 import subprocess
 import shutil
 from rich import print
@@ -171,13 +172,19 @@ def _sandboxed() -> bool:
 
 
 def _sandbox_argv(command: str, workdir: str) -> list:
-    """把命令包成沙箱启动命令; 没有沙箱时返回原生 argv。"""
-    try:
-        from ..server.science_sandbox import sandbox_argv, sandbox_user
+    """把命令包成沙箱启动命令; 没有沙箱时返回原生 argv。
 
-        who = sandbox_user() or None
+    账号取 :func:`science_sandbox.current_account`: 先看 contextvar(请求级绑定),
+    再回落到最近一次绑定 —— 后台任务线程、超时包装线程都不继承 contextvar, 只看
+    contextvar 的话它们算不出 ``--user``, 命令会被启动器在参数解析阶段拒绝。
+    """
+    try:
+        from ..server.science_sandbox import current_account, sandbox_argv
+
         if enabled_or_false():
-            return sandbox_argv(command, workdir=workdir, user=who)
+            return sandbox_argv(
+                command, workdir=workdir, user=current_account() or None
+            )
     except Exception:  # noqa: BLE001
         pass
     return _shell_argv(command)
@@ -1498,9 +1505,12 @@ class BackgroundManager:
             "command": command,
             "proc": None,
         }
+        # 线程不继承 ContextVar: 不带上下文过去, 后台命令就取不到请求级的沙箱账号,
+        # 也读不到会话里设置的 run/项目上下文(与 chat 线程同一处理)。
+        ctx = contextvars.copy_context()
         thread = threading.Thread(
-            target=self._execute,
-            args=(task_id, command, get_session_workdir()),
+            target=ctx.run,
+            args=(self._execute, task_id, command, get_session_workdir()),
             daemon=True,
         )
         thread.start()
@@ -1517,9 +1527,10 @@ class BackgroundManager:
             "command": command,
             "proc": proc,
         }
+        ctx = contextvars.copy_context()
         thread = threading.Thread(
-            target=self._adopt_execute,
-            args=(task_id,),
+            target=ctx.run,
+            args=(self._adopt_execute, task_id),
             daemon=True,
         )
         thread.start()

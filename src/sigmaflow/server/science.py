@@ -1684,6 +1684,12 @@ class ScienceAPI:
             # 但那是**用到才报**。启动时先探一次, 让运维在 systemctl status/日志里
             # 立刻看到"谁读不了、要 chown 给谁", 而不是等用户报登录不进。
             _warn_if_session_secret_unusable()
+            # 沙箱自检: 启动器在参数解析阶段就要求 --user, 而账号是"每请求"绑定的。
+            # 后台任务/线程池不继承 contextvar, 一旦取不到账号, 拼出的 argv 会被
+            # 启动器拒掉(实测: 连 `true` 都返回 `sf-sandbox: --user required`)。
+            # 这里先把"没请求上下文时用哪个账号"种进进程, 再探一次真实链路。
+            _prime_sandbox_account()
+            _probe_sandbox_chain()
 
         @router.on_event("shutdown")
         async def shutdown_event():
@@ -8457,6 +8463,72 @@ def _warn_if_session_secret_unusable() -> None:
             )
     except Exception:  # noqa: BLE001 —— 自检永不阻断启动
         pass
+
+
+def _prime_sandbox_account() -> None:
+    """启动时把"没有请求上下文"时的沙箱账号种进进程(失败只告警)。
+
+    多用户部署下服务账号(sigmaflow)自己没有沙箱账号 —— 启动器明确拒绝把服务账号
+    当目标, 所以这里只种**单用户**部署的那一份。多用户下每个请求都会
+    :func:`_bind_sandbox_user`, 记录随之更新; 进程级兜底留给后台任务线程。
+    """
+    try:
+        from .science_sandbox import enabled, install_for_os_user
+
+        if not enabled() or _multi_user():
+            return
+        install_for_os_user()
+    except Exception:  # noqa: BLE001 —— 自检永不阻断启动
+        pass
+
+
+def _probe_sandbox_chain() -> None:
+    """启动自检: 用一个最简命令探一次真实链路, 不通就把原因写进日志。
+
+    这一步能在启动时抓到"helper 不认调用方 / sudoers 没生效 / 沙箱账号没建"这类
+    部署问题 —— 否则它们只会在用户第一条 bash 命令里以 ``sf-sandbox: ...`` 出现。
+    只读探针: 跑 ``true``, 不碰任何用户数据。
+    """
+    try:
+        import getpass as _getpass
+        import subprocess as _subprocess
+        import tempfile as _tempfile
+
+        from .science_sandbox import enabled, sandbox_argv, sandbox_user
+
+        if not enabled():
+            return
+        who = sandbox_user()
+        if not who:
+            # 多用户部署的账号是"每请求"绑定的, 启动阶段没有请求上下文可借 ——
+            # 首条命令自带请求绑定, 这里不探(探了也只能验出"未绑定"这一种形态)。
+            print(
+                "[sandbox] 多用户部署: 沙箱账号按请求绑定, 启动自检跳过"
+                "(每个请求的执行链路自带账号)",
+                flush=True,
+            )
+            return
+        with _tempfile.TemporaryDirectory(prefix="sf-sandbox-probe-") as probe_dir:
+            # 临时目录属主是服务账号, 沙箱账号写不进去 —— 启动器会以"工作目录不可写"
+            # 拒绝(rc=67)。探针只关心 --user/sudoers 这条链, 所以显式放开写权限,
+            # 免得把一次正常的权限判定报成故障。
+            try:
+                os.chmod(probe_dir, 0o2777)
+            except OSError:
+                pass
+            argv = sandbox_argv("true", workdir=probe_dir)
+            proc = _subprocess.run(argv, capture_output=True, text=True, timeout=30)
+        if proc.returncode == 0:
+            print(f"[sandbox] 自检通过 (user={who or '(未绑定)'})", flush=True)
+            return
+        detail = ((proc.stderr or "") + (proc.stdout or "")).strip()[:300]
+        print(
+            "[sandbox] 严重: 沙箱链路自检失败 (rc=%s, user=%s, 运行身份 %s): %s"
+            % (proc.returncode, who or "(未绑定)", _getpass.getuser(), detail),
+            flush=True,
+        )
+    except Exception as err:  # noqa: BLE001 —— 自检永不阻断启动
+        print(f"[sandbox] 自检未能完成: {err}", flush=True)
 
 
 def _redact_system_stats(data: Dict[str, Any]) -> Dict[str, Any]:
