@@ -789,8 +789,16 @@ class _PtySession:
                 pass
 
 
-def _pty_key_of(project_id: str) -> str:
-    return f"pty:{(project_id or '').strip()[:64]}"
+def _pty_key_of(project_id: str, user: str = "") -> str:
+    """PTY 会话的登记键: ``pty:<user>:<project_id>``。
+
+    键必须带用户。项目 id 在不同用户之间会重合(每个新账号都有同一批内置
+    演示项目; 新建项目时 id 也可由客户端指定), 而会话表是服务级的 ——
+    只按 project_id 建键时, 用户 B 凭同一个 id 就能往用户 A 正开着的终端里
+    写命令/改尺寸/杀掉它(实测可复现, 终端以服务账号运行, 等于跨用户执行)。
+    单用户模式没有租户边界, ``user`` 为空, 行为与从前一致。
+    """
+    return f"pty:{str(user or '')}:{(project_id or '').strip()[:64]}"
 
 
 def _fs_exec_payload(project, cmd: str, cwd: str) -> dict:

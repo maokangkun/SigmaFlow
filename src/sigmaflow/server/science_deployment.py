@@ -403,16 +403,36 @@ def _safe_segment(name: str, limit: int = 64, keep_dots: bool = False) -> str:
     return clean[:limit]
 
 
+# 账号名的既定形态(本地注册与 SSO 派生都落在这一组字符里, 见 science.py 注册接口)
+_ACCOUNT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{2,31}")
+
+
+def _user_segment(user: str) -> str:
+    """登录名 -> 个人目录下的一段: 合法账号名原样使用, 其余形态才走 _safe_segment 兜底.
+
+    _safe_segment 把连续下划线压成一个并去掉尾部下划线: alice 与 alice_、
+    foo_bar 与 foo__bar 都是合法且不同的账号, 却会被压成同一段目录 —— 两个用户
+    共用一个项目目录, 文件浏览/终端/项目都在同一处。账号名本身不含分隔符与点,
+    原样当目录段不会越出 publicHome。
+    """
+    text = str(user or "").strip()
+    if _ACCOUNT_NAME.fullmatch(text):
+        return text
+    return _safe_segment(text, 64) or "user"
+
+
 def resolve_user_dir(public_home: str, user: str) -> str:
     """<publicHome>/<user> 的真实路径(无则按需创建)。
 
     只做一级: 用户名字段来自登录名, 仍做一次安全化, 防止越界到 publicHome 之外。
     """
-    seg = _safe_segment(user, 64) or "user"
-    path = os.path.realpath(os.path.join(public_home, seg))
+    seg = _user_segment(user)
     root = os.path.realpath(public_home)
-    if path != root and not path.startswith(root + os.sep):
-        path = os.path.join(root, seg)
+    candidate = os.path.join(root, seg)
+    path = os.path.realpath(candidate)
+    if path == root or not path.startswith(root + os.sep):
+        # <publicHome>/<seg> 若是越出 root 的符号链接, 不能直接返回它(会落到外部目录)
+        raise ValueError("User directory escapes publicHome")
     try:
         os.makedirs(path, exist_ok=True)
     except OSError:

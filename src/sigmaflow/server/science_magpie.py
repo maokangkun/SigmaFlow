@@ -12,10 +12,13 @@ magpie("one place to pick every agent's model")在本机以 web 模式常驻时�
 SIGMAFLOW_MAGPIE_AUTO=0 可在服务端整体关闭自动导入。
 """
 
+import ipaddress
 import json
 import os
+import re
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 from typing import Optional
@@ -40,11 +43,73 @@ def auto_enabled_by_env() -> bool:
     )
 
 
+_MAX_JSON_BYTES = 4 * 1024 * 1024
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {"metadata.google.internal", "metadata.goog", "metadata", "instance-data"}
+)
+_BLOCKED_METADATA_IPS = frozenset({"100.100.100.200", "fd00:ec2::254"})
+
+
+def _is_loopback_host(host: str) -> bool:
+    h = (host or "").strip().lower().rstrip(".")
+    if h == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(h.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback
+
+
+def _is_blocked_host(host: str) -> bool:
+    h = (host or "").strip().lower().rstrip(".")
+    if not h or h in _BLOCKED_METADATA_HOSTS or h.endswith(".metadata.google.internal"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_link_local or ip.is_unspecified or str(ip) in _BLOCKED_METADATA_IPS
+
+
+def normalize_addr(raw: str, *, local_only: bool = False) -> str:
+    """网关基址归一(http://host:port, 无尾斜杠); 非法或越界地址返回空串。
+
+    * 只接受 http(s), 杜绝 urllib 对 file:///ftp:// 等 scheme 的分发;
+    * 拒绝云元数据 / 链路本地地址(169.254/16, fe80::/10 等);
+    * gateway.json 来自本机磁盘(local_only=True), 仅接受回环地址(127.0.0.1/localhost/::1),
+      防止被改写为远端或元数据地址; 显式环境变量 SIGMAFLOW_MAGPIE_URL 允许远端网关。
+    """
+    text = str(raw or "").strip()
+    if not text or any(ch.isspace() or ord(ch) < 32 for ch in text):
+        return ""
+    if "://" not in text:
+        if not re.fullmatch(r"[A-Za-z0-9.\-\[\]:]+", text):
+            return ""
+        text = "http://" + text
+    parsed = urllib.parse.urlsplit(text)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return ""
+    try:
+        _ = parsed.port
+    except ValueError:
+        return ""
+    if _is_blocked_host(parsed.hostname):
+        return ""
+    if local_only and not _is_loopback_host(parsed.hostname):
+        return ""
+    return text.rstrip("/")
+
+
 def gateway_addr() -> str:
     """网关基址(http://host:port, 无尾斜杠); 找不到返回空串。"""
-    explicit = os.environ.get(URL_ENV, "").strip()
+    explicit = normalize_addr(os.environ.get(URL_ENV, ""), local_only=False)
     if explicit:
-        return (explicit if "://" in explicit else "http://" + explicit).rstrip("/")
+        return explicit
     cfg_dir = os.environ.get("MAGPIE_HOME") or os.path.join(
         os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "magpie"
     )
@@ -54,15 +119,22 @@ def gateway_addr() -> str:
     except Exception:
         return ""
     addr = str((data or {}).get("addr") or "").strip() if isinstance(data, dict) else ""
-    if not addr:
-        return ""
-    return (addr if "://" in addr else "http://" + addr).rstrip("/")
+    return normalize_addr(addr, local_only=True)
 
 
 def _get_json(url: str, timeout: float = 3.0):
     req = urllib.request.Request(url, headers={"User-Agent": "SigmaFlow-Science"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", "replace"))
+        final_url = getattr(resp, "url", None)
+        if isinstance(final_url, str) and final_url and not normalize_addr(final_url):
+            raise ValueError("gateway redirected to disallowed address")
+        try:
+            raw = resp.read(_MAX_JSON_BYTES + 1)
+        except TypeError:
+            raw = resp.read()
+        if len(raw) > _MAX_JSON_BYTES:
+            raise ValueError("gateway response too large")
+        return json.loads(raw.decode("utf-8", "replace"))
 
 
 def _positive_int(value) -> Optional[int]:

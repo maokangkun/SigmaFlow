@@ -357,3 +357,37 @@ def test_home_cards_data_ids_link_to_data_sets(tmp_path, monkeypatch):
     # public() 里两边是同一份编号
     pub = d.public()
     assert pub["homeCards"][0]["dataIds"] == [r["id"] for r in pub["dataSets"]]
+
+
+def test_resolve_user_dir_keeps_distinct_account_names_apart(tmp_path):
+    """合法账号名原样当目录段: alice 与 alice_、foo_bar 与 foo__bar 是不同的账号。
+
+    _safe_segment 会把连续下划线压成一个并去掉尾部下划线, 这些账号此前被压成
+    同一段目录 —— 两个用户共用一个项目目录(文件浏览/终端/项目都在同一处)。
+    """
+    root = tmp_path / "home"
+    root.mkdir()
+    d1 = dep.resolve_user_dir(str(root), "alice")
+    d2 = dep.resolve_user_dir(str(root), "alice_")
+    assert d1 != d2 and d2.endswith("/alice_")
+    d3 = dep.resolve_user_dir(str(root), "foo_bar")
+    d4 = dep.resolve_user_dir(str(root), "foo__bar")
+    assert d3 != d4 and d4.endswith("/foo__bar")
+    # 非账号名形态仍走安全化(分隔符/点/空白压掉), 不越出 root
+    for bad in ("../etc", "a/b", "..", "", ".hidden", "a b", "a" * 200):
+        got = dep.resolve_user_dir(str(root), bad)
+        assert got.startswith(str(root.resolve()) + "/"), bad
+        assert ".." not in got.split("/")
+
+
+def test_resolve_user_dir_rejects_escaping_symlink(tmp_path):
+    """<publicHome>/<user> 是指向外部目录的符号链接时拒绝放行。"""
+    import pytest
+
+    root = tmp_path / "home"
+    outside = tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    (root / "alice").symlink_to(outside)
+    with pytest.raises(ValueError):
+        dep.resolve_user_dir(str(root), "alice")

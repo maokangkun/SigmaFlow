@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import threading
 import time
+import uuid
 from typing import Any, Dict, List, Optional
 
 RETENTION_DAYS = 30
@@ -50,6 +52,29 @@ def _day(ts: Optional[float] = None) -> str:
     )
 
 
+_IP_CHARS = re.compile(r"[^0-9A-Fa-f:.]")
+
+
+def _trusted_peer(peer: str) -> bool:
+    """反代可信对端: 回环或 RFC1918 私网(10/8、172.16/12、192.168/16).
+
+    原先按 "172.2"/"172.3" 前缀匹配私网段, 把公网的 172.20-172.63 也算了进去 ——
+    这些地址的直连客户端伪造 X-Forwarded-For 就能改写访问统计里的来源 IP。
+    IPv4 映射地址(::ffff:a.b.c.d)按内嵌的 IPv4 判定。
+    """
+    if peer.startswith("::ffff:") and "." in peer:
+        peer = peer[7:]
+    if peer in ("127.0.0.1", "::1", "localhost"):
+        return True
+    if peer.startswith(("10.", "192.168.")):
+        return True
+    if peer.startswith("172."):
+        parts = peer.split(".")
+        if len(parts) == 4 and parts[1].isdigit():
+            return 16 <= int(parts[1]) <= 31
+    return False
+
+
 def client_ip(request) -> str:
     """客户端地址: 直连对端, 或反代场景下 XFF 的第一跳。"""
     peer = ""
@@ -63,25 +88,12 @@ def client_ip(request) -> str:
         xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
     except Exception:
         xff = ""
-    trust = bool(xff) and (
-        peer in ("127.0.0.1", "::1", "localhost")
-        or peer.startswith(
-            (
-                "10.",
-                "192.168.",
-                "172.16.",
-                "172.17.",
-                "172.18.",
-                "172.19.",
-                "172.2",
-                "172.3",
-            )
-        )
-    )
-    ip = (xff if trust else peer) or "-"
+    ip = (xff if (xff and _trusted_peer(peer)) else peer) or "-"
     if ip.startswith("::ffff:"):
         ip = ip[7:]
-    return ip[:64]
+    # 只留 IP 字符集: XFF 的值是对端给的字符串, 原样落盘会在管理页的 IP 列表里回显
+    ip = _IP_CHARS.sub("", ip)[:64]
+    return ip or "-"
 
 
 def _geo_dir() -> str:
@@ -312,14 +324,19 @@ class AccessLog:
             if on_disk:
                 self._merge_days(on_disk)
             payload = {"v": 1, "updated": int(now * 1000), "days": self._days}
-        # tmp 名带 pid: 多 worker 共用 access.json.tmp 会让两路写互相截断
-        tmp = f"{self._path()}.{os.getpid()}.tmp"
+            raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        # 序列化在锁内完成避免并发 record() 改写 _days; 临时文件名带 pid+随机串防同进程多线程互踩
+        tmp = f"{self._path()}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
         try:
             os.makedirs(os.path.dirname(tmp), exist_ok=True)
             with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh, ensure_ascii=False, separators=(",", ":"))
+                fh.write(raw)
             os.replace(tmp, self._path())
         except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
             pass  # 统计失败不影响请求
 
     # ---- 多进程合并
@@ -605,12 +622,13 @@ def audit_path() -> str:
 
 def audit(event: str, actor: str = "", target: str = "", detail: str = "") -> None:
     """记一条管理操作. 只追加, 超过上限时截半保留最新."""
+    # target 含 URL 路径参数(如 project_id), actor/target/event 都按字段截断再落盘
     record = {
         "at": int(time.time() * 1000),
-        "event": event,
-        "actor": actor,
-        "target": target,
-        "detail": detail[:500],
+        "event": str(event or "")[:64],
+        "actor": str(actor or "")[:64],
+        "target": str(target or "")[:200],
+        "detail": str(detail or "")[:500],
     }
     path = audit_path()
     try:
@@ -622,7 +640,7 @@ def audit(event: str, actor: str = "", target: str = "", detail: str = "") -> No
             if os.path.getsize(path) > 512 * 1024:
                 with open(path, encoding="utf-8") as fh:
                     lines = fh.readlines()[-AUDIT_MAX_LINES // 2 :]
-                tmp = path + ".tmp"
+                tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
                 with open(tmp, "w", encoding="utf-8") as fh:
                     fh.writelines(lines)
                 os.replace(tmp, path)

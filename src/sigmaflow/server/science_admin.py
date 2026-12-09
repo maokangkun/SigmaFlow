@@ -2,10 +2,13 @@
 
 全部为落盘配置的读写与应用逻辑, 由 science.py 路由层调用。"""
 
+import ipaddress
 import json
 import os
 import logging
 import threading
+import urllib.parse
+import uuid
 
 from typing import Any, Dict, Optional
 
@@ -14,13 +17,109 @@ from fastapi import (
 )
 
 from .science_common import (
+    _CURRENT_USER,
     _current_user,
+    _multi_user,
     _science_data_root,
 )
 
 from .science_auth import (
+    _internal_token,
     _user_science_root,
 )
+
+
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata",
+        "instance-data",
+    }
+)
+_BLOCKED_METADATA_IPS = frozenset({"100.100.100.200", "fd00:ec2::254"})
+
+
+def _url_origin(url: str) -> tuple:
+    """规范化的 (scheme, host, port) 三元组; 解析失败返回空三元组。"""
+    try:
+        parsed = urllib.parse.urlsplit(str(url or "").strip())
+    except Exception:
+        return ("", "", 0)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
+    try:
+        port = parsed.port
+    except ValueError:
+        return ("", "", 0)
+    if port is None:
+        port = 443 if scheme == "https" else (80 if scheme == "http" else 0)
+    return (scheme, host, port)
+
+
+def _is_metadata_host(host: str) -> bool:
+    """判定主机名/字面量 IP 是否指向云元数据端点或链路本地地址(169.254/16, fe80::/10 等).
+
+    保留 127.0.0.1 / localhost 与 RFC1918 私网(本机 Ollama / vLLM / magpie / patenv
+    都走这些地址), 只拦绝不应作为 LLM/MCP 服务商的链路本地与云元数据目标。
+    """
+    h = (host or "").strip().lower().rstrip(".")
+    if not h:
+        return True
+    if h in _BLOCKED_METADATA_HOSTS or h.endswith(".metadata.google.internal"):
+        return True
+    raw_ip = h.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_link_local or ip.is_unspecified or str(ip) in _BLOCKED_METADATA_IPS
+
+
+def _check_outbound_url(
+    url: str, *, label: str = "地址", allow_fragment: bool = True
+) -> str:
+    """校验服务端将主动发起 HTTP 请求的目标地址: 仅允许 http(s), 拒绝云元数据/链路本地。"""
+    text = str(url or "").strip()
+    if not text or any(ch.isspace() or ord(ch) < 32 for ch in text):
+        raise HTTPException(status_code=400, detail=f"{label}格式不合法")
+    parsed = urllib.parse.urlsplit(text)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise HTTPException(status_code=400, detail=f"{label}需要以 http(s):// 开头")
+    try:
+        _ = parsed.port
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"{label}端口不合法")
+    if not allow_fragment and parsed.fragment:
+        raise HTTPException(status_code=400, detail=f"{label}不能包含 # 片段")
+    if _is_metadata_host(parsed.hostname):
+        raise HTTPException(
+            status_code=400, detail=f"{label}不允许指向元数据或链路本地地址"
+        )
+    return text
+
+
+def _atomic_write_json(path: str, payload: Any) -> None:
+    """落盘配置的原子写: 写临时文件再 os.replace, 磁盘上任意时刻只有完整旧文件或完整新文件.
+
+    临时文件名带 pid 与随机串: 只带 pid 时同进程两路并发写(两个请求同时保存同一
+    设置)会共用一个 tmp, 后开的 open("w") 把前一路截断, 各自 replace 后落盘的
+    可能是半截 JSON —— 读取侧按损坏处理, 设置整体回落默认。失败时清掉 tmp 残骸.
+    """
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _agent_tools_module():
@@ -102,12 +201,22 @@ def _anysearch_key() -> str:
 
 def _apply_sciverse_key() -> None:
     """Push the effective key into the sciverse client module;
-    SciverseAPI reads the module global at request time, so cached clients pick it up."""
+    SciverseAPI reads the module global at request time, so cached clients pick it up.
+
+    多用户模式下 sciverse_api.Sciverse_API_KEY 是整进程共享的模块全局变量:
+    把甲保存在个人 tokens.json 里的密钥写进去会让乙的请求带上甲的密钥(或被乙清空)。
+    多用户下只同步服务端环境变量基线, 个人密钥不跨租户泄露。
+    """
     try:
         from sigmaflow.agent import sciverse_api
 
         if hasattr(sciverse_api, "Sciverse_API_KEY"):
-            sciverse_api.Sciverse_API_KEY = _sciverse_key()
+            if _multi_user():
+                sciverse_api.Sciverse_API_KEY = os.getenv(
+                    "Sciverse_API_KEY", ""
+                ).strip()
+            else:
+                sciverse_api.Sciverse_API_KEY = _sciverse_key()
     except Exception:
         pass
 
@@ -125,12 +234,21 @@ def _load_tool_overrides() -> Dict[str, dict]:
 
 
 def _save_tool_overrides(overrides: Dict[str, dict]) -> None:
-    path = _tool_config_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump({"overrides": overrides}, fh, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    _atomic_write_json(_tool_config_path(), {"overrides": overrides})
+
+
+def _mask_key(key: str) -> str:
+    """密钥回显: 不足 12 位的一律只给星号, 否则首尾各 4 位.
+
+    原先 <= 8 位整串原样返回、9-11 位首尾各 4 位等于露出大半 —— 短密钥(网关自签
+    token 常见)在列表接口里就是明文, 与"secrets only appear masked"的契约不符。
+    """
+    text = str(key or "")
+    if not text:
+        return ""
+    if len(text) < 12:
+        return "****"
+    return f"{text[:4]}****{text[-4:]}"
 
 
 def _token_listing() -> list:
@@ -157,13 +275,7 @@ def _token_listing() -> list:
             "configured": bool(effective),
             "saved": bool(saved),
             "fromEnv": not saved and bool(env),
-            "keyHint": (
-                effective
-                if len(effective) <= 8
-                else f"{effective[:4]}****{effective[-4:]}"
-            )
-            if effective
-            else "",
+            "keyHint": _mask_key(effective) if effective else "",
         }
 
     try:
@@ -188,7 +300,6 @@ def _apply_token_updates(updates: dict) -> None:
     dependent enablement: sciverse tools in tools.json and the anysearch MCP
     server (joins/leaves the active set through its token template)."""
     path = _tokens_config_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
@@ -208,10 +319,7 @@ def _apply_token_updates(updates: dict) -> None:
             tokens[key] = text
         else:
             tokens.pop(key, None)
-    tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump({"tokens": tokens}, fh, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    _atomic_write_json(path, {"tokens": tokens})
     _apply_sciverse_key()
     # 同步 Sciverse 工具: 无密钥 → 覆盖里显式 enabled=False; 有密钥 → 移除 enabled 覆盖恢复默认开启
     overrides = _load_tool_overrides()
@@ -234,8 +342,10 @@ def _apply_token_updates(updates: dict) -> None:
             changed = True
     if changed:
         _save_tool_overrides(overrides)
-    # anysearch 密钥变化后重建 MCP 客户端: 模板解析后的 header 生效, 服务随密钥有无进入/退出活动集
-    if "anysearch" in (updates or {}):
+    # anysearch 密钥变化后重建 MCP 客户端: 仅单用户模式同步全局客户端;
+    # 多用户模式下 MCPClient 与 os.environ["MCP_ENDPOINT"] 是进程级共享的, 不能把
+    # 单个用户的个人密钥推给全体用户或写入进程环境。
+    if "anysearch" in (updates or {}) and not _multi_user():
         try:
             _rebuild_agent_mcp()
         except Exception:
@@ -274,7 +384,9 @@ def _effective_agent_tools() -> list:
                 continue
             entry = dict(t)
             display = str(override.get("name") or "").strip()
-            if display and display != t["name"]:
+            # 别名只在不与任何原始工具名重合时注册: handlers 是进程级共享表, 覆盖
+            # 原始名称等于让所有人的该工具静默换成另一个处理器(清理循环也不会回滚它)
+            if display and display != t["name"] and display not in original:
                 entry["name"] = display
                 handlers[display] = handlers.get(t["name"])
                 _TOOL_ALIASES[display] = t["name"]
@@ -352,6 +464,12 @@ def _build_tool_overrides(items: list, known: Dict[str, dict]) -> Dict[str, dict
             display = tool_id
         if display in seen:
             raise HTTPException(status_code=400, detail=f"工具名称重复: {display}")
+        if display != tool_id and display in known:
+            # 别名落在别的工具的原始名称上: TOOL_HANDLERS 是进程级共享表, 注册别名
+            # 会覆盖那个工具的处理器, 所有用户的会话里它都执行到另一个处理器。
+            raise HTTPException(
+                status_code=400, detail=f"工具名称与其他工具的原始名称冲突: {display}"
+            )
         seen[display] = tool_id
         description = str(item.get("description") or "").strip()[:2000]
         entry: Dict[str, Any] = {}
@@ -468,12 +586,7 @@ def _load_skill_overrides() -> Dict[str, dict]:
 
 
 def _save_skill_overrides(overrides: Dict[str, dict]) -> None:
-    path = _skill_config_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump({"overrides": overrides}, fh, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    _atomic_write_json(_skill_config_path(), {"overrides": overrides})
 
 
 def _parse_skill_frontmatter(text: str) -> tuple:
@@ -544,39 +657,99 @@ def _builtin_skill_ids() -> set:
 
 class _ScienceSkillView:
     """Override-aware replacement for tools.skill_loader (same duck-type interface);
-    get_descriptions feeds the system prompt, get_content serves load_skill calls."""
+    get_descriptions feeds the system prompt, get_content serves load_skill calls.
+
+    多用户模式下不同用户的技能目录与开关不同: 视图按用户分片缓存, 读取时按当前
+    请求用户取对应分片。此前整进程只有一份"最后重建者"的视图 —— 甲保存技能后,
+    乙的 system prompt 预览与 load_skill 读到的是甲的技能清单与正文。
+    没有请求上下文的线程(并行工具池没有 ContextVar)回落到最后一次重建的分片,
+    与改造前行为一致; 有上下文的线程永远拿到自己的分片。
+    """
+
+    _MAX_VIEWS = 256
 
     def __init__(self):
-        self.skills_dir = _skills_data_dir()
-        self.user = _current_user()
-        self.skills = {}
+        self._lock = threading.RLock()
+        self._views: Dict[str, dict] = {}
+        self._last_user = ""
         self.rebuild()
 
-    def rebuild(self, user: str = None):
-        # 多用户模式下不同用户的技能目录与开关不同, 按 current user 切换缓存;
-        # 显式传 user 时以它为准 —— create_skill 在并行池线程落盘后刷新视图,
-        # 那里没有 ContextVar, 默认的 _current_user() 会回落 OS 用户写坏当前用户视图
-        self.user = user if user else _current_user()
-        if user:
-            from .science_auth import _user_data_dir as _udd
+    @staticmethod
+    def _request_user() -> str:
+        # 只认显式设置过的请求用户: 未设置时为空串, 不去猜 OS 用户(那是回落分片的事)
+        return _CURRENT_USER.get(None) or ""
 
-            self.skills_dir = os.path.join(_udd(user), "skills")
-        else:
-            self.skills_dir = _user_science_root() + "/skills"
-        overrides = _load_skill_overrides()
-        skills = {}
-        for skill in _discover_skills():
-            override = overrides.get(skill["id"]) or {}
-            if override.get("enabled") is False:
-                continue
-            meta = dict(skill["meta"])
-            name = str(override.get("name") or "").strip() or skill["id"]
-            meta["name"] = name
-            description = str(override.get("description") or "").strip()
-            if description:
-                meta["description"] = description
-            skills[name] = {"meta": meta, "body": skill["body"], "path": skill["path"]}
-        self.skills = skills
+    def _build(self, user: str) -> dict:
+        # 显式传 user 时临时切换上下文: _discover_skills/_load_skill_overrides 都按
+        # _user_science_root() 取目录, 否则 create_skill 在并行池线程刷新时会把
+        # OS 用户的目录与开关混进该用户的视图
+        token = _CURRENT_USER.set(user) if user else None
+        try:
+            if user:
+                from .science_auth import _user_data_dir as _udd
+
+                skills_dir = os.path.join(_udd(user), "skills")
+            else:
+                skills_dir = _user_science_root() + "/skills"
+            overrides = _load_skill_overrides()
+            skills = {}
+            for skill in _discover_skills():
+                override = overrides.get(skill["id"]) or {}
+                if override.get("enabled") is False:
+                    continue
+                meta = dict(skill["meta"])
+                name = str(override.get("name") or "").strip() or skill["id"]
+                meta["name"] = name
+                description = str(override.get("description") or "").strip()
+                if description:
+                    meta["description"] = description
+                skills[name] = {
+                    "meta": meta,
+                    "body": skill["body"],
+                    "path": skill["path"],
+                }
+            return {"user": user, "skills_dir": skills_dir, "skills": skills}
+        finally:
+            if token is not None:
+                _CURRENT_USER.reset(token)
+
+    def rebuild(self, user: str = None):
+        # 显式传 user 时以它为准 —— create_skill 在并行池线程落盘后刷新视图,
+        # 那里没有 ContextVar; 否则按当前请求用户重建
+        key = user or self._request_user()
+        entry = self._build(key)
+        with self._lock:
+            self._views.pop(key, None)
+            self._views[key] = entry
+            while len(self._views) > self._MAX_VIEWS:
+                self._views.pop(next(iter(self._views)))
+            self._last_user = key
+        return entry
+
+    def _entry(self) -> dict:
+        key = self._request_user()
+        if key:
+            with self._lock:
+                hit = self._views.get(key)
+            return hit if hit is not None else self.rebuild(key)
+        with self._lock:
+            return self._views.get(self._last_user) or {
+                "user": "",
+                "skills_dir": _skills_data_dir(),
+                "skills": {},
+            }
+
+    @property
+    def user(self) -> str:
+        return self._entry()["user"]
+
+    @property
+    def skills_dir(self) -> str:
+        return self._entry()["skills_dir"]
+
+    @property
+    def skills(self) -> dict:
+        return self._entry()["skills"]
 
     def get_descriptions(self) -> str:
         # 构造走 agent.tools 的单点函数(与 SkillLoader 同措辞); 多用户模式下
@@ -631,8 +804,9 @@ def _default_system_prompts() -> tuple:
         _SKILL_BLOCK_BASE = {"system": "", "sub": ""}
     # core-skills 停用(对当前用户)时技能清单段不进 system; 工具面同步剔除
     from .mods import MODS
-    from .science import _current_user
 
+    # _current_user 用模块顶部那条导入(与 science._current_user 是同一个函数);
+    # 这里原先局部再导一次, 把顶部那条变成了未使用导入。
     if MODS.effective_enabled("core-skills", _current_user()):
         listing = _agent_tools_module().skill_loader.get_descriptions()
     else:
@@ -803,7 +977,6 @@ def _load_mcp_servers() -> Dict[str, dict]:
 
 def _save_mcp_servers(servers: Dict[str, dict], removed: Optional[list] = None) -> None:
     path = _mcp_config_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
     if removed is None:
         # 未显式传入时保留文件中已有的移除记录, 避免内置服务器被回填复活
         try:
@@ -815,10 +988,7 @@ def _save_mcp_servers(servers: Dict[str, dict], removed: Optional[list] = None) 
     payload: Dict[str, Any] = {"servers": servers}
     if removed:
         payload["removedBuiltins"] = sorted(str(x) for x in removed)
-    tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    _atomic_write_json(path, payload)
 
 
 def _removed_builtins() -> set:
@@ -852,11 +1022,18 @@ def _active_mcp_servers() -> Dict[str, dict]:
     ${ANYSEARCH_API_KEY} placeholders in headers are replaced with the saved token,
     and gated servers whose token is missing are dropped entirely."""
     servers = _load_mcp_servers()
+    # 多用户模式下 MCP_CONF / os.environ["MCP_ENDPOINT"] 为整进程共享: 只读服务端
+    # 环境变量中的 ANYSEARCH_API_KEY, 绝不把某个用户 tokens.json 里的个人密钥写进全局配置
+    anysearch_key = (
+        os.getenv("ANYSEARCH_API_KEY", "").strip()
+        if _multi_user()
+        else _anysearch_key()
+    )
     active = {}
     for name, cfg in servers.items():
         if cfg.get("enabled") is False or not str(cfg.get("url") or "").strip():
             continue
-        if name == "anysearch" and not _anysearch_key():
+        if name == "anysearch" and not anysearch_key:
             continue  # 未配置 Anysearch API key 时该服务器等同禁用
         entry = {}
         for k, v in cfg.items():
@@ -864,7 +1041,7 @@ def _active_mcp_servers() -> Dict[str, dict]:
                 entry[k] = v
         headers = entry.get("headers")
         if isinstance(headers, dict):
-            key = _anysearch_key()
+            key = anysearch_key
             resolved = {}
             for hk, hv in headers.items():
                 if isinstance(hv, str) and "${ANYSEARCH_API_KEY}" in hv:
@@ -872,12 +1049,42 @@ def _active_mcp_servers() -> Dict[str, dict]:
                         continue  # 双保险: 无 key 时不发送哨兵头
                     hv = hv.replace("${ANYSEARCH_API_KEY}", key)
                 resolved[hk] = hv
-            if resolved:
-                entry["headers"] = resolved
-            else:
-                entry.pop("headers", None)
+            entry["headers"] = resolved
+        else:
+            entry["headers"] = {}
+        # 指向本服务自己的入口(虚拟环境桥)不带会话: 这些入口要求有效会话或
+        # 内部令牌, 所以把令牌随配置发给进程内客户端。只给回环 + 本服务监听
+        # 端口的地址加 —— 绝不能把内部令牌发给第三方服务器。
+        if _is_self_mcp_url(entry.get("url")):
+            entry["headers"]["X-SigmaFlow-Internal"] = _internal_token()
+        if not entry["headers"]:
+            entry.pop("headers", None)
         active[name] = entry
     return active
+
+
+def _is_self_mcp_url(url: Any) -> bool:
+    """URL 是否指向本服务自己的回环入口(http://127.0.0.1:<本服务端口>/...)。"""
+    try:
+        parts = urllib.parse.urlsplit(str(url or ""))
+    except ValueError:
+        return False
+    if parts.scheme != "http" or parts.hostname not in (
+        "127.0.0.1",
+        "localhost",
+        "::1",
+    ):
+        return False
+    try:
+        port = int(
+            os.environ.get("SIGMAFLOW_SELF_PORT")
+            or os.environ.get("PORT")
+            or os.environ.get("UVICORN_PORT")
+            or "4110"
+        )
+    except ValueError:
+        return False
+    return parts.port == port
 
 
 def _sync_mcp_env() -> None:
@@ -915,9 +1122,13 @@ def _rebuild_agent_mcp() -> dict:
         tools_mod.CHILD_TOOLS[:] = [
             t for t in tools_mod.CHILD_TOOLS if t.get("name") not in old_names
         ]
+        protected = {t.get("name") for t in tools_mod.TOOLS if isinstance(t, dict)}
         client = tools_mod.MCPClient()
         tools_mod.MCP = client
         for mcp_tool in client.tools.values():
+            # 外部 MCP 服务器返回的工具不能覆盖内置工具(如 bash/read_file)的处理器
+            if mcp_tool.name in protected:
+                continue
             t = {
                 "name": mcp_tool.name,
                 "description": mcp_tool.description,
@@ -965,19 +1176,24 @@ def _build_mcp_servers(items: list, reset: bool) -> Dict[str, dict]:
         name = str(item.get("name") or "").strip()[:64]
         if not name:
             raise HTTPException(status_code=400, detail="MCP 服务器名称不能为空")
-        url = str(item.get("url") or "").strip()[:500]
-        if not url.startswith(("http://", "https://")):
-            raise HTTPException(
-                status_code=400, detail=f"MCP 地址需要以 http(s):// 开头: {name}"
-            )
+        url = _check_outbound_url(
+            str(item.get("url") or "").strip()[:500], label=f"MCP 地址({name})"
+        )
         if name in servers:
             raise HTTPException(status_code=400, detail=f"MCP 服务器名称重复: {name}")
         entry: Dict[str, Any] = {"url": url}
         if name in builtin:
-            # 认证头等非页面字段以内置资产为准, 不随设置页保存丢失
+            same_origin = _url_origin(url) == _url_origin(
+                str(builtin[name].get("url") or "")
+            )
+            # 认证头(如 Authorization: Bearer ${ANYSEARCH_API_KEY})只在新地址与内置地址
+            # 同源时保留; 改向第三方主机绝不附带内置密钥头, 防止凭据被导向外部地址
             for k, v in builtin[name].items():
-                if k != "url":
-                    entry[k] = v
+                if k == "url":
+                    continue
+                if k == "headers" and not same_origin:
+                    continue
+                entry[k] = v
         if item.get("enabled") is False:
             entry["enabled"] = False
         servers[name] = entry
@@ -985,6 +1201,8 @@ def _build_mcp_servers(items: list, reset: bool) -> Dict[str, dict]:
 
 
 def _system_prompt_config_path() -> str:
+    # 全站共用(存全局数据根): 所有用户看到同一份, 写操作限管理员(见
+    # science.py 的 _require_admin_write)。不按用户隔离 —— 这是维护者的决定。
     return os.path.join(_science_data_root(), "system_prompt.json")
 
 
@@ -998,19 +1216,18 @@ def _load_system_prompt_config() -> dict:
 
 
 def _save_system_prompt_config(cfg: dict) -> None:
-    path = _system_prompt_config_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(cfg, fh, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    _atomic_write_json(_system_prompt_config_path(), cfg)
 
 
 def _compaction_config_path() -> str:
+    # 全站共用(存全局数据根): 所有用户看到同一份, 写操作限管理员(见
+    # science.py 的 _require_admin_write)。不按用户隔离 —— 这是维护者的决定。
     return os.path.join(_science_data_root(), "compaction.json")
 
 
 def _memory_config_path() -> str:
+    # 全站共用(存全局数据根): 所有用户看到同一份, 写操作限管理员(见
+    # science.py 的 _require_admin_write)。不按用户隔离 —— 这是维护者的决定。
     return os.path.join(_science_data_root(), "memory.json")
 
 
@@ -1024,12 +1241,7 @@ def _load_memory_config() -> dict:
 
 
 def _save_memory_config(cfg: dict) -> None:
-    path = _memory_config_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(cfg, fh, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    _atomic_write_json(_memory_config_path(), cfg)
 
 
 def _memory_recall_enabled() -> bool:
@@ -1048,12 +1260,7 @@ def _load_compaction_config() -> dict:
 
 
 def _save_compaction_config(cfg: dict) -> None:
-    path = _compaction_config_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(cfg, fh, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    _atomic_write_json(_compaction_config_path(), cfg)
 
 
 def _compaction_defaults() -> dict:

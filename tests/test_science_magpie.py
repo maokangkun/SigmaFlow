@@ -324,3 +324,61 @@ def test_remote_gateway_keeps_the_plain_name(store, monkeypatch):
     pv = store.list_providers()[0]
     assert pv["name"] == "magpie"
     assert pv["baseUrl"] == "http://gw.example:9000/v1"
+
+
+def test_gateway_addr_rejects_non_http_schemes(tmp_path, monkeypatch):
+    """网关地址只接受 http(s): urllib 按 scheme 分发, file:// 会去读本机文件。"""
+    home = tmp_path / "magpie"
+    home.mkdir()
+    monkeypatch.setenv("MAGPIE_HOME", str(home))
+    monkeypatch.delenv("SIGMAFLOW_MAGPIE_URL", raising=False)
+    for bad in ("file:///etc/passwd", "ftp://127.0.0.1/x", "javascript:alert(1)"):
+        (home / "gateway.json").write_text(json.dumps({"addr": bad}), encoding="utf-8")
+        assert science_magpie.gateway_addr() == "", bad
+    (home / "gateway.json").write_text(
+        json.dumps({"addr": "127.0.0.1:3425"}), encoding="utf-8"
+    )
+    assert science_magpie.gateway_addr() == "http://127.0.0.1:3425"
+    # 显式环境变量同样只接受 http(s); 非法值回落到 gateway.json, 绝不原样使用
+    monkeypatch.setenv("SIGMAFLOW_MAGPIE_URL", "file:///etc/passwd")
+    assert science_magpie.gateway_addr() == "http://127.0.0.1:3425"
+    (home / "gateway.json").write_text(
+        json.dumps({"addr": "file:///etc/passwd"}), encoding="utf-8"
+    )
+    assert science_magpie.gateway_addr() == ""
+    # 非法 scheme 直接算未检测到, 不发起任何请求
+    monkeypatch.setattr(
+        science_magpie.urllib.request,
+        "urlopen",
+        lambda req, timeout=None: pytest.fail("不应发起请求"),
+    )
+    found = science_magpie.catalog(force=True)
+    assert not found["available"] and "未找到 magpie 网关" in found["error"]
+
+
+def test_gateway_json_requires_loopback_and_blocks_metadata(tmp_path, monkeypatch):
+    """gateway.json 来自本机磁盘: 只接受回环地址, 拒绝远端与云元数据地址。"""
+    home = tmp_path / "magpie"
+    home.mkdir()
+    monkeypatch.setenv("MAGPIE_HOME", str(home))
+    monkeypatch.delenv("SIGMAFLOW_MAGPIE_URL", raising=False)
+    for bad in (
+        "http://169.254.169.254",
+        "http://evil.example:9000",
+        "http://100.100.100.200",
+        "http://metadata.google.internal",
+    ):
+        (home / "gateway.json").write_text(json.dumps({"addr": bad}), encoding="utf-8")
+        assert science_magpie.gateway_addr() == "", bad
+    # 回环地址正常放行
+    for ok in ("127.0.0.1:3425", "http://localhost:3425", "http://[::1]:3425"):
+        (home / "gateway.json").write_text(json.dumps({"addr": ok}), encoding="utf-8")
+        assert science_magpie.gateway_addr() != "", ok
+    # 环境变量显式指定时允许远端合法网关, 但仍拒绝云元数据地址
+    monkeypatch.setenv("SIGMAFLOW_MAGPIE_URL", "http://169.254.169.254")
+    (home / "gateway.json").write_text(
+        json.dumps({"addr": "http://evil.example:9"}), encoding="utf-8"
+    )
+    assert science_magpie.gateway_addr() == ""
+    monkeypatch.setenv("SIGMAFLOW_MAGPIE_URL", "http://gw.example:9000/")
+    assert science_magpie.gateway_addr() == "http://gw.example:9000"

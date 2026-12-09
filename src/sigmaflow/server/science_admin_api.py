@@ -17,6 +17,7 @@ import os
 import re
 import secrets
 import shutil
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List
@@ -32,6 +33,7 @@ from .science_auth import (
     _hash_password,
     _load_users,
 )
+from .science_admin import _atomic_write_json
 from .science_common import _multi_user, _science_data_root
 from .science_metrics import ACCESS, audit, audit_read, health as host_health
 
@@ -163,6 +165,17 @@ def _user_root(name: str) -> str:
     return _science_data_root()
 
 
+def _is_under_dir(path: str, root: str) -> str:
+    """path(realpath 后)是否严格位于 root 之下; 是则返回该 realpath, 否则空串.
+
+    rmtree 前的边界判定必须按路径段比: 原先 realpath(root) 的纯前缀匹配会把
+    同级的 <data>/users_backup 之类也判成在 <data>/users 之下。
+    """
+    real = os.path.realpath(path)
+    base = os.path.realpath(root).rstrip(os.sep) + os.sep
+    return real if real.startswith(base) else ""
+
+
 def _read_json(path: str) -> dict:
     try:
         with open(path, encoding="utf-8") as fh:
@@ -170,6 +183,11 @@ def _read_json(path: str) -> dict:
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+
+
+# 管理端"读 projects.json -> 改 -> 写回"的互斥: 同一用户的两个项目被并发删除时,
+# 两路各拿各的快照整份写回, 后写的把先写的那次删除抹掉(丢失更新)
+_PROJECT_STORE_LOCK = threading.Lock()
 
 
 def _dir_bytes(path: str) -> tuple:
@@ -541,12 +559,9 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
         if purge:
             root = _user_root(name)
             data_dir = os.path.join(_science_data_root(), "users")
-            if (
-                _multi_user()
-                and os.path.isdir(root)
-                and os.path.realpath(root).startswith(os.path.realpath(data_dir))
-            ):
-                shutil.rmtree(root, ignore_errors=True)
+            target = _is_under_dir(root, data_dir) if _multi_user() else ""
+            if target and os.path.isdir(target):
+                shutil.rmtree(target, ignore_errors=True)
         return {"ok": True, "purged": bool(purge)}
 
     # ------------------------------------------------------------ 项目与会话
@@ -582,21 +597,23 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
     @router.delete("/projects/{user}/{project_id}")
     async def delete_project(user: str, project_id: str, request: Request):
         path = os.path.join(_user_root(user), "projects.json")
-        store = _read_json(path)
-        projects = store.get("projects") or {}
-        if project_id not in projects:
-            raise HTTPException(status_code=404, detail="项目不存在")
-        projects.pop(project_id, None)
-        for conv in (store.get("conversations") or {}).values():
-            if conv.get("projectId") == project_id:
-                conv["projectId"] = None
-        try:
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(store, fh, ensure_ascii=False, indent=2)
-            os.replace(tmp, path)
-        except Exception as err:  # noqa: BLE001
-            raise HTTPException(status_code=500, detail=f"写入失败: {err}")
+
+        def _remove() -> None:
+            with _PROJECT_STORE_LOCK:
+                store = _read_json(path)
+                projects = store.get("projects") or {}
+                if project_id not in projects:
+                    raise HTTPException(status_code=404, detail="项目不存在")
+                projects.pop(project_id, None)
+                for conv in (store.get("conversations") or {}).values():
+                    if conv.get("projectId") == project_id:
+                        conv["projectId"] = None
+                try:
+                    _atomic_write_json(path, store)
+                except Exception as err:  # noqa: BLE001
+                    raise HTTPException(status_code=500, detail=f"写入失败: {err}")
+
+        await asyncio.to_thread(_remove)
         audit(
             "project.delete",
             actor=_cookie_user(request) or "",
