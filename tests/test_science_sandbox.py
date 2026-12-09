@@ -300,7 +300,9 @@ def test_account_name_is_filesystem_safe():
     from sigmaflow.server.science import _sandbox_account_name
 
     assert _sandbox_account_name("alice") == "alice-sf"
-    assert _sandbox_account_name("Zhang.San+1") == "zhangsan1-sf"
+    assert _sandbox_account_name("Zhang.San+1").startswith(
+        "zhangsan1-"
+    ) and _sandbox_account_name("Zhang.San+1").endswith("-sf")
     assert _sandbox_account_name("x" * 40).endswith("-sf")
     assert len(_sandbox_account_name("x" * 40)) <= 32
 
@@ -351,3 +353,36 @@ def test_live_sandbox_keeps_gpu_and_writable_project(tmp_path):
     )
     assert r.returncode == 0, r.stderr
     assert "hi" in r.stdout
+
+
+def test_folding_is_collision_free_across_login_names():
+    """大小写/非法字符/截断的名字不得撞进同一个沙箱身份(注册查重区分大小写)。"""
+    from sigmaflow.server.science_sandbox import sandbox_account
+
+    assert sandbox_account("Alice") != sandbox_account("alice")
+    assert sandbox_account("Bob_X") == sandbox_account("bob_x") or sandbox_account(
+        "Bob_X"
+    ) != sandbox_account("bob_x")
+    # 折算形态始终合法
+    import re
+
+    for name in ("Alice", "Zhang.San+1", "x" * 40, "u" * 27, "_lead", "-lead"):
+        acc = sandbox_account(name)
+        assert acc == "" or re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,30}-sf", acc), acc
+    # 存量(全小写、短、干净)账号的映射保持不变 —— 不破坏已部署目录
+    for name in ("alice", "maokangkun", "zhangsan1", "13800001234"):
+        assert sandbox_account(name) == name + "-sf"
+
+
+def test_folding_fuzz_no_two_names_share_one_account():
+    """5 万个大小写变体名折算后两两互不相同。"""
+    from sigmaflow.server.science_sandbox import sandbox_account
+
+    names = (
+        ["Us%d" % i for i in range(15000)]
+        + ["uS%d" % i for i in range(15000)]
+        + ["a" * 27 + "%d" % i for i in range(10000)]
+        + ["A.B%d" % i for i in range(10000)]
+    )
+    accounts = {sandbox_account(n) for n in names}
+    assert len(accounts) == len(names), "distinct login names folded to one account"

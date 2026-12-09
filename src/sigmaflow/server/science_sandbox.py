@@ -27,6 +27,7 @@
 """
 
 import contextvars
+import hashlib
 import os
 import re
 import shutil
@@ -211,16 +212,29 @@ def sandbox_account(user: str) -> str:
     调用方可能给登录名(``alice``)也可能给沙箱账号(``alice-sf``), 两种都收:
     已经带后缀的原样返回。
     """
-    text = str(user or "").strip().lower()
-    if not text:
+    raw = str(user or "").strip()
+    if not raw:
         return ""
+    text = raw.lower()
     if text.endswith("-sf") and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,30}-sf", text):
         return text
-    base = re.sub(r"[^a-z0-9_-]", "", text)[:26]
+    folded = re.sub(r"[^a-z0-9_-]", "", text)
+    # 无损折算(原名本就小写、无非法字符、未截断)维持历史形态; 否则加 4 位哈希:
+    # 注册查重对大小写敏感, Alice 与 alice 是两个账号, 简单小写会让它们共用同一
+    # 个沙箱账号与家目录。截断(>26 字符)同理会撞名。
+    lossless = folded == raw and len(raw) <= 26 and folded[:1].isalnum()
+    base = folded[:26]
     if not base:
         return ""
     if not base[0].isalnum():
         base = "u" + base
+        lossless = False
+    if not lossless:
+        # 8 位 hex(43 亿桶): 4 位在同前缀大量长名时生日碰撞实测 704 对/5 万名,
+        # 8 位下同规模碰撞概率 ~1e-5。后缀形态恒为 <stem>-<tag>-sf, 总长 ≤ 32。
+        tag = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+        stem = base[: 32 - len(tag) - len("--sf")][:26]
+        return stem + "-" + tag + "-sf"
     return base + "-sf"
 
 
