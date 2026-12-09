@@ -119,18 +119,55 @@ def test_stats_hide_phone_numbers():
 # ------------------------------------------------------------------ 账号命名
 
 
-def test_phone_account_name_roundtrip():
-    name = otp.phone_account_name("13800138000")
-    assert name == "ph13800138000"
-    assert otp.is_phone_account_name(name) is True
+def test_phone_account_name_is_the_number():
+    """账号名就是 11 位号码本身(产品要求不加前缀)。"""
+    assert otp.phone_account_name("13800138000") == "13800138000"
 
 
 @pytest.mark.parametrize(
-    "name",
-    ["13800138000", "ph1380013800", "ph138001380001", "phx3800138000", "ph", "alice"],
+    "name,expect",
+    [
+        ("13800138000", True),
+        ("19900199000", True),
+        ("1380013800", False),  # 10 位
+        ("138001380001", False),  # 12 位
+        ("ph13800138000", False),  # 早期前缀形态, 已不再产生
+        ("23800138000", False),  # 不以 1 开头
+        ("alice", False),
+    ],
 )
-def test_not_phone_account_name(name):
-    assert otp.is_phone_account_name(name) is False
+def test_is_phone_account_name(name, expect):
+    assert otp.is_phone_account_name(name) is expect
+
+
+@pytest.mark.parametrize(
+    "name,expect",
+    [
+        ("13800138000", True),
+        ("23800138000", True),  # 保留整个 11 位数字空间
+        ("00000000000", True),
+        ("1380013800", False),
+        ("alice", False),
+        ("1380013800a", False),
+    ],
+)
+def test_is_reserved_name(name, expect):
+    """注册/后台建号要拒绝的名字(11 位纯数字)。"""
+    assert otp.is_reserved_name(name) is expect
+
+
+@pytest.mark.parametrize(
+    "record,expect",
+    [
+        ({}, True),  # 空记录: 可以接管
+        ({"salt": "", "hash": "", "phone": "13800138000"}, True),  # 验证码建的号
+        ({"hash": "x", "phone": "13800138000"}, True),  # 已绑手机号的密码号
+        ({"hash": "x"}, False),  # 有密码、没绑号 = 抢注
+    ],
+)
+def test_record_owned_by_phone(record, expect):
+    """带密码又没绑手机号的同名账号不许被验证码接管(防抢注)。"""
+    assert otp.record_owned_by_phone(record) is expect
 
 
 # ------------------------------------------------------------------ 上游失败文案

@@ -512,6 +512,14 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
         with _users_registry_guard():
             if name in _user_names():
                 raise HTTPException(status_code=409, detail="用户名已存在")
+            # 与自助注册同一条规矩: 11 位纯数字留给手机号验证码登录, 否则有人
+            # 建一个号码形态的账号就等着接管真人的验证码登录
+            from .science_otp import is_reserved_name as _is_reserved
+
+            if _is_reserved(name):
+                raise HTTPException(
+                    status_code=400, detail="纯数字的 11 位账号名保留给手机号登录"
+                )
             record = {
                 "salt": salt.hex(),
                 "hash": digest,

@@ -2104,6 +2104,7 @@ class ScienceAPI:
                 normalize_phone,
                 otp_enabled,
                 phone_account_name,
+                record_owned_by_phone,
                 verify_otp,
             )
 
@@ -2132,7 +2133,15 @@ class ScienceAPI:
             name = phone_account_name(phone)
             created = False
             with _users_registry_guard():
-                if name not in _user_names():
+                existing = _load_users().get(name)
+                if isinstance(existing, dict) and not record_owned_by_phone(existing):
+                    # 同名账号有密码且没绑手机号 = 抢注(见 science_otp.phone_account_name)。
+                    # 不登进去、也不往里绑, 否则抢注者握着密码就能接管这个号。
+                    raise HTTPException(
+                        status_code=409,
+                        detail="该手机号已被一个设置了密码的账号占用，请联系管理员处理",
+                    )
+                if existing is None:
                     # 手机号账号不设密码(salt/hash 留空): 它的登录凭据是短信验证码。
                     # 后台给这类账号设密码即可切换成"验证码 + 密码"双通道。
                     append_user_record(
@@ -2189,11 +2198,12 @@ class ScienceAPI:
             # 手机号账号占 ph+11 位号码 这个命名空间: 允许抢注的话, 攻击者可以先用
             # 受害者的号码注册一个普通账号(密码握在自己手里), 等真人用验证码登录
             # 时被绑到那个已有账号上。注册侧与管理员建号侧都要拒。
-            from .science_otp import is_phone_account_name as _is_phone_name
+            from .science_otp import is_reserved_name as _is_reserved
 
-            if _is_phone_name(name):
+            if _is_reserved(name):
                 raise HTTPException(
-                    status_code=400, detail="该用户名格式保留给手机号账号，请换一个"
+                    status_code=400,
+                    detail="纯数字的 11 位账号名保留给手机号登录，请换一个",
                 )
             password = str(payload.password or "")
             weak = _weak_password_error(password)

@@ -341,19 +341,50 @@ def check_verify_attempt(verification_id: str) -> bool:
 
 
 def phone_account_name(phone: str) -> str:
-    """手机号 → 本站账号名。
+    """手机号 → 本站账号名: 就是 11 位号码本身(不加前缀)。
 
-    前缀 ``ph`` + 11 位号码。用前缀而不是裸号码, 是为了把"手机号账号"和普通
-    用户名分到不同命名空间: 否则别人可以用 ``/auth/register`` 抢注一个长得像
-    手机号的用户名, 等真人用验证码登录时被绑到那个已有账号上(密码还握在抢注者
-    手里)。注册与管理员建号两侧都拒绝 ``ph`` + 11 位数字的形态。
+    不加前缀的代价是"手机号账号"与"普通用户名"落在同一个命名空间, 所以必须
+    同时守住两件事, 否则任何人抢注一个号码形式的用户名, 就等着真人用验证码
+    登录时被绑进自己手里(密码在抢注者那边):
+
+      1. ``is_reserved_name()``: 注册与管理员建号一律拒绝 11 位纯数字;
+      2. ``record_owned_by_phone()``: 验证码登录时, 若同名账号**有密码且没有
+         绑定手机号**, 说明它是个抢注来的普通账号 —— 拒绝登录, 不往里绑。
+         真人也还有账号密码这条路, 由管理员给它绑手机号后才走验证码。
+
+    早期实现用的是 ``ph`` + 号码; 已存在的这类账号由
+    ``scripts/migrate_phone_accounts.py`` 改名(同时把目录一起挪)。
     """
-    return "ph" + phone
+    return phone
 
 
 def is_phone_account_name(name: str) -> bool:
+    """账号名是否是"手机号形态"(11 位、以 1 开头)。"""
     text = str(name or "")
-    return len(text) == 13 and text.startswith("ph") and text[2:].isdigit()
+    return len(text) == 11 and text.startswith("1") and text.isdigit()
+
+
+def is_reserved_name(name: str) -> bool:
+    """注册/建号要拒绝的名字: 整个 11 位纯数字空间都留给手机号登录。
+
+    比 ``is_phone_account_name`` 宽一位(不要求以 1 开头) —— 大陆号码都是 1 开头,
+    但把 11 位数字整体划走可以省掉"号码换了国家/加了位"时的歧义。
+    """
+    text = str(name or "")
+    return len(text) == 11 and text.isdigit()
+
+
+def record_owned_by_phone(record: Any) -> bool:
+    """已有账号能否被手机号验证码接管。
+
+    只有"无密码"或"已绑定手机号"的账号可以 —— 后者是同一个人先用密码注册、
+    再由管理员绑号的正常情况; 前者是验证码自动建号的账号。带密码又没绑手机号
+    的账号属于抢注, 必须拒绝。
+    """
+    if not isinstance(record, dict):
+        return True
+    has_password = bool(record.get("hash"))
+    return (not has_password) or bool(record.get("phone"))
 
 
 def reset_state() -> None:
