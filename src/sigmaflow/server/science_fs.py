@@ -10,6 +10,7 @@ import lzma
 import os
 import shutil
 import pty as _pty_mod
+import secrets
 import select
 import signal
 import struct
@@ -19,6 +20,7 @@ import threading
 import time
 import zipfile
 
+from contextlib import contextmanager
 from typing import Dict
 
 from fastapi import (
@@ -70,6 +72,8 @@ _ARCHIVE_EXTS = {"zip", "tar", "tgz", "tbz2", "txz"}
 _ARCHIVE_LIST_MAX = 2000  # 清单最多列这么多条(防 zip 炸弹撑爆响应)
 _ARCHIVE_ENTRY_MAX = 4 * 1024 * 1024  # 清单内条目可预览的最大解压后大小
 _ARCHIVE_TOTAL_MAX = 512 * 1024 * 1024  # 声称的解压后总大小超过它只列清单不给内容
+# 一次压缩包读取(清单/条目/压缩流头部)的时间上限: 前端 /fs/file 的超时是 30s
+_ARCHIVE_READ_TIMEOUT = 25.0
 _PDF_MAX = 24 * 1024 * 1024
 _IMG_MAX = 8 * 1024 * 1024
 _CODE_EXTS = {
@@ -347,6 +351,39 @@ def _inner_name(name: str) -> str:
     return name
 
 
+def _archive_call(fn, *args):
+    """Run one archive read (listing / entry / stream head) under a deadline.
+
+    构造出来的压缩包能把一次读取拖到几分钟: 1.2MB 的 tar.gz 里放一个 1200MiB
+    的成员, 读它后面的条目要先把整个成员解压完; 调用方跑在 asyncio.to_thread
+    里, 卡住的是 anyio 线程池的一个线程, 几十个并发请求就能让所有人的 to_thread
+    (文件树、上传、聊天负载)排队。到点就放弃这次读取(504); 后台线程把压缩包
+    读完自行结束, 不再占用请求线程。正常压缩包多付一次线程创建(~0.1ms)。
+    """
+    box: dict = {}
+
+    def _run():
+        try:
+            box["value"] = fn(*args)
+        except BaseException as err:  # noqa: BLE001 — 跨线程原样抛回调用方
+            box["error"] = err
+
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    worker.join(_ARCHIVE_READ_TIMEOUT)
+    if worker.is_alive():
+        raise HTTPException(status_code=504, detail="压缩包读取超时，未在页面内展开")
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
+def _stream_head(path: str, opener) -> bytes:
+    """单文件压缩流的开头若干 KB(供 _archive_call 加期限)."""
+    with opener(path, "rb") as fh:
+        return fh.read(_FS_TEXT_MAX + 64 * 1024)
+
+
 def _zip_listing(path: str) -> dict:
     """zip 的条目清单: 只读中央目录, 不解压任何数据。"""
     with zipfile.ZipFile(path) as zf:
@@ -379,7 +416,7 @@ def _7z_listing(path: str) -> dict:
     bin_ = _seven_zip_bin()
     try:
         proc = subprocess.run(
-            [bin_, "l", "-slt", "-p", path],
+            [bin_, "l", "-slt", "-p", "--", path],
             capture_output=True,
             timeout=30,
             env={**os.environ, "LC_ALL": "C"},
@@ -493,6 +530,13 @@ def _tar_listing(path: str, fmt: str) -> dict:
             if count >= _ARCHIVE_LIST_MAX:
                 truncated = True
                 break
+            if fmt != "tar" and total > _ARCHIVE_TOTAL_MAX:
+                # 声称的解压后总量已超限(清单会标 entriesLocked): gz/xz 的下一个成员头
+                # 必须先把这个超大成员的压缩流全部解完才读得到 —— 612KB 的 .tar.gz
+                # 可含 600MiB 零成员, 不在这里停下就是一次几百 MiB 的解压。未压缩 tar
+                # 的 seek 不读数据, 不受影响。
+                truncated = True
+                break
     return {"entries": entries, "total": total, "truncated": truncated, "count": count}
 
 
@@ -503,10 +547,20 @@ def _archive_entry_text(path: str, fmt: str, entry: str) -> dict:
     """
     limit = _FS_TEXT_MAX
     hard = _ARCHIVE_ENTRY_MAX
+    if "\x00" in (entry or ""):
+        raise HTTPException(status_code=400, detail="条目名无效")
     if fmt == "7z":
         bin_ = _seven_zip_bin()
-        if entry.startswith("-"):
+        # 7z 把条目名当通配符、把 @ 开头的参数当 listfile: 只接受包内真实存在的
+        # 字面条目名(与 zip/rar 分支的 getinfo 同语义), 否则 '*' 能把整包内容吐出来
+        if (
+            entry.startswith("-")
+            or any(ch in entry for ch in "*?\r\n")
+            or entry.startswith("@")
+        ):
             raise HTTPException(status_code=400, detail="条目名无效")
+        if entry not in {e["name"] for e in _7z_listing(path)["entries"]}:
+            raise HTTPException(status_code=404, detail="压缩包内没有这个条目")
         try:
             proc = subprocess.Popen(
                 [bin_, "x", "-so", "-p", "--", path, entry],
@@ -516,9 +570,24 @@ def _archive_entry_text(path: str, fmt: str, entry: str) -> dict:
             )
         except OSError as err:
             raise HTTPException(status_code=500, detail="无法调用 7z") from err
+        # stdout.read 没有超时: 7z 卡住(超大字典/交换抖动)时到点杀掉, 不留一个
+        # 永远握着管道的子进程 —— 外层 _archive_call 只能放弃线程, 杀不了它
+        timed_out = [False]
+
+        def _kill_7z():
+            timed_out[0] = True
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        watchdog = threading.Timer(_ARCHIVE_READ_TIMEOUT, _kill_7z)
+        watchdog.daemon = True
+        watchdog.start()
         try:
             data = proc.stdout.read(limit + 1)  # 读够即止, 之后关管道让 7z 退出
         finally:
+            watchdog.cancel()
             try:
                 proc.stdout.close()
             except OSError:
@@ -528,11 +597,11 @@ def _archive_entry_text(path: str, fmt: str, entry: str) -> dict:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-        if not data:
-            # 区分「条目不存在」与「空文件」: 再问一次清单
-            names = _7z_listing(path)["entries"]
-            if entry not in {e["name"] for e in names}:
-                raise HTTPException(status_code=404, detail="压缩包内没有这个条目")
+        if timed_out[0]:
+            raise HTTPException(
+                status_code=504, detail="压缩包读取超时，未在页面内展开"
+            )
+        # 条目存在性已在起进程前用清单确认过: 读到空内容就是空文件
     elif fmt == "rar":
         with _rarfile.RarFile(path, mode="r") as rf:
             try:
@@ -570,22 +639,45 @@ def _archive_entry_text(path: str, fmt: str, entry: str) -> dict:
         mode = {"tar": "r:", "tar.gz": "r:gz", "tar.bz2": "r:bz2", "tar.xz": "r:xz"}[
             fmt
         ]
+        # 流式扫描: 条目数与累计跳过字节双上限(与清单对齐), 不再把整个压缩包解压扫完
+        # (156KB 的 .tar.xz 可含 1GiB 零成员)。同名条目取最后一个(与 getmember 一致):
+        # 未压缩 tar 命中后继续扫(零成本), 压缩 tar 已读到内容即停, 不为可能的重名解压。
+        data = None
         with tarfile.open(path, mode) as tf:
-            try:
-                ti = tf.getmember(entry)
-            except KeyError as err:
-                raise HTTPException(
-                    status_code=404, detail="压缩包内没有这个条目"
-                ) from err
-            if not ti.isfile():
-                raise HTTPException(status_code=400, detail="这不是文件")
-            if ti.size > hard:
-                raise HTTPException(status_code=413, detail="条目过大，不在页面内展开")
-            fh = tf.extractfile(ti)
-            if fh is None:
-                raise HTTPException(status_code=400, detail="条目不可读")
-            with fh:
-                data = fh.read(limit + 1)
+            count = 0
+            scanned = 0
+            while count < _ARCHIVE_LIST_MAX:
+                try:
+                    ti = tf.next()
+                except (tarfile.TarError, EOFError, OSError):
+                    break
+                if ti is None:
+                    break
+                count += 1
+                if ti.name == entry:
+                    if not ti.isfile():
+                        raise HTTPException(status_code=400, detail="这不是文件")
+                    if ti.size > hard:
+                        raise HTTPException(
+                            status_code=413, detail="条目过大，不在页面内展开"
+                        )
+                    fh = tf.extractfile(ti)
+                    if fh is None:
+                        raise HTTPException(status_code=400, detail="条目不可读")
+                    with fh:
+                        data = fh.read(limit + 1)
+                    if fmt == "tar":
+                        continue
+                scanned += max(0, ti.size)
+                if fmt != "tar" and scanned > _ARCHIVE_TOTAL_MAX:
+                    # 下一次 tf.next() 必须先把刚才那个超大成员的压缩流全部解完才够得到下一个头
+                    if data is not None:
+                        break  # 命中条目已读到: 不再为"可能存在的重名"解压整包
+                    raise HTTPException(
+                        status_code=413, detail="压缩包过大，不在页面内展开"
+                    )
+            if data is None:
+                raise HTTPException(status_code=404, detail="压缩包内没有这个条目")
     return {"data": data, "truncated": len(data) > limit}
 
 
@@ -634,6 +726,9 @@ def _fs_file_kind(rel: str) -> tuple:
 def _fs_resolve(project_dir: str, rel: str):
     """Resolve `rel` inside the project dir, refusing escapes (returns abs path)."""
     root = os.path.realpath(project_dir)
+    if "\x00" in rel:
+        # realpath 对 NUL 抛 ValueError(未捕获即 500): 与越界同样按拒绝处理
+        return None, root
     target = os.path.realpath(os.path.join(root, rel)) if rel else root
     if target != root and not target.startswith(root + os.sep):
         return None, root
@@ -641,27 +736,118 @@ def _fs_resolve(project_dir: str, rel: str):
 
 
 _FS_UPLOAD_MAX = 32 * 1024 * 1024
+# /fs/upload 请求体字节上限: 32 MB 文件的 base64 约 44.7 MB, 留 JSON 包装余量
+_FS_UPLOAD_BODY_MAX = 47 * 1024 * 1024
+_FS_DIRS_MAX = 500
+_FS_DIRS_SCAN_CAP = 5000
 _FS_EXEC_TIMEOUT = 180.0
 _FS_CWD_SENTINEL = "SIGMAFLOW_CWD"
 _FS_EXEC_RE = None
 _PTY_BUFFER_MAX = 200 * 1024
 _PTY_SESSIONS_MAX = 8
+# /wv/file 整文件读入内存的上限; 超出只提示不内联(图片 8MB / PDF 24MB 同一思路)
+_WV_FILE_MAX = 512 * 1024 * 1024
+# /wv/file 的本地页面在顶层导航("新窗口"/直接打开链接)时的沙箱: 与 views.js
+# 里页内 iframe 的 sandbox 属性同一组能力(另加下载与对话框), 让直接打开的
+# 页面也只能在不透明源里跑脚本 —— 本站 cookie、localStorage 与 /api 一律不可见。
+# /wv/file 直出的是用户/项目里的 HTML: 以本站源响应, 所以响应头必须自带沙箱。
+# 能力集与前端 iframe 的 sandbox 一致 —— 特别是不含 allow-popups-to-escape-sandbox:
+# 带上它, 页内弹出的新窗口就脱离沙箱、以本站源运行, 等于把前端(views.js)已去掉的
+# 那个逃逸口子从响应头上加回来。弹出的窗口继承本沙箱(不透明源), 拿不到会话。
+_WV_FILE_SANDBOX_CSP = (
+    "sandbox allow-scripts allow-forms allow-popups allow-downloads allow-modals"
+)
+
+
+def _fs_read_capped(path: str, limit: int) -> bytes:
+    """Read a whole file, refusing ones larger than `limit` (HTTP 413)."""
+    with open(path, "rb") as fh:
+        data = fh.read(limit + 1)
+    if len(data) > limit:
+        raise HTTPException(status_code=413, detail="文件过大，不支持内联预览")
+    return data
+
+
+def _require_feature(name: str, detail: str) -> None:
+    """部署配置 features.<name>=false 时在服务端拒绝(403)。
+
+    开关此前只被前端用来隐藏入口; 服务端不认的话, 关掉终端的对外部署里
+    /fs/exec 仍是一条完整的 shell 通道。进程内 dict 查表, 无 IO。
+    """
+    try:
+        from .science_deployment import current as _deploy
+
+        allowed = _deploy().feature(name, True)
+    except Exception:  # noqa: BLE001 — 配置读不到时按未配置(放行)处理
+        allowed = True
+    if not allowed:
+        raise HTTPException(status_code=403, detail=detail)
+
+
+def _fs_scan_dirs(
+    base: str, max_dirs: int = _FS_DIRS_MAX, scan_cap: int = _FS_DIRS_SCAN_CAP
+):
+    """列举目录下的子文件夹(有扫描上限与返回上限, 供 /fs/dirs 与 /fs/mkdir 放线程池调用)。"""
+    dirs, error = [], ""
+    try:
+        with os.scandir(base) as it:
+            scanned = 0
+            for entry in it:
+                scanned += 1
+                if scanned > scan_cap:
+                    break
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    if entry.is_dir():
+                        dirs.append({"name": entry.name, "path": entry.path})
+                except OSError:
+                    continue
+    except OSError:
+        error = "目录不存在或不可访问"
+    dirs.sort(key=lambda d: d["name"].lower())
+    return dirs[:max_dirs], error
 
 
 class _PtySession:
-    """One bash running on a PTY, with a bounded replay buffer and fan-out."""
+    """One bash running on a PTY, with a bounded replay buffer and fan-out.
+
+    master fd 只由 _pump 线程关闭(它退出时在 finally 里关)。此前唯一会关它的是
+    kill(): 用户在终端里敲 exit 后 bash 自己退出, 下次 pty.open 用新会话直接覆盖
+    旧槽位、旧会话再没人 kill, master fd 就永久泄漏(每次 exit+重开漏一个)。
+    kill() 也不再跨线程 close —— 关掉的 fd 号被别的线程复用后, 还在 select/read
+    里的泵线程会读到无关文件/管道的字节并推进其偏移; 现在它只发信号, 由泵线程
+    在 ≤0.5s 内退出并关闭。写侧(write/resize)与关闭共用 _fd_lock, 不会写到已关闭
+    或已被复用的 fd 上。
+    """
 
     def __init__(self, key: str, cwd: str, cols: int = 90, rows: int = 28):
         self.key = key
         self.cwd = cwd
         self.created = time.time()
         self.lock = threading.Lock()
+        self._fd_lock = threading.Lock()
         self.buffer = bytearray()
         self.seq = 0
         self.subs: list = []
         self.alive = True
         self.cols, self.rows = cols, rows
         self.master, slave = _pty_mod.openpty()
+        try:
+            self._spawn(slave, rows, cols, cwd)
+        except BaseException:
+            # 起不来(目录已删/EMFILE...): 两端 fd 都要收回, 否则每次失败漏 2 个
+            for fd in (slave, self.master):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
+        os.close(slave)
+        self.thread = threading.Thread(target=self._pump, daemon=True)
+        self.thread.start()
+
+    def _spawn(self, slave, rows: int, cols: int, cwd: str) -> None:
         try:
             fcntl.ioctl(slave, 0x5414, struct.pack("HHHH", rows, cols, 0, 0))
         except Exception:
@@ -685,9 +871,6 @@ class _PtySession:
             start_new_session=True,
             close_fds=True,
         )
-        os.close(slave)
-        self.thread = threading.Thread(target=self._pump, daemon=True)
-        self.thread.start()
 
     def _dispatch(self, kind: str, payload: bytes | None = None):
         """Deliver a frame to every attached websocket queue (thread safe)."""
@@ -700,10 +883,13 @@ class _PtySession:
                 pass
 
     def _pump(self):
+        master = self.master  # 只有本线程关闭它; 其它线程只经 _fd_lock 读 self.master
         try:
             while True:
+                if not self.alive:
+                    break
                 try:
-                    ready, _, _ = select.select([self.master], [], [], 0.5)
+                    ready, _, _ = select.select([master], [], [], 0.5)
                 except (OSError, ValueError):
                     break
                 if not ready:
@@ -711,7 +897,7 @@ class _PtySession:
                         break
                     continue
                 try:
-                    data = os.read(self.master, 65536)
+                    data = os.read(master, 65536)
                 except OSError:
                     break
                 if not data:
@@ -748,6 +934,12 @@ class _PtySession:
                     )
                 except RuntimeError:
                     pass
+            with self._fd_lock:
+                self.master = None
+                try:
+                    os.close(master)
+                except OSError:
+                    pass
 
     def subscribe(self, loop, queue):
         """Register a websocket; returns (snapshot bytes, seq start)."""
@@ -760,21 +952,33 @@ class _PtySession:
         with self.lock:
             self.subs = [s for s in self.subs if s["queue"] is not queue]
 
+    @contextmanager
+    def _master_fd(self):
+        """Hold the fd lock while using master; yields None once the pump closed it."""
+        with self._fd_lock:
+            yield self.master
+
     def write(self, data: bytes):
-        try:
-            os.write(self.master, data)
-        except OSError:
-            pass
+        with self._master_fd() as fd:
+            if fd is None:
+                return
+            try:
+                os.write(fd, data)
+            except OSError:
+                pass
 
     def resize(self, cols: int, rows: int):
         if cols < 2 or rows < 1 or cols > 500 or rows > 300:
             return
         self.cols, self.rows = cols, rows
-        try:
-            fcntl.ioctl(self.master, 0x5414, struct.pack("HHHH", rows, cols, 0, 0))
-            os.killpg(self.proc.pid, signal.SIGWINCH)
-        except OSError:
-            pass
+        with self._master_fd() as fd:
+            if fd is None:
+                return
+            try:
+                fcntl.ioctl(fd, 0x5414, struct.pack("HHHH", rows, cols, 0, 0))
+                os.killpg(self.proc.pid, signal.SIGWINCH)
+            except OSError:
+                pass
 
     def kill(self):
         self.alive = False
@@ -782,11 +986,7 @@ class _PtySession:
             os.killpg(self.proc.pid, signal.SIGKILL)
         except OSError:
             pass
-        for fd in (self.master,):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        # 不在这里 close(master): 见类说明, 由泵线程退出时关闭
 
 
 def _pty_key_of(project_id: str, user: str = "") -> str:
@@ -804,6 +1004,7 @@ def _pty_key_of(project_id: str, user: str = "") -> str:
 def _fs_exec_payload(project, cmd: str, cwd: str) -> dict:
     """Run one shell command under the project dir; bash session cwd is kept by
     the client passing the previously reported directory back each time."""
+    _require_feature("terminal", "当前部署未开放终端")
     base = str((project or {}).get("dir") or "").strip()
     if not base or not os.path.isdir(base):
         raise HTTPException(
@@ -812,11 +1013,12 @@ def _fs_exec_payload(project, cmd: str, cwd: str) -> dict:
     start, root = _fs_resolve(base, cwd or "")
     if start is None or not os.path.isdir(start):
         raise HTTPException(status_code=400, detail="工作目录不可用，已重置到项目根")
+    sentinel = f"{_FS_CWD_SENTINEL}_{secrets.token_hex(8)}"
     script = (
         cmd
         + "\n__sf_code=$?\n"
         + 'printf "\001'
-        + _FS_CWD_SENTINEL
+        + sentinel
         + ':%s\001\n" "$PWD"\n'
         + "exit $__sf_code"
     )
@@ -844,8 +1046,8 @@ def _fs_exec_payload(project, cmd: str, cwd: str) -> dict:
             124,
         )
     newcwd = start
-    marker = f"\x01{_FS_CWD_SENTINEL}:"
-    sbegin = out.find(marker)
+    marker = f"\x01{sentinel}:"
+    sbegin = out.rfind(marker)
     if sbegin >= 0:
         send = out.find("\x01", sbegin + len(marker))
         if send > sbegin:
@@ -891,7 +1093,7 @@ def scoped_project(project: dict, user: str) -> dict:
         return project
     user_root = os.path.realpath(_resolve_user_dir(home_root, user))
     dirpath = str(project.get("dir") or "")
-    real = os.path.realpath(dirpath) if dirpath else ""
+    real = os.path.realpath(dirpath) if (dirpath and "\x00" not in dirpath) else ""
     in_scope = real == user_root or real.startswith(user_root + os.sep)
     if in_scope and (real == user_root or os.path.isdir(real)):
         return project
@@ -918,22 +1120,114 @@ def user_relative_roots(user: str) -> list:
     return [os.path.realpath(_resolve_user_dir(home_root, user))]
 
 
-def _fs_upload_staging_dir() -> str:
+def _is_science_data_path(target: str) -> bool:
+    """True 当真实路径落在服务数据根(SIGMAFLOW_SCIENCE_DIR / ~/.sigmaflow/science)内。"""
+    from .science_common import _science_data_root
+
+    data_root = os.path.realpath(_science_data_root())
+    return target == data_root or target.startswith(data_root + os.sep)
+
+
+def _fs_upload_staging_dir(user: str = "", *, create: bool = True) -> str:
     """Staging dir for uploads sent without a project association.
 
-    Shared across accounts under the science data dir (single-user default;
-    multi-user deployments keep their established trust model where every
-    authenticated user already has full local fs access via PTY/fs routes).
+    单用户模式下落在 <science_dir>/uploads(与历史路径一致);
+    多用户模式下按用户隔离在 <science_dir>/users/<user>/uploads,
+    避免不同租户共享同一目录造成同名冲突、文件名探测与跨用户直读。
     """
-    root = os.environ.get("SIGMAFLOW_SCIENCE_DIR") or os.path.join(
-        os.path.expanduser("~"), ".sigmaflow", "science"
-    )
-    base = os.path.join(root, "uploads")
-    os.makedirs(base, exist_ok=True)
+    from .science_auth import _user_data_dir
+    from .science_common import _current_user, _multi_user, _science_data_root
+
+    if _multi_user():
+        owner = user or _current_user()
+        candidate = os.path.join(_user_data_dir(owner), "uploads")
+        base = os.path.realpath(candidate)
+    else:
+        base = os.path.realpath(os.path.join(_science_data_root(), "uploads"))
+    data_root = os.path.realpath(_science_data_root())
+    if not (base == data_root or base.startswith(data_root + os.sep)):
+        raise HTTPException(status_code=400, detail="目标路径无效")
+    if create:
+        os.makedirs(base, exist_ok=True)
     return base
 
 
-def _fs_upload_payload(project, name: str, data_base64: str) -> dict:
+def _legacy_upload_staging_dir() -> str:
+    """改造前多用户共享的无项目上传目录 <data_root>/uploads(只读旧数据用)。"""
+    from .science_common import _science_data_root
+
+    return os.path.realpath(os.path.join(_science_data_root(), "uploads"))
+
+
+def _public_home_real() -> str:
+    """部署配置 files.publicHome 的真实路径; 未配置/读不到时为空串。"""
+    try:
+        from .science_deployment import current as _deploy
+
+        home_root = _deploy().public_home
+    except Exception:
+        return ""
+    return os.path.realpath(home_root) if home_root else ""
+
+
+def _under(path: str, root: str) -> bool:
+    return path == root or path.startswith(root + os.sep)
+
+
+def _fs_abs_target(rel: str) -> str:
+    """realpath + 既有系统路径黑名单(NUL 与受保护路径均 403)。"""
+    if "\x00" in rel:
+        raise HTTPException(status_code=403, detail="越界路径")
+    target = os.path.realpath(rel)
+    if is_protected_path(target):
+        raise HTTPException(status_code=403, detail="受保护的系统路径")
+    return target
+
+
+def _fs_resolve_abs(rel: str, user: str = "") -> str:
+    """绝对路径预览的统一护栏(/fs/file 与 /wv/file/~abs~ 共用, 仅多用户模式加严)。
+
+    既有黑名单(utils.is_protected_path)照旧; 多用户模式下再补两条租户边界:
+    1) 服务数据根(session_secret / users.json / wechat.json / 他人 models.json
+       与 projects.json 等)一律拒绝, 仅放行当前用户自己的无项目上传暂存目录;
+    2) 配置了 files.publicHome 时, 落在 publicHome 内的路径只放行当前用户自己的
+       个人目录, 拒绝跨用户读他人目录。
+    单用户模式没有租户边界, 行为不变(个人目录/项目目录本来就可能在数据根内)。
+    """
+    target = _fs_abs_target(rel)
+    from .science_common import _current_user, _multi_user, _science_data_root
+    from .science_deployment import resolve_user_dir as _resolve_user_dir
+
+    if not _multi_user():
+        return target
+    owner = user or _current_user()
+    home_root = _public_home_real()
+    if home_root and _under(target, home_root):
+        # 对外部署的个人目录体系: 只放行当前用户自己的目录
+        user_root = os.path.realpath(_resolve_user_dir(home_root, owner, create=False))
+        if not _under(target, user_root):
+            raise HTTPException(status_code=403, detail="越界路径")
+        return target
+    if _under(target, os.path.realpath(_science_data_root())):
+        # 服务数据根里的凭据与配置对预览通道不可见; 只放行自己的上传暂存目录,
+        # 以及改造前共享的 <data_root>/uploads(历史会话里的附件引用仍可预览, 只读旧数据)
+        try:
+            allowed = os.path.realpath(_fs_upload_staging_dir(owner, create=False))
+        except HTTPException:
+            allowed = ""
+        legacy = _legacy_upload_staging_dir()
+        if not (
+            (allowed and target.startswith(allowed + os.sep))
+            or (legacy and target.startswith(legacy + os.sep))
+        ):
+            raise HTTPException(status_code=403, detail="受保护的系统路径")
+    return target
+
+
+_FS_UPLOAD_B64_MAX = ((_FS_UPLOAD_MAX + 2) // 3) * 4 + 1024
+
+
+def _fs_upload_payload(project, name: str, data_base64: str, user: str = "") -> dict:
     """Upload one file into the project directory (no overwrite).
 
     Without a project the file lands in the per-user staging dir and the
@@ -941,9 +1235,10 @@ def _fs_upload_payload(project, name: str, data_base64: str) -> dict:
     support, so @references and previews keep working before a project is
     ever associated).
     """
+    _require_feature("fileUpload", "当前部署未开放文件上传")
     staging = project is None
     base = (
-        _fs_upload_staging_dir()
+        _fs_upload_staging_dir(user)
         if staging
         else str((project or {}).get("dir") or "").strip()
     )
@@ -954,10 +1249,22 @@ def _fs_upload_payload(project, name: str, data_base64: str) -> dict:
     clean = os.path.basename(str(name or "").replace("\\", "/").replace("\x00", ""))[
         :200
     ]
-    if not clean or clean in (".", ".."):
+    # .git 文件(gitdir: 指向别的仓库)会让随后的 git add/status 落到无关仓库的
+    # 索引上; 与 /fs/op 的受保护目录名同一份黑名单(这些名字在文件树里也本就不可见)
+    if (
+        not clean
+        or clean in (".", "..")
+        or clean in _FS_HIDDEN_NAMES
+        or len(clean.encode("utf-8")) > 255
+    ):
         raise HTTPException(status_code=400, detail="文件名无效")
+    # 剥去 data:<mime>;base64, 前缀时只扫前 128 字符, 避免对几十 MB 串做 split 整串拷贝
+    comma = data_base64.find(",", 0, 128)
+    b64_part = data_base64[comma + 1 :] if comma >= 0 else data_base64
+    if len(b64_part) > _FS_UPLOAD_B64_MAX:
+        raise HTTPException(status_code=400, detail="文件超过 32 MB 限制")
     try:
-        raw = base64.b64decode(data_base64.split(",")[-1], validate=False)
+        raw = base64.b64decode(b64_part, validate=False)
     except Exception:
         raw = b""
     if not raw:
@@ -967,13 +1274,24 @@ def _fs_upload_payload(project, name: str, data_base64: str) -> dict:
     target, root = _fs_resolve(base, clean)
     if target is None or os.path.isdir(target):
         raise HTTPException(status_code=400, detail="目标路径无效")
-    if os.path.exists(target):
-        raise HTTPException(status_code=400, detail="同名文件已存在，请改名后再上传")
-    with open(target, "wb") as fh:
-        fh.write(raw)
+    # 原子排他创建("xb"): 消除 exists + open("wb") 之间的并发覆盖窗口
     try:
+        with open(target, "xb") as fh:
+            fh.write(raw)
+    except FileExistsError:
+        raise HTTPException(status_code=400, detail="同名文件已存在，请改名后再上传")
+    except OSError as err:
+        # 磁盘满/权限不足等: 若已创建半截文件就清掉, 报 400 而非 500
+        try:
+            os.unlink(target)
+        except OSError:
+            pass
+        raise HTTPException(status_code=400, detail=f"写入失败：{err.strerror or err}")
+    try:
+        # --literal-pathspecs: 文件名里的 * ? [ 在 git 里是 pathspec 通配, 名为 "*.py"
+        # 的上传会把所在仓库里所有 .py 一并暂存(项目目录可能落在一个更大的仓库内)
         subprocess.run(
-            ["git", "-C", root, "add", "-A", "--", clean],
+            ["git", "--literal-pathspecs", "-C", root, "add", "-A", "--", clean],
             capture_output=True,
             timeout=10,
         )
@@ -1072,7 +1390,9 @@ def _fs_tree_payload(project, rel: str) -> dict:
     }
 
 
-def _fs_file_payload(project, rel: str, fallback_dirs=(), entry: str = "") -> dict:
+def _fs_file_payload(
+    project, rel: str, fallback_dirs=(), entry: str = "", user: str = ""
+) -> dict:
     """Read one file for the read-only preview modal.
 
     分类预览: markdown/json/代码返回文本给前端渲染; 图片与 PDF 返回 base64
@@ -1085,11 +1405,9 @@ def _fs_file_payload(project, rel: str, fallback_dirs=(), entry: str = "") -> di
     """
     base = str((project or {}).get("dir") or "").strip()
     if os.path.isabs(rel):
-        # 绝对路径(present 卡片支持项目外文件如 /tmp 产物): 与 present 工具
-        # 同一黑名单护栏, 系统敏感目录一律拒绝; 项目目录此时不需要
-        target = os.path.realpath(rel)
-        if is_protected_path(target):
-            raise HTTPException(status_code=403, detail="受保护的系统路径")
+        # 绝对路径(present 卡片支持项目外文件如 /tmp 产物): 与 /wv/file/~abs~
+        # 走同一护栏(系统敏感目录 + 服务数据根 + 他人 publicHome 一律拒绝)
+        target = _fs_resolve_abs(rel, user)
     else:
         roots = [base] if base and os.path.isdir(base) else []
         roots += [d for d in fallback_dirs if d and os.path.isdir(d)]
@@ -1115,7 +1433,7 @@ def _fs_file_payload(project, rel: str, fallback_dirs=(), entry: str = "") -> di
         # 压缩包: 列清单; entry 参数取其中一个文本类条目的开头
         try:
             if entry:
-                got = _archive_entry_text(target, lang, entry)
+                got = _archive_call(_archive_entry_text, target, lang, entry)
                 raw = got["data"][:_FS_TEXT_MAX]
                 if b"\x00" in raw[:8192]:
                     payload.update({"binary": True, "content": "", "entry": entry})
@@ -1149,7 +1467,7 @@ def _fs_file_payload(project, rel: str, fallback_dirs=(), entry: str = "") -> di
                         _text, payload["entryMolecule"], inner_lang
                     )
                 return payload
-            listing = _archive_listing(target, lang)
+            listing = _archive_call(_archive_listing, target, lang)
         except HTTPException:
             raise
         except Exception as err:  # 损坏/加密/不支持的压缩格式: 给原因而不是 500
@@ -1182,8 +1500,9 @@ def _fs_file_payload(project, rel: str, fallback_dirs=(), entry: str = "") -> di
         # 单文件压缩流: 解压前若干 KB, 按内层扩展名归类
         opener = _stream_compressor(target)
         try:
-            with opener(target, "rb") as fh:
-                head = fh.read(_FS_TEXT_MAX + 64 * 1024)
+            head = _archive_call(_stream_head, target, opener)
+        except HTTPException:
+            raise
         except Exception as err:
             payload.update(
                 {
@@ -1264,9 +1583,15 @@ def _fs_file_payload(project, rel: str, fallback_dirs=(), entry: str = "") -> di
         import base64 as _b64
 
         with open(target, "rb") as fh:
-            payload["dataUrl"] = (
-                f"data:{lang};base64,{_b64.b64encode(fh.read()).decode('ascii')}"
+            img_bytes = fh.read(_IMG_MAX + 1)
+        if len(img_bytes) > _IMG_MAX:
+            payload.update(
+                {"binary": True, "content": "", "note": "图片超过 8MB，仅可下载查看。"}
             )
+            return payload
+        payload["dataUrl"] = (
+            f"data:{lang};base64,{_b64.b64encode(img_bytes).decode('ascii')}"
+        )
         return payload
     if kind == "pdf":
         # 前端用 <iframe> 嵌入浏览器内建 PDF 查看器, agent 无需引入 pdf.js
@@ -1278,9 +1603,15 @@ def _fs_file_payload(project, rel: str, fallback_dirs=(), entry: str = "") -> di
         import base64 as _b64
 
         with open(target, "rb") as fh:
-            payload["dataUrl"] = "data:application/pdf;base64," + _b64.b64encode(
-                fh.read()
-            ).decode("ascii")
+            pdf_bytes = fh.read(_PDF_MAX + 1)
+        if len(pdf_bytes) > _PDF_MAX:
+            payload.update(
+                {"binary": True, "content": "", "note": "PDF 超过 24MB，仅可下载查看。"}
+            )
+            return payload
+        payload["dataUrl"] = "data:application/pdf;base64," + _b64.b64encode(
+            pdf_bytes
+        ).decode("ascii")
         return payload
     with open(target, "rb") as fh:
         head = fh.read(min(size, _FS_TEXT_MAX + 64 * 1024))
@@ -1293,12 +1624,17 @@ def _fs_file_payload(project, rel: str, fallback_dirs=(), entry: str = "") -> di
     return payload
 
 
+_FS_OP_ACTIONS = {"delete", "touch", "mkdir", "move", "rename", "copy"}
+
+
 def _fs_op_payload(project, action: str, src: str, dst: str, name: str) -> dict:
     """文件浏览器的右键操作: delete/move/copy/rename/touch/mkdir。
 
     所有路径都经 _fs_resolve 限制在项目根内, 并拒绝触碰 .git 等受保护目录;
     move/copy 的目标已存在时直接报错(不静默覆盖)。
     """
+    if action not in _FS_OP_ACTIONS:
+        raise HTTPException(status_code=400, detail=f"未知操作: {action}")
     base = str((project or {}).get("dir") or "").strip()
     if not base or not os.path.isdir(base):
         raise HTTPException(
@@ -1327,35 +1663,61 @@ def _fs_op_payload(project, action: str, src: str, dst: str, name: str) -> dict:
                 os.unlink(src_t)
         except FileNotFoundError:
             pass
+        except OSError as err:
+            raise HTTPException(
+                status_code=400, detail=f"删除失败：{err.strerror or err}"
+            )
         return {"ok": True}
 
     if action == "touch" or action == "mkdir":
+        if not os.path.isdir(src_t):
+            raise HTTPException(status_code=400, detail="目标父路径不是目录")
         clean = os.path.basename(
             str(name or "").replace("\\", "/").replace("\x00", "")
         )[:200]
-        if not clean or clean in (".", "..") or "/" in clean or clean in protected:
+        if (
+            not clean
+            or clean in (".", "..")
+            or "/" in clean
+            or clean in protected
+            or len(clean.encode("utf-8")) > 255
+        ):
             raise HTTPException(status_code=400, detail="名称无效")
         target = os.path.join(src_t, clean)
-        if os.path.exists(target):
+        if os.path.lexists(target):
             raise HTTPException(status_code=400, detail="同名条目已存在")
-        if action == "mkdir":
-            os.makedirs(target, exist_ok=False)
-        else:
-            with open(target, "x", encoding="utf-8"):
-                pass
+        try:
+            if action == "mkdir":
+                os.makedirs(target, exist_ok=False)
+            else:
+                with open(target, "x", encoding="utf-8"):
+                    pass
+        except FileExistsError:
+            raise HTTPException(status_code=400, detail="同名条目已存在")
+        except OSError as err:
+            raise HTTPException(
+                status_code=400, detail=f"创建失败：{err.strerror or err}"
+            )
         return {"ok": True}
 
     # move / copy / rename: 目标必须不存在(不静默覆盖)
     dst_t, _ = _resolved(dst)
-    if os.path.exists(dst_t):
+    if dst_t == src_t or dst_t.startswith(src_t + os.sep):
+        raise HTTPException(status_code=400, detail="不能将目录移动或复制到自身内部")
+    if os.path.lexists(dst_t):
         raise HTTPException(status_code=400, detail="目标路径已存在")
-    if action in ("move", "rename"):
-        shutil.move(src_t, dst_t)
-        return {"ok": True}
-    if action == "copy":
-        if os.path.isdir(src_t):
-            shutil.copytree(src_t, dst_t)
-        else:
-            shutil.copy2(src_t, dst_t)
-        return {"ok": True}
+    try:
+        if action in ("move", "rename"):
+            shutil.move(src_t, dst_t)
+            return {"ok": True}
+        if action == "copy":
+            if os.path.isdir(src_t):
+                # symlinks=True: 保持符号链接本身而非解引用拷贝, 防止借目录复制把
+                # 指向项目外/受保护路径的符号链接实体化成项目内的普通文件绕过 _fs_resolve
+                shutil.copytree(src_t, dst_t, symlinks=True)
+            else:
+                shutil.copy2(src_t, dst_t)
+            return {"ok": True}
+    except (OSError, shutil.Error) as err:
+        raise HTTPException(status_code=400, detail=f"操作失败：{err}")
     raise HTTPException(status_code=400, detail=f"未知操作: {action}")

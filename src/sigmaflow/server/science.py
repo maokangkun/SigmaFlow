@@ -28,9 +28,10 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import iterate_in_threadpool
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from .science_common import (
     _CURRENT_USER,
     _SESSION_COOKIE,  # noqa: F401 —— 再导出: 测试与本模块内路由注册按此名取 cookie
@@ -126,9 +127,16 @@ from .science_admin import (
     _tool_listing,
 )
 
-from ..utils import is_protected_path
 from .science_fs import (
+    _FS_UPLOAD_BODY_MAX,
+    _WV_FILE_MAX,
+    _WV_FILE_SANDBOX_CSP,
+    _fs_read_capped,
+    _require_feature,
+    _is_science_data_path,
     _fs_resolve,
+    _fs_resolve_abs,
+    _fs_scan_dirs,
     _PTY_SESSIONS_MAX,
     _PtySession,
     _fs_exec_payload,
@@ -2615,6 +2623,7 @@ class ScienceAPI:
                 path or "",
                 user_relative_roots(_current_user()),
                 (entry or "")[:1024],
+                _current_user(),
             )
 
         @router.post("/fs/exec")
@@ -2760,12 +2769,30 @@ class ScienceAPI:
                 )
 
         @router.post("/fs/upload")
-        async def fs_upload(payload: _FsUploadIn, request: Request):
+        async def fs_upload(request: Request):
             """上传一个文件到项目目录(base64, 不覆盖已有文件)。
 
-            未关联项目时落到用户级暂存目录(science/uploads), 返回绝对路径。
+            未关联项目时落到用户级暂存目录(science/users/<user>/uploads), 返回绝对路径。
+
+            请求体由本函数按块读取并设硬上限, 不声明 Pydantic body 参数: FastAPI 对
+            带 body 模型的路由总是先把整个请求体读进内存再跑依赖与字段校验,
+            未登录请求也会被完整缓冲(实测 200MB 请求体 -> 进程常驻内存 +600MB)。
             """
             _check_origin(request)
+            declared = request.headers.get("content-length", "")
+            if declared.isdigit() and int(declared) > _FS_UPLOAD_BODY_MAX:
+                raise HTTPException(status_code=413, detail="上传请求体过大")
+            chunks, received = [], 0
+            async for chunk in request.stream():
+                received += len(chunk)
+                if received > _FS_UPLOAD_BODY_MAX:
+                    raise HTTPException(status_code=413, detail="上传请求体过大")
+                chunks.append(chunk)
+            try:
+                payload = _FsUploadIn.model_validate_json(b"".join(chunks))
+            except ValidationError as err:
+                raise RequestValidationError(err.errors()) from err
+            del chunks
             project = scoped_project(
                 self.project_store.projects.get(payload.projectId or ""),
                 _current_user(),
@@ -2773,7 +2800,11 @@ class ScienceAPI:
             if project is None and payload.projectId:
                 raise HTTPException(status_code=404, detail="项目不存在")
             return await asyncio.to_thread(
-                _fs_upload_payload, project, payload.name, payload.dataBase64
+                _fs_upload_payload,
+                project,
+                payload.name,
+                payload.dataBase64,
+                _current_user(),
             )
 
         @router.post("/fs/op")
@@ -2836,6 +2867,8 @@ class ScienceAPI:
             if home_root:
                 # 对外部署: 项目目录不可选, 浏览接口也只暴露当前用户的个人目录
                 root = _resolve_user_dir(home_root, _current_user())
+            if "\x00" in path:
+                raise HTTPException(status_code=400, detail="目录路径无效")
             base = (
                 os.path.realpath(os.path.expanduser(path))
                 if path
@@ -2845,14 +2878,12 @@ class ScienceAPI:
                 base_root = os.path.realpath(root)
                 if base != base_root and not base.startswith(base_root + os.sep):
                     base = base_root
-            dirs, error = [], ""
-            try:
-                for entry in os.scandir(base):
-                    if entry.is_dir() and not entry.name.startswith("."):
-                        dirs.append({"name": entry.name, "path": entry.path})
-            except OSError:
-                error = "目录不存在或不可访问"
-            dirs.sort(key=lambda d: d["name"].lower())
+            elif _multi_user() and _is_science_data_path(base):
+                # 多用户且未配置个人目录: 服务数据根(账号表、会话密钥、各用户配置)
+                # 不是项目目录候选, 目录选择器不暴露其下的用户名与文件名
+                base = os.path.realpath(root)
+            # 目录列举是阻塞 IO 且目录可能很大: 放线程池并限扫描/返回条数
+            dirs, error = await asyncio.to_thread(_fs_scan_dirs, base)
             parent = os.path.dirname(base.rstrip("/")) or "/"
             return {
                 "root": root,
@@ -2874,6 +2905,8 @@ class ScienceAPI:
             root = os.environ.get("SIGMAFLOW_PROJECTS_DIR") or os.path.expanduser("~")
             if home_root:
                 root = _resolve_user_dir(home_root, _current_user())
+            if "\x00" in (payload.path or "") or "\x00" in (payload.name or ""):
+                raise HTTPException(status_code=400, detail="文件夹名称无效")
             base = (
                 os.path.realpath(os.path.expanduser(payload.path))
                 if payload.path
@@ -2885,15 +2918,21 @@ class ScienceAPI:
                     raise HTTPException(
                         status_code=403, detail="只能在自己的个人目录下创建文件夹"
                     )
+            elif _multi_user() and _is_science_data_path(base):
+                raise HTTPException(
+                    status_code=403, detail="不能在服务数据目录内创建文件夹"
+                )
             if not os.path.isdir(base):
                 raise HTTPException(status_code=400, detail="目标目录不存在或不可访问")
             name = _clip(payload.name, 120).strip().strip("/")
             if not name or name in (".", ".."):
                 raise HTTPException(status_code=400, detail="文件夹名称无效")
-            if "/" in name or "\\" in name:
+            if "/" in name or "\\" in name or "\x00" in name:
                 raise HTTPException(
                     status_code=400, detail="文件夹名称不能包含路径分隔符"
                 )
+            if len(name.encode("utf-8")) > 255:
+                raise HTTPException(status_code=400, detail="文件夹名称过长")
             target = os.path.join(base, name)
             try:
                 os.makedirs(target, exist_ok=False)
@@ -2901,14 +2940,7 @@ class ScienceAPI:
                 raise HTTPException(status_code=400, detail="同名文件夹已存在")
             except OSError as err:
                 raise HTTPException(status_code=400, detail=f"创建失败：{err}")
-            dirs, error = [], ""
-            try:
-                for entry in os.scandir(base):
-                    if entry.is_dir() and not entry.name.startswith("."):
-                        dirs.append({"name": entry.name, "path": entry.path})
-            except OSError:
-                error = "目录不存在或不可访问"
-            dirs.sort(key=lambda d: d["name"].lower())
+            dirs, error = await asyncio.to_thread(_fs_scan_dirs, base)
             return {
                 "root": root,
                 "path": base,
@@ -3788,15 +3820,22 @@ class ScienceAPI:
 
         @router.get("/wv/file/{rel:path}")
         async def wv_file(rel: str, request: Request, projectId: str = ""):
-            """本地 HTML 预览: 项目内(或绝对路径)文件按扩展名直出。"""
+            """本地 HTML 预览: 项目内(或绝对路径)文件按扩展名直出。
+
+            项目目录与其余 fs 路由走同一入口(scoped_project): 对外部署下越界的
+            历史 project.dir 在这里同样回落到个人目录, 不绕过租户边界。
+            响应带 CSP sandbox: 页内 iframe 本就以不透明源运行(见 views.js),
+            而"新窗口"与用户直接打开该 URL 是顶层导航 —— 没有它时, 文件里的
+            脚本(~abs~ 可指向任何用户写入的文件)就以本站源执行。
+            """
             _check_origin(request)
-            project = self.project_store.projects.get(projectId or "")
+            project = scoped_project(
+                self.project_store.projects.get(projectId or ""), _current_user()
+            )
             target = None
             # 绝对路径经 ~abs~ 哨兵前缀传递(路由 path 会吞掉开头的 /)
             if rel.startswith("~abs~/"):
-                target = os.path.realpath(rel[len("~abs~") :])
-                if is_protected_path(target):
-                    raise HTTPException(status_code=403, detail="受保护的系统路径")
+                target = _fs_resolve_abs(rel[len("~abs~") :], _current_user())
             else:
                 base = str((project or {}).get("dir") or "").strip()
                 if not base or not os.path.isdir(base):
@@ -3835,12 +3874,16 @@ class ScienceAPI:
                 "csv",
             ):
                 raise HTTPException(status_code=403, detail="该类型不支持预览")
-            with open(target, "rb") as fh:
-                data = fh.read()
+            # 整文件读入内存: 放线程里并设上限, 大文件/慢盘不冻住事件循环
+            data = await asyncio.to_thread(_fs_read_capped, target, _WV_FILE_MAX)
             return Response(
                 content=data,
                 media_type=mtype,
-                headers={"Cache-Control": "no-store"},
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                    "Content-Security-Policy": _WV_FILE_SANDBOX_CSP,
+                },
             )
 
         # -------------------------------------------------------------- SSE
@@ -5469,6 +5512,13 @@ class ScienceAPI:
                         await fail(
                             request_id, "项目未配置本地目录，先在项目设置里填写路径"
                         )
+                        return
+                    # 部署开关 terminal=false 要在服务端生效: 以前它只让前端隐藏入口,
+                    # 直接发 pty.open 仍能拿到终端(与 /fs/exec 同一个开关, 同一处判定)
+                    try:
+                        _require_feature("terminal", "当前部署未开放终端")
+                    except HTTPException as err:
+                        await fail(request_id, err.detail)
                         return
                     key = _pty_key_of(project_id, _pty_user())
                     _pty_detach_all()

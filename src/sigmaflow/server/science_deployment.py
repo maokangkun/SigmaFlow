@@ -45,6 +45,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -403,40 +404,42 @@ def _safe_segment(name: str, limit: int = 64, keep_dots: bool = False) -> str:
     return clean[:limit]
 
 
-# 账号名的既定形态(本地注册与 SSO 派生都落在这一组字符里, 见 science.py 注册接口)
-_ACCOUNT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{2,31}")
+_USER_DIR_SAFE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 
 
-def _user_segment(user: str) -> str:
-    """登录名 -> 个人目录下的一段: 合法账号名原样使用, 其余形态才走 _safe_segment 兜底.
+def _user_dir_segment(user: str) -> str:
+    """把登录用户名映射到单段、无碰撞的个人目录名。
 
-    _safe_segment 把连续下划线压成一个并去掉尾部下划线: alice 与 alice_、
-    foo_bar 与 foo__bar 都是合法且不同的账号, 却会被压成同一段目录 —— 两个用户
-    共用一个项目目录, 文件浏览/终端/项目都在同一处。账号名本身不含分隔符与点,
-    原样当目录段不会越出 publicHome。
+    注册/SSO/微信用户名均匹配 ``[A-Za-z0-9][A-Za-z0-9_-]{0,63}``, 原样保留
+    即可保证无分隔符/无点开头且不同用户名绝不碰撞(此前复用 _safe_segment 会
+    压下划线并剥尾下划线, 导致 ``alice_`` 与 ``alice``、``a__b`` 与 ``a_b``
+    落进同一个个人目录)。非该字符集的异常值落到 ``_u_<sha256前12位>``:
+    以下划线开头, 不可能与合法注册名冲突, 也不含路径分隔符或 ``..``。
     """
-    text = str(user or "").strip()
-    if _ACCOUNT_NAME.fullmatch(text):
-        return text
-    return _safe_segment(text, 64) or "user"
+    raw = str(user or "")
+    if _USER_DIR_SAFE.fullmatch(raw):
+        return raw
+    digest = hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:12]
+    return f"_u_{digest}"
 
 
-def resolve_user_dir(public_home: str, user: str) -> str:
-    """<publicHome>/<user> 的真实路径(无则按需创建)。
+def resolve_user_dir(public_home: str, user: str, *, create: bool = True) -> str:
+    """<publicHome>/<user> 的真实路径(create=True 时按需创建)。
 
-    只做一级: 用户名字段来自登录名, 仍做一次安全化, 防止越界到 publicHome 之外。
+    只做一级: 用户名按单段白名单映射, 防止越界或不同用户名碰撞到同一目录。
     """
-    seg = _user_segment(user)
+    seg = _user_dir_segment(user)
     root = os.path.realpath(public_home)
     candidate = os.path.join(root, seg)
     path = os.path.realpath(candidate)
     if path == root or not path.startswith(root + os.sep):
         # <publicHome>/<seg> 若是越出 root 的符号链接, 不能直接返回它(会落到外部目录)
         raise ValueError("User directory escapes publicHome")
-    try:
-        os.makedirs(path, exist_ok=True)
-    except OSError:
-        pass
+    if create:
+        try:
+            os.makedirs(path, exist_ok=True)
+        except OSError:
+            pass
     return path
 
 
