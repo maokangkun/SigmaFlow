@@ -745,6 +745,24 @@ _FS_CWD_SENTINEL = "SIGMAFLOW_CWD"
 _FS_EXEC_RE = None
 _PTY_BUFFER_MAX = 200 * 1024
 _PTY_SESSIONS_MAX = 8
+
+
+def _pty_argv(cwd: str, user: str = "") -> list:
+    """终端(以及 bash 工具)要跑的 argv: 沙箱里是 `sudo -n sf-sandbox … -- bash -l -i`。
+
+    沙箱未启用时就是 ``["/bin/bash", "--login", "-i"]``。交互式 shell 需要 pty,
+    所以这里不能用 PIPE 那种一次性执行; 启动器只是把 pty 里的 bash 换个地方起。
+    """
+    shell = "/bin/bash --login -i"
+    try:
+        from .science_sandbox import sandbox_argv, sandbox_user
+
+        who = user if isinstance(user, str) else sandbox_user()
+        return sandbox_argv(shell, workdir=cwd, user=who or None)
+    except Exception:  # noqa: BLE001 —— 沙箱模块异常不该让终端打不开
+        return ["/bin/bash", "--login", "-i"]
+
+
 # /wv/file 整文件读入内存的上限; 超出只提示不内联(图片 8MB / PDF 24MB 同一思路)
 _WV_FILE_MAX = 512 * 1024 * 1024
 # /wv/file 的本地页面在顶层导航("新窗口"/直接打开链接)时的沙箱: 与 views.js
@@ -824,9 +842,17 @@ class _PtySession:
     或已被复用的 fd 上。
     """
 
-    def __init__(self, key: str, cwd: str, cols: int = 90, rows: int = 28):
+    def __init__(
+        self,
+        key: str,
+        cwd: str,
+        cols: int = 90,
+        rows: int = 28,
+        user: str = "",
+    ):
         self.key = key
         self.cwd = cwd
+        self.user = user
         self.created = time.time()
         self.lock = threading.Lock()
         self._fd_lock = threading.Lock()
@@ -865,7 +891,7 @@ class _PtySession:
             }
         )
         self.proc = subprocess.Popen(
-            ["/bin/bash", "--login", "-i"],
+            _pty_argv(cwd, self.user),
             stdin=slave,
             stdout=slave,
             stderr=slave,
@@ -1004,9 +1030,13 @@ def _pty_key_of(project_id: str, user: str = "") -> str:
     return f"pty:{str(user or '')}:{(project_id or '').strip()[:64]}"
 
 
-def _fs_exec_payload(project, cmd: str, cwd: str) -> dict:
+def _fs_exec_payload(project, cmd: str, cwd: str, user: str = "") -> dict:
     """Run one shell command under the project dir; bash session cwd is kept by
-    the client passing the previously reported directory back each time."""
+    the client passing the previously reported directory back each time.
+
+    命令在沙箱里执行(见 science_sandbox): 只有项目目录可写, 服务数据根与他人
+    目录不可见, 内网不可达。沙箱未启用时退化成原来的直接 bash。
+    """
     _require_feature("terminal", "当前部署未开放终端")
     base = str((project or {}).get("dir") or "").strip()
     if not base or not os.path.isdir(base):
@@ -1034,8 +1064,11 @@ def _fs_exec_payload(project, cmd: str, cwd: str) -> dict:
         return value
 
     try:
+        from .science_sandbox import sandbox_argv, sandbox_user as _sb_user
+
+        argv = sandbox_argv(script, workdir=start, user=user or _sb_user() or None)
         proc = subprocess.run(
-            ["bash", "-c", script],
+            argv,
             cwd=start,
             capture_output=True,
             text=True,

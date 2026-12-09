@@ -2750,7 +2750,11 @@ class ScienceAPI:
                 _current_user(),
             )
             return await asyncio.to_thread(
-                _fs_exec_payload, project, payload.cmd, payload.cwd
+                _fs_exec_payload,
+                project,
+                payload.cmd,
+                payload.cwd,
+                _current_user(),
             )
 
         # ---------------- 虚拟果蝇(FlyChat)引擎代理 ----------------
@@ -4475,6 +4479,7 @@ class ScienceAPI:
             if ws_user:
                 _CURRENT_USER.set(ws_user)
                 _ensure_user_data(ws_user)
+                _bind_sandbox_user(ws_user)
             queue: asyncio.Queue = asyncio.Queue()
             _MOD_WS_QUEUES[queue] = asyncio.get_running_loop()  # mod 广播通道(P3)
             subscribed: Set[str] = set()
@@ -5698,7 +5703,13 @@ class ScienceAPI:
                             rows = max(1, min(300, int(data.get("rows") or 28)))
                         except Exception:
                             cols, rows = 90, 28
-                        session = _PtySession(key, basedir, cols=cols, rows=rows)
+                        session = _PtySession(
+                            key,
+                            basedir,
+                            cols=cols,
+                            rows=rows,
+                            user=_pty_user(),
+                        )
                         self._pty_sessions[key] = session
                     snapshot, _seq = session.subscribe(
                         asyncio.get_running_loop(), pty_queue
@@ -7867,6 +7878,34 @@ async def _auth_http(request: Request) -> None:
         raise HTTPException(status_code=401, detail="未登录")
     _CURRENT_USER.set(user)
     _ensure_user_data(user)
+    _bind_sandbox_user(user)
+
+
+def _bind_sandbox_user(user: str) -> None:
+    """给本请求绑上沙箱账号 ``<名>-sf``(命令沙箱用; 未启用时什么也不做)。
+
+    沙箱账号与登录账号一一对应: 服务进程以自己(非特权账号)跑, 每次执行命令时
+    经 sudo 的窄规则进启动器, 由启动器把身份切成 ``<名>-sf`` —— 于是用户自己的
+    进程既互相隔离, 也碰不到服务数据根。部署脚本 setup-sandbox.sh 负责把这些
+    账号建出来; 这里只算名字, 不碰系统账号表(那样每次请求都要 root)。
+
+    单用户部署(无多用户)不绑: 那时服务进程就是用户自己, 行为与从前一致。
+    """
+    try:
+        from .science_sandbox import enabled, set_sandbox_user
+
+        if not enabled():
+            return
+        set_sandbox_user(_sandbox_account_name(user) if _multi_user() else _os_user())
+    except Exception:  # noqa: BLE001 —— 沙箱绑定失败不该让整个请求 500
+        return
+
+
+def _sandbox_account_name(user: str) -> str:
+    """登录账号 → 沙箱系统账号名; 规则在 science_sandbox(与启动器同一口径)。"""
+    from .science_sandbox import sandbox_account
+
+    return sandbox_account(user)
 
 
 # ==================== 网页展示台(webview 工具)代理 ====================

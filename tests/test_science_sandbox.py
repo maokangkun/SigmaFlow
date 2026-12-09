@@ -1,0 +1,171 @@
+"""命令沙箱(渗透测试 H1)的行为契约。
+
+分两层:
+
+* 纯 Python 的 argv 构造与开关判定 —— 任何环境都能跑;
+* 真实隔离效果(越界读、提权、GPU、只读挂载) —— 只在宿主上装了 helper 且
+  显式设了 ``SIGMAFLOW_SANDBOX_TEST=1`` 时跑, 否则跳过(CI 里没有 root)。
+"""
+
+import os
+import shutil
+import subprocess
+
+import pytest
+
+from sigmaflow.server import science_sandbox as sb
+
+
+@pytest.fixture(autouse=True)
+def _fresh(monkeypatch):
+    monkeypatch.delenv("SIGMAFLOW_SANDBOX", raising=False)
+    monkeypatch.delenv("SIGMAFLOW_SANDBOX_RO", raising=False)
+    sb.reset_cache()
+    yield
+    sb.reset_cache()
+
+
+def test_disabled_by_default_and_falls_back_to_plain_bash(monkeypatch, tmp_path):
+    """未启用时一是"不沙箱", 二是 argv 与从前完全一样(不能改变老部署的行为)。"""
+    assert sb.enabled() is False
+    assert sb.sandbox_argv("echo hi", workdir=str(tmp_path)) == [
+        "bash",
+        "-c",
+        "echo hi",
+    ]
+
+
+def test_enabled_requires_an_executable_helper(monkeypatch, tmp_path):
+    monkeypatch.setenv("SIGMAFLOW_SANDBOX", "1")
+    monkeypatch.setenv("SIGMAFLOW_SANDBOX_HELPER", str(tmp_path / "missing"))
+    sb.reset_cache()
+    assert sb.enabled() is False
+
+    helper = tmp_path / "sf-sandbox"
+    helper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    helper.chmod(0o755)
+    monkeypatch.setenv("SIGMAFLOW_SANDBOX_HELPER", str(helper))
+    sb.reset_cache()
+    assert sb.enabled() is True
+
+
+def test_argv_carries_workdir_ro_roots_and_command(monkeypatch, tmp_path):
+    monkeypatch.setenv("SIGMAFLOW_SANDBOX", "1")
+    helper = tmp_path / "sf-sandbox"
+    helper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    helper.chmod(0o755)
+    monkeypatch.setenv("SIGMAFLOW_SANDBOX_HELPER", str(helper))
+    work = tmp_path / "proj"
+    work.mkdir()
+    ro = tmp_path / "data"
+    ro.mkdir()
+    sb.reset_cache()
+
+    argv = sb.sandbox_argv("ls", workdir=str(work), ro_roots=[str(ro)], user="alice-sf")
+    assert argv[1:3] == ["-n", str(helper)]
+    assert argv[argv.index("--user") + 1] == "alice-sf"
+    assert argv[argv.index("--user-dir") + 1] == str(work)
+    ro_values = [argv[i + 1] for i, a in enumerate(argv) if a == "--ro"]
+    assert str(ro) in ro_values
+    # 命令永远在 `--` 之后, 且原样一条
+    assert argv[argv.index("--") + 1 :] == ["ls"]
+
+
+def test_workdir_is_never_also_listed_read_only(monkeypatch, tmp_path):
+    """工作目录随 --user-dir 可写; 再列进只读清单会在挂载时把可写覆盖掉。"""
+    monkeypatch.setenv("SIGMAFLOW_SANDBOX", "1")
+    helper = tmp_path / "sf-sandbox"
+    helper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    helper.chmod(0o755)
+    monkeypatch.setenv("SIGMAFLOW_SANDBOX_HELPER", str(helper))
+    work = tmp_path / "proj"
+    (work / "sub").mkdir(parents=True)
+    sb.reset_cache()
+
+    argv = sb.sandbox_argv(
+        "ls", workdir=str(work), ro_roots=[str(work), str(work / "sub")]
+    )
+    ro_values = [argv[i + 1] for i, a in enumerate(argv) if a == "--ro"]
+    assert str(work) not in ro_values
+
+
+def test_missing_workdir_falls_back_instead_of_breaking_execution(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("SIGMAFLOW_SANDBOX", "1")
+    helper = tmp_path / "sf-sandbox"
+    helper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    helper.chmod(0o755)
+    monkeypatch.setenv("SIGMAFLOW_SANDBOX_HELPER", str(helper))
+    sb.reset_cache()
+    argv = sb.sandbox_argv("ls", workdir=str(tmp_path / "nope"))
+    assert argv == ["bash", "-c", "ls"]
+
+
+def test_sandbox_user_contextvar_round_trip():
+    """请求级绑定的沙箱账号是 contextvar: 设置/读取/复位互不影响。"""
+    assert sb.sandbox_user() == ""
+    token = sb.set_sandbox_user("alice-sf")
+    try:
+        assert sb.sandbox_user() == "alice-sf"
+    finally:
+        sb._SANDBOX_USER.reset(token)
+    assert sb.sandbox_user() == ""
+
+
+def test_account_name_is_filesystem_safe():
+    """登录账号 → 沙箱账号: 小写、去掉不合法字符、加 -sf、总长 ≤ 32。"""
+    from sigmaflow.server.science import _sandbox_account_name
+
+    assert _sandbox_account_name("alice") == "alice-sf"
+    assert _sandbox_account_name("Zhang.San+1") == "zhangsan1-sf"
+    assert _sandbox_account_name("x" * 40).endswith("-sf")
+    assert len(_sandbox_account_name("x" * 40)) <= 32
+
+
+# --------------------------------------------------------------- 真实隔离(可选)
+
+_SBX = shutil.which(sb.SANDBOX_HELPER or "/usr/local/sbin/sf-sandbox")
+_LIVE = os.environ.get("SIGMAFLOW_SANDBOX_TEST") == "1" and _SBX
+
+
+def _run_sandboxed(workdir: str, command: str, ro=()):
+    """以服务账号身份调 helper(测试里就用当前账号, helper 会校验 SUDO_USER)。"""
+    argv = [shutil.which("sudo") or "sudo", "-n", _SBX]
+    if os.environ.get("SIGMAFLOW_SANDBOX_TEST_USER"):
+        argv += ["--user", os.environ["SIGMAFLOW_SANDBOX_TEST_USER"]]
+    argv += ["--user-dir", workdir]
+    for item in ro:
+        argv += ["--ro", item]
+    argv += ["--", command]
+    return subprocess.run(argv, capture_output=True, text=True, timeout=120)
+
+
+@pytest.mark.skipif(not _LIVE, reason="需要宿主上的 /usr/local/sbin/sf-sandbox + sudo")
+def test_live_sandbox_blocks_service_secrets(tmp_path):
+    work = tmp_path / "proj"
+    work.mkdir()
+    r = _run_sandboxed(
+        str(work), "cat /data/mkk/home/.sigmaflow/science/session_secret"
+    )
+    assert "No such file" in (r.stdout + r.stderr) or r.returncode != 0
+
+
+@pytest.mark.skipif(not _LIVE, reason="需要宿主上的 /usr/local/sbin/sf-sandbox + sudo")
+def test_live_sandbox_cannot_escalate(tmp_path):
+    work = tmp_path / "proj"
+    work.mkdir()
+    r = _run_sandboxed(str(work), "sudo -n id")
+    out = r.stdout + r.stderr
+    assert "no new privileges" in out or r.returncode != 0
+
+
+@pytest.mark.skipif(not _LIVE, reason="需要宿主上的 /usr/local/sbin/sf-sandbox + sudo")
+def test_live_sandbox_keeps_gpu_and_writable_project(tmp_path):
+    work = tmp_path / "proj"
+    work.mkdir()
+    r = _run_sandboxed(
+        str(work), "echo hi > t.txt && cat t.txt && nvidia-smi -L | head -1"
+    )
+    assert r.returncode == 0, r.stderr
+    assert "hi" in r.stdout

@@ -1,0 +1,60 @@
+#!/bin/bash
+# sf-account — 为 SigmaFlow 账号准备沙箱身份(装到 /usr/local/sbin/sf-account)。
+#
+#   sudo -n /usr/local/sbin/sf-account --user <名>-sf [--home <绝对路径>]
+#
+# 只做一件事: 确保这个 `<名>-sf` 系统用户存在, 并把它的家目录指到
+# `<数据根>/home/<账号>/`(与部署配置的 files.publicHome 同一个位置)。
+# 名字由调用方拼好, 这里再校验一遍形态 —— 这个脚本是 root 边界。
+set -uo pipefail
+
+CALLER="${SF_SANDBOX_CALLER:-sigmaflow}"
+# 沙箱账号共用这个组: 服务账号也在组里, 于是两边都能读写用户文件;
+# 沙箱进程用 --clear-groups 启动, 所以它必须是**主组**, 附加组无效。
+RUNNER_GROUP="${SF_SANDBOX_GROUP:-sf-runner}"
+NAME=""
+HOME_DIR=""
+
+die() { echo "sf-account: $*" >&2; exit 64; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --user) NAME="${2:-}"; shift 2 ;;
+    --home) HOME_DIR="${2:-}"; shift 2 ;;
+    *) die "unknown argument: $1" ;;
+  esac
+done
+
+[ "$(id -u)" -eq 0 ] || die "must run as root (via sudo -n)"
+[ "${SUDO_USER:-}" = "$CALLER" ] || die "caller must be $CALLER"
+[ -n "$NAME" ] || die "--user required"
+# 只接受 "<名>-sf": 小写字母数字与 - _, 总长不超过 32(Linux 用户名上限)
+case "$NAME" in
+  *-sf) : ;;
+  *) die "--user must end with -sf" ;;
+esac
+printf '%s' "$NAME" | grep -Eq '^[a-z0-9][a-z0-9_-]{0,30}-sf$' || die "invalid name"
+
+if id "$NAME" >/dev/null 2>&1; then
+  echo "$NAME exists (uid $(id -u "$NAME"))"
+else
+  if [ -n "$HOME_DIR" ]; then
+    case "$HOME_DIR" in /*) : ;; *) die "--home must be absolute" ;; esac
+    mkdir -p "$HOME_DIR" || die "cannot create home"
+  fi
+  useradd --system --create-home --home-dir "${HOME_DIR:-/nonexistent}" \
+          --gid "$RUNNER_GROUP" --shell /bin/bash \
+          --comment "SigmaFlow sandbox identity" "$NAME" \
+          || useradd --home-dir "${HOME_DIR:-/nonexistent}" --gid "$RUNNER_GROUP" \
+                     --shell /bin/bash --comment "SigmaFlow sandbox identity" "$NAME" \
+          || die "useradd failed"
+  echo "$NAME created (uid $(id -u "$NAME"))"
+fi
+
+# 家目录属主与权限: 只有该账号能读写; 目录不存在时不创建(它由部署的 publicHome 管)
+if [ -n "$HOME_DIR" ] && [ -d "$HOME_DIR" ]; then
+  # 2770: 属主是沙箱账号, 组(sf-runner)可写, setgid 让新建子目录继承组 ——
+  # 服务与沙箱账号都能读写, 其他账号一个都进不来(组外无任何权限)
+  chown "$NAME:$RUNNER_GROUP" "$HOME_DIR" && chmod 2770 "$HOME_DIR"
+  echo "home ready: $HOME_DIR"
+fi

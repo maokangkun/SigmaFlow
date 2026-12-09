@@ -1,0 +1,43 @@
+# SigmaFlow Web(系统单元) —— H1 降权后的形态。
+#
+# 与旧单元的三处差别:
+#   1. User=sigmaflow: 服务不再是宿主管理员账号, 拿不到它的文件与 sudo 权限;
+#   2. 唯一保留的提权通道是 sudoers 里的 /usr/local/sbin/sf-sandbox 一条 ——
+#      它只用来给"用户命令"建命名空间, 建立后立刻把 uid 降回沙箱账号;
+#   3. Environment=SIGMAFLOW_SANDBOX=1: 三处执行入口(bash/终端//fs/exec)都走它。
+#
+# 注意: 这里**不能**加 NoNewPrivileges=yes —— 那会连 sudo 一起禁掉, 沙箱也就
+# 起不来了。等效的约束由 sudoers 保证: 服务账号除这两个脚本外无任何 sudo 权限,
+# 而脚本内部对用户命令设了 --no-new-privs。
+[Unit]
+Description=SigmaFlow web server (port 4110)
+After=network.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sigmaflow
+Group=sigmaflow
+# 每个在飞会话约占 3 个 fd; 1000 并发实测峰值 1184, 默认软限 1024 会全挂
+LimitNOFILE=1048576
+WorkingDirectory=/home/maokangkun/sigmaflow
+Environment=HOME=/var/lib/sigmaflow
+Environment=PATH=/data/mkk/github/SigmaFlow/.venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=SIGMAFLOW_MULTI_USER=1
+# 数据根显式给出: 降权后 HOME 是 /var/lib/sigmaflow, 靠 ~ 回落会指错地方
+Environment=SIGMAFLOW_SCIENCE_DIR=/data/mkk/home/.sigmaflow/science
+Environment=SIGMAFLOW_SANDBOX=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/data/mkk/github/SigmaFlow/.venv/bin/sigmaflow serve --port 4110 --workers 16
+Restart=on-failure
+RestartSec=5
+# 只保护系统目录与设备, 数据根与源码只读挂载即可满足运行
+ProtectSystem=full
+ProtectHome=no
+PrivateDevices=no
+NoNewPrivileges=no
+StandardOutput=append:/var/log/sigmaflow/sigmaflow-web.log
+StandardError=append:/var/log/sigmaflow/sigmaflow-web.log
+
+[Install]
+WantedBy=multi-user.target

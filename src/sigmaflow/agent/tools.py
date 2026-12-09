@@ -156,6 +156,42 @@ def _shell_argv(command: str):
     return [_BASH, "-c", command] if _BASH else command
 
 
+def _sandboxed() -> bool:
+    """当前进程是否挂了沙箱(服务端启用时)。
+
+    ``sigmaflow.server.science_sandbox`` 只在服务端存在 —— CLI 单跑 agent 时没有
+    模块, 直接走原生 bash。
+    """
+    try:
+        from ..server.science_sandbox import enabled
+
+        return bool(enabled())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _sandbox_argv(command: str, workdir: str) -> list:
+    """把命令包成沙箱启动命令; 没有沙箱时返回原生 argv。"""
+    try:
+        from ..server.science_sandbox import sandbox_argv, sandbox_user
+
+        who = sandbox_user() or None
+        if enabled_or_false():
+            return sandbox_argv(command, workdir=workdir, user=who)
+    except Exception:  # noqa: BLE001
+        pass
+    return _shell_argv(command)
+
+
+def enabled_or_false() -> bool:
+    try:
+        from ..server.science_sandbox import enabled
+
+        return bool(enabled())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def run_bash(command: str, timeout=None) -> str:
     if command == "":
         return "Error: command cannot be empty"
@@ -163,10 +199,14 @@ def run_bash(command: str, timeout=None) -> str:
     if any(d in command for d in dangerous) or _DANGEROUS_DEV_RE.search(command):
         return "Error: Dangerous command blocked"
     _wait = _bash_timeout(timeout)
+    workdir = str(get_session_workdir())
+    # 沙箱(服务端): 命令在一次性命名空间里跑, 只看得见会话工作目录与只读工具链,
+    # 内网不可达, 也不能再提权。未启用时退化成原来的直接 bash —— 行为完全一样。
+    argv = _sandbox_argv(command, workdir)
     proc = subprocess.Popen(
-        _shell_argv(command),
-        shell=not _BASH,
-        cwd=get_session_workdir(),
+        argv,
+        shell=False if _sandboxed() else not _BASH,
+        cwd=workdir,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

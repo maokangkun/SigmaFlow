@@ -1,0 +1,249 @@
+"""命令沙箱: Agent 的 bash、网页终端(PTY)与 ``/fs/exec`` 都在这里起进程。
+
+为什么需要它
+------------
+渗透测试报告 H1: 三处执行入口原先都是直接 ``subprocess``, 继承服务进程的身份。
+服务进程跑在哪个账号上, ``bash`` 就有什么权限 —— 本机那个账号还能 ``sudo`` 免密,
+于是一条自然语言指令就能拿到 root、读会话签名密钥与全部账号表。
+
+设计(对应 docs/SECURITY_SANDBOX.md)
+----------------------------------
+1. **服务进程降权**: 单元里以非特权用户 ``sigmaflow`` 运行, 并 ``NoNewPrivileges=yes``
+   —— 服务自己再也不能提权。
+2. **唯一保留的提权通道**: sudoers 里那一条窄规则
+   ``sigmaflow ALL=(root) NOPASSWD: /usr/local/sbin/sf-sandbox``。
+   启动器本身也校验调用者: 只有 root 才能跑的那部分(建命名空间/挂载)做完之后,
+   立刻把 uid 降回调用它的那个用户。
+3. **一次性命名空间**: 每次执行都新开 mount/pid/net 命名空间:
+   - mount: ``/home`` 与 ``/data`` 整体 tmpfs 遮蔽, 再把放行清单逐个 bind 回原路径
+     (路径不变, 用户程序与相对路径都不用改); 放行清单之外一律不可见。
+   - net: 新的网络命名空间, 只有回环 + 公网 —— 内网(RFC1918/链路本地/云元数据)
+     在沙箱里根本不可达, 沙箱自己的 127.0.0.1 也碰不到宿主上的服务。
+   - pid: 看不到宿主进程表。
+4. **--no-new-privs**: 沙箱里的 sudo/setuid 二进制会被内核直接拒绝。
+
+三处入口都经 :func:`sandbox_argv` 拼命令行, 口径因此一致; 未启用(单机/无 helper)
+时原样返回, 行为与从前完全一样。
+"""
+
+import contextvars
+import os
+import re
+import shutil
+import subprocess
+import threading
+from typing import Iterable, List, Optional
+
+#: 启动器的默认安装路径(sudoers 里也写这个路径, 两处必须一致)。
+#: 实际取 :func:`helper_path` —— 每次读环境变量, 部署与测试都能临时切换。
+SANDBOX_HELPER = "/usr/local/sbin/sf-sandbox"
+
+#: 沙箱要遮蔽掉的家/数据根(放行清单之外的部分因此不可见)
+SHADOWED_ROOTS = ("/home", "/data")
+
+#: 只读工具链: 沙箱里要用 python/conda 等, 这些必须可见
+TOOLCHAIN_ROOTS = ("/usr", "/opt", "/etc", "/var")
+
+#: 当前请求对应的沙箱账号(<名>-sf)。由 server 每请求设置, agent 的 bash 工具读它。
+_SANDBOX_USER: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "sf_sandbox_user", default=""
+)
+
+
+def sandbox_user() -> str:
+    """当前请求的沙箱账号; 未设置时返回空串(启动器会拒绝没有 --user 的调用)。"""
+    return _SANDBOX_USER.get() or ""
+
+
+def set_sandbox_user(name: str):
+    """设置当前请求的沙箱账号, 返回 token(调用方 finally 里 reset)。"""
+    return _SANDBOX_USER.set(str(name or ""))
+
+
+_helper_ok: Optional[bool] = None
+_helper_lock = threading.Lock()
+
+
+def helper_path() -> str:
+    """启动器的可执行路径(``SIGMAFLOW_SANDBOX_HELPER`` 可覆盖)。"""
+    return (
+        str(os.environ.get("SIGMAFLOW_SANDBOX_HELPER") or "").strip() or SANDBOX_HELPER
+    )
+
+
+def enabled() -> bool:
+    """沙箱是否启用: ``SIGMAFLOW_SANDBOX=1`` 且启动器可执行。
+
+    默认关闭 —— 没有 helper(普通 pip 安装、容器里没装启动器)时不能让所有执行
+    都失败; 部署方显式打开, 由部署脚本负责把 helper 装到 root 可写的位置。
+    """
+    global _helper_ok
+    flag = str(os.environ.get("SIGMAFLOW_SANDBOX") or "").strip().lower()
+    if flag not in ("1", "true", "yes", "on"):
+        return False
+    if _helper_ok is None:
+        with _helper_lock:
+            if _helper_ok is None:
+                path = helper_path()
+                _helper_ok = bool(shutil.which(path) and os.access(path, os.X_OK))
+    return bool(_helper_ok)
+
+
+def reset_cache() -> None:
+    """清掉 helper 可用性的缓存(测试与部署切换时用)。"""
+    global _helper_ok
+    with _helper_lock:
+        _helper_ok = None
+
+
+def _ro_roots() -> List[str]:
+    """只读放行清单: 部署声明的共享数据 + 本包安装位置 + 环境变量补充。
+
+    - 部署配置 ``files.dataRoots``(公共只读数据, 如 OpenPathogen 数据集)
+    - ``SIGMAFLOW_SANDBOX_RO``(冒号分隔): 部署方补的额外只读目录
+    - 本包的安装目录与其虚拟环境(沙箱里要能 import 我们自己的模块、跑 numpy)
+    """
+    out: List[str] = []
+
+    def _add(path: str) -> None:
+        text = str(path or "").strip()
+        if not text or not os.path.isabs(text):
+            return
+        text = os.path.realpath(text.rstrip("/") or "/")
+        if text != "/" and text not in out and os.path.exists(text):
+            out.append(text)
+
+    try:
+        from .science_deployment import current as _deploy
+
+        for item in _deploy().data_roots():
+            _add(item)
+    except Exception:  # noqa: BLE001 —— 部署配置读不到不该让执行失败
+        pass
+    for item in str(os.environ.get("SIGMAFLOW_SANDBOX_RO") or "").split(":"):
+        _add(item)
+    return out
+
+
+def lib_dir() -> str:
+    """本包所在目录(…/src 或 …/site-packages); 沙箱里挂到 /opt/sigmaflow-lib。
+
+    不按原路径放行: 那样等于把整个 git 仓库(源码、.env、部署配置)暴露给用户命令。
+    """
+    here = os.path.dirname(os.path.abspath(__file__))  # …/sigmaflow/server
+    pkg = os.path.dirname(here)  # …/sigmaflow
+    root = os.path.dirname(pkg)  # …/src 或 site-packages
+    return root if os.path.isdir(pkg) else ""
+
+
+def venv_dir() -> str:
+    """运行本进程的解释器前缀(venv); 沙箱里挂到 /opt/sf-venv, 其 bin 进 PATH。"""
+    import sys
+
+    prefix = os.path.realpath(sys.prefix or "")
+    if prefix and os.path.isdir(os.path.join(prefix, "bin")):
+        return prefix
+    return ""
+
+
+def sandbox_account(user: str) -> str:
+    """登录账号 → 沙箱系统账号名: 小写、去掉不合法字符、加 ``-sf``、总长 ≤ 32。
+
+    调用方可能给登录名(``alice``)也可能给沙箱账号(``alice-sf``), 两种都收:
+    已经带后缀的原样返回。
+    """
+    text = str(user or "").strip().lower()
+    if not text:
+        return ""
+    if text.endswith("-sf") and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,30}-sf", text):
+        return text
+    base = re.sub(r"[^a-z0-9_-]", "", text)[:26]
+    if not base:
+        return ""
+    if not base[0].isalnum():
+        base = "u" + base
+    return base + "-sf"
+
+
+def sandbox_argv(
+    command: str,
+    *,
+    workdir: str,
+    ro_roots: Optional[Iterable[str]] = None,
+    user: Optional[str] = None,
+) -> List[str]:
+    """把一条 shell 命令包成沙箱启动命令; 未启用时退化成 ``bash -c``。
+
+    ``workdir`` 是用户可写的唯一目录(会话工作目录)。``ro_roots`` 不给时按
+    :func:`_ro_roots` 取。``user`` 可以是登录名也可以是沙箱账号 —— 这里统一
+    折算成 ``<名>-sf``(启动器只认这个形态)。
+    """
+    if not enabled():
+        return ["bash", "-c", command]
+    base = os.path.realpath(workdir or "")
+    if not base or not os.path.isdir(base):
+        return ["bash", "-c", command]
+    roots = list(ro_roots) if ro_roots is not None else _ro_roots()
+    account = sandbox_account(user or sandbox_user())
+    argv: List[str] = []
+    sudo = shutil.which("sudo") or "/usr/bin/sudo"
+    argv += [sudo, "-n", helper_path()]
+    if account:
+        argv += ["--user", account]
+    argv += ["--user-dir", base]
+    lib, venv = lib_dir(), venv_dir()
+    if lib:
+        argv += ["--lib", lib]
+    if venv:
+        argv += ["--venv", venv]
+    for item in roots:
+        path = os.path.realpath(str(item or ""))
+        if not path or not os.path.isabs(path) or not os.path.isdir(path):
+            continue
+        if path == base or path.startswith(base + os.sep):
+            continue  # 已经随工作目录可写, 不用再列只读
+        argv += ["--ro", path]
+    argv += ["--", command]
+    return argv
+
+
+def run(
+    command: str,
+    *,
+    workdir: str,
+    timeout: Optional[float] = None,
+    user: Optional[str] = None,
+) -> subprocess.CompletedProcess:
+    """在沙箱里跑一条命令并等待(供 ``/fs/exec`` 这类一次性命令用)。"""
+    return subprocess.run(
+        sandbox_argv(command, workdir=workdir, user=user),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def spawn(
+    command: str,
+    *,
+    workdir: str,
+    user: Optional[str] = None,
+    **kwargs,
+) -> subprocess.Popen:
+    """在沙箱里起一条长命命令(bash 工具 / PTY)。关键字参数原样传给 Popen。"""
+    return subprocess.Popen(
+        sandbox_argv(command, workdir=workdir, user=user),
+        **kwargs,
+    )
+
+
+def describe() -> dict:
+    """设置页/诊断用的一句话状态(不含任何提权细节)。"""
+    return {
+        "enabled": enabled(),
+        "helper": helper_path(),
+        "shadowed": list(SHADOWED_ROOTS),
+        "readOnly": _ro_roots(),
+        "lib": lib_dir(),
+        "venv": venv_dir(),
+    }

@@ -1,0 +1,108 @@
+# 命令沙箱：让每个账号都能用 bash，但只碰得到自己的东西
+
+> 对应渗透测试 H1。设计取舍见文末「为什么不是白名单 / 不是容器」。
+
+## 结构
+
+```
+浏览器 ──► sigmaflow(Web 服务, 系统账号 sigmaflow)
+              │
+              ├─ 普通请求：以 sigmaflow 身份直接处理
+              │
+              └─ 执行命令：sudo -n /usr/local/sbin/sf-sandbox
+                              │  (sudoers 里只有这一条)
+                              ├─ 起一次性 mount/pid 命名空间
+                              ├─ tmpfs 遮蔽 /home 与 /data，再 bind 回放行清单
+                              └─ 降到 <账号>-sf 身份 + --no-new-privs，跑 bash
+                                    ▲
+                                    └─ nft：按 <账号>-sf 的 uid 丢内网/链路本地
+```
+
+三处执行入口都走同一个启动器：
+
+| 入口 | 代码位置 |
+|---|---|
+| Agent 的 `bash` 工具 | `agent/tools.py` → `science_sandbox.sandbox_argv` |
+| 网页终端（PTY） | `server/science_fs.py::_PtySession` → `_pty_argv` |
+| `POST /fs/exec` | `server/science_fs.py::_fs_exec_payload` |
+
+## 沙箱里看得见什么
+
+| 类别 | 路径 | 权限 |
+|---|---|---|
+| 会话工作目录 | `<个人目录>/<项目名>` | 读写 |
+| 共享数据 | `files.dataRoots`（如 OpenPathogen） | 只读 |
+| 工具链 | `/usr`、`/opt`、`/etc`、`/var` | 只读 |
+| 代码库 | `/opt/sigmaflow-lib` ← 真实 `<repo>/src` | 只读 |
+| 虚拟环境 | `/opt/sf-venv` ← 真实 `<repo>/.venv` | 只读 |
+| 其余 | `/home/**`、`/data/**` 未列出的部分 | **不可见** |
+
+服务数据根（`/data/mkk/home/.sigmaflow`：会话签名密钥、账号表、他人配置）与源码
+（`/data/mkk/github`，含 `.env` 与各项目的 key）都在"其余"里 —— 沙箱里 `ls` 都看不到。
+代码库与 venv 不按原路径放行：它们被挂到 `/opt/sigmaflow-lib` 与 `/opt/sf-venv`
+两个中性路径（`PYTHONPATH` / `PATH` 指过去），所以沙箱里连仓库目录名都看不到。
+
+## 网络
+
+沙箱账号 `<名>-sf` 有独立的 nft 规则（按 uid 匹配）：丢 RFC1918 / 链路本地（含云元数据）/
+CGNAT，保留回环与公网，**唯一放行的内网目标是部署自己的 DNS**（本机 `/etc/resolv.conf`
+里的 nameserver，仅 53 端口）—— 没有这条，`pip install` 会因为解析不了域名而全挂。
+
+- 内网数据源（内网模型网关、内部 API）在沙箱里不可达；
+- 公网照常可用，`pip install`、`conda`、下载公开数据不受影响；
+- 规则装在宿主、按 uid 匹配，沙箱里看不到也改不了。
+
+## 降权后的服务账号
+
+| 项 | 值 |
+|---|---|
+| 服务账号 | `sigmaflow`（系统账号，家目录 `/var/lib/sigmaflow`，`/usr/sbin/nologin`） |
+| sudo 权限 | 只有 `sf-sandbox` 与 `sf-account` 两条，无通配、无 shell |
+| 沙箱账号 | 每个登录账号一个 `<名>-sf`，家目录指到 `<publicHome>/<账号>` |
+| 文件属主 | 数据根与个人目录 `sigmaflow:sf-runner`，组可读写（服务读写用户文件） |
+
+## 上线步骤（会短暂停机）
+
+```bash
+# 1) 装账号、helper、sudoers、nft 规则、目录属主（幂等，可反复跑）
+sudo bash scripts/sandbox/setup-sandbox.sh
+
+# 2) 停旧单元、装新单元、切到系统单元
+systemctl --user disable --now sigmaflow-web pathoseer-web
+sudo cp scripts/sandbox/sigmaflow-web.service /etc/systemd/system/
+sudo cp scripts/sandbox/pathoseer-web.service  /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now sigmaflow-web pathoseer-web
+
+# 3) 验证
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:4110/api/health
+sudo -u sigmaflow sudo -n -l | grep -c sf-sandbox     # 应为 2
+```
+
+回滚：把新单元换回 `~/.config/systemd/user/` 下的旧文件（备份在
+`/etc/systemd/system/*.bak-*` 与 `~/.config/systemd/user/*.bak-*`），`daemon-reload`
+后重启即可；sudoers 与 nft 规则可直接删除。
+
+## 应急开关
+
+- `SIGMAFLOW_SANDBOX=0`：三处入口退回原生 bash（行为与改造前完全一致）。
+- 未装 helper 的部署（普通 pip 安装、容器）自动退化成原生 bash —— 不会因为缺
+  helper 而让所有命令失败。
+
+## 为什么不是白名单 / 不是容器
+
+- **白名单（只有管理员能用 bash）**：你要的是每个用户都能用，排除。
+- **每账号一个普通 Linux 账号（不做挂载隔离）**：仓库 775、模型权重 755、别人项目
+  都在可读范围内，等于把 H1 从"root 级"降到"同组用户级"，渗透测试仍判高危。
+- **每会话一个容器**：隔离最好，但本机 docker socket 对服务账号不可用，GPU 需
+  `--gpus` 直通，冷启动成本高；更适合以后做"重任务执行器"，不适合替换交互式 bash。
+- **用户命名空间（bwrap 默认）**：实测 GPU 不可见
+  （`Failed to initialize NVML: GPU access blocked by the operating system`），
+  科研代码用不了 GPU —— 这是选 root 命名空间 + 单条 sudoer 的唯一原因。
+
+## 已知边界
+
+- 8 张 GPU 是共享的：沙箱隔离身份与文件，**不隔离 GPU 配额**，抢卡仍需排队。
+- 沙箱内不能装系统包、不能 `docker`、不能改系统配置 —— 这些本来就不该由普通账号做。
+- 沙箱账号按登录名派生（`alice` → `alice-sf`）：账号改名会生成新沙箱身份，旧身份
+  的家目录不再可达（由部署脚本清理）。

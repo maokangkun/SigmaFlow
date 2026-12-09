@@ -1,0 +1,31 @@
+# PathoSeer Web(系统单元) —— 与 sigmaflow-web 同一套降权与沙箱设置。
+[Unit]
+Description=PathoSeer Agent web (port 4121, deployment config)
+After=network.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sigmaflow
+Group=sigmaflow
+LimitNOFILE=1048576
+WorkingDirectory=/home/maokangkun/pathoseer
+Environment=HOME=/var/lib/sigmaflow
+Environment=PATH=/data/mkk/github/SigmaFlow/.venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=SIGMAFLOW_MULTI_USER=1
+Environment=SIGMAFLOW_SANDBOX=1
+Environment=SIGMAFLOW_SCIENCE_DIR=/home/maokangkun/.sigmaflow/pathoseer
+Environment=SIGMAFLOW_GEOIP_DB=/home/maokangkun/.sigmaflow/science/geo/dbip-city-lite.mmdb
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/data/mkk/github/SigmaFlow/.venv/bin/sigmaflow serve --port 4121 --config /home/maokangkun/pathoseer/pathoseer.json --workers 16
+Restart=on-failure
+RestartSec=5
+ProtectSystem=full
+ProtectHome=no
+PrivateDevices=no
+NoNewPrivileges=no
+StandardOutput=append:/var/log/sigmaflow/pathoseer-web.log
+StandardError=append:/var/log/sigmaflow/pathoseer-web.log
+
+[Install]
+WantedBy=multi-user.target

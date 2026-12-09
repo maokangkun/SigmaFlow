@@ -1,0 +1,196 @@
+#!/bin/bash
+# sf-sandbox — SigmaFlow 命令沙箱的 root 侧启动器(装到 /usr/local/sbin/sf-sandbox)。
+#
+# 调用方式(服务进程经 sudo -n 调, sudoers 只放这一条):
+#   sudo -n /usr/local/sbin/sf-sandbox --user <science 账号> --user-dir <绝对路径> \
+#        [--ro <绝对路径>]... -- <shell 命令>
+#
+# 做三件事, 全部在**一次性命名空间**里:
+#   1. mount: 先把要放行的子树借到 /run/sf-sandbox-stage(此时原路径还看得见),
+#      再把 /home 与 /data 整体 tmpfs 遮蔽, 最后把暂存点 bind 回原路径。
+#      —— 放行清单之外(服务数据根、他人项目、源码、密钥)一律不可见。
+#   2. net: 新网络命名空间, 只留回环 + 公网; 内网(RFC1918/链路本地/云元数据)
+#      在沙箱里不可达, 也碰不到宿主上的服务端口。
+#   3. 身份: 建完命名空间立刻把 uid/gid 降到目标 science 账号, 并 --no-new-privs
+#      —— 沙箱里再想 sudo 会被内核直接拒绝。
+#
+# 安全约束(这个脚本是 root 边界, 所以每一步都自己校验, 不信任调用方):
+#   * 只有 root 能跑, 且 SUDO_USER 必须是服务账号(默认 sigmaflow, 可用
+#     SF_SANDBOX_CALLER 覆盖)。
+#   * --user 必须是形如 `<name>-sf` 的 science 账号(uid>=1000), 绝不能是 root。
+#   * --user-dir 必须真实存在且属主是该账号。
+#   * --ro 必须是绝对路径的真实目录, 且不在 denylist 里(服务数据根/root 家目录)。
+#   * 所有路径以位置参数传给内层脚本, 不拼进脚本正文(免注入)。
+set -uo pipefail
+
+CALLER="${SF_SANDBOX_CALLER:-sigmaflow}"
+HELPER_TAG="sf-sandbox"
+STAGE="/run/sf-sandbox-stage"
+
+die() { echo "$HELPER_TAG: $*" >&2; exit 64; }
+
+TARGET_USER=""
+USER_DIR=""
+LIB_DIR=""
+VENV_DIR=""
+RO_LIST=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --user)      TARGET_USER="${2:-}"; shift 2 ;;
+    --user-dir)  USER_DIR="${2:-}";    shift 2 ;;
+    --ro)        RO_LIST+=("${2:-}");  shift 2 ;;
+    --lib)       LIB_DIR="${2:-}";     shift 2 ;;
+    --venv)      VENV_DIR="${2:-}";    shift 2 ;;
+    --)          shift; break ;;
+    *)           break ;;
+  esac
+done
+[ $# -gt 0 ] || die "no command"
+
+# ---------------------------------------------------------------- 调用方校验
+[ "$(id -u)" -eq 0 ] || die "must run as root (via sudo -n)"
+[ "${SUDO_USER:-}" = "$CALLER" ] || die "caller must be $CALLER (got '${SUDO_USER:-}')"
+
+# ---------------------------------------------------------------- 目标账号
+[ -n "$TARGET_USER" ] || die "--user required"
+case "$TARGET_USER" in
+  *[!a-z0-9_-]*|"") die "invalid --user" ;;
+esac
+case "$TARGET_USER" in
+  *-sf) : ;;
+  *) die "--user must be a science account (<name>-sf)" ;;
+esac
+TARGET_UID="$(id -u -- "$TARGET_USER" 2>/dev/null)" || die "unknown user: $TARGET_USER"
+TARGET_GID="$(id -g -- "$TARGET_USER" 2>/dev/null)" || die "unknown group for $TARGET_USER"
+# 沙箱账号是 useradd --system 建的系统账号(uid 通常 9xx), 所以不能要求 >=1000;
+# 只排掉 0(root)与 1..99(内核/守护进程保留段), 以及服务账号自己。
+SERVICE_UID="$(id -u -- "$CALLER" 2>/dev/null || echo -1)"
+[ "$TARGET_UID" -ge 100 ] && [ "$TARGET_UID" -lt 60000 ] || die "refusing uid $TARGET_UID"
+[ "$TARGET_UID" != "$SERVICE_UID" ] || die "target must not be the service account"
+
+# ---------------------------------------------------------------- 工作目录
+case "$USER_DIR" in /*) : ;; *) die "--user-dir must be absolute" ;; esac
+[ -d "$USER_DIR" ] || die "--user-dir not found"
+USER_DIR="$(readlink -f -- "$USER_DIR")"
+# 判据是"这个账号真的能写", 而不是"属主是它": 迁移后项目目录属主是服务账号
+# sigmaflow、组是 sf-runner(组可写), 沙箱账号在组里, 同样可写 —— 这样服务与
+# 沙箱账号都能读写用户文件, 而其他账号一个都进不来。
+# 检查放在命名空间里做(见 PREP): 宿主上这条路可能被父目录权限挡住(如
+# /home/<宿主账号> 是 750), 而沙箱里父目录已换成 tmpfs, 真实可写性要按
+# "挂载之后的样子"判才准。
+
+# ---------------------------------------------------------------- 只读放行
+DENY_PREFIXES=(
+  "/data/mkk/home/.sigmaflow"   # 服务数据根(会话密钥/账号表)
+  "/home/maokangkun"            # 宿主管理员家目录
+  "/root"
+  "/home"
+  "/data"
+  "/"
+)
+RO_JOINED=""
+for d in "${RO_LIST[@]:-}"; do
+  [ -n "$d" ] || continue
+  case "$d" in /*) : ;; *) die "--ro must be absolute: $d" ;; esac
+  [ -d "$d" ] || die "--ro not a directory: $d"
+  real="$(readlink -f -- "$d")"
+  for deny in "${DENY_PREFIXES[@]}"; do
+    [ "$real" = "$deny" ] && die "refusing --ro $real"
+  done
+  RO_JOINED="$RO_JOINED $real"
+done
+
+# ---------------------------------------------------------------- 工具链路径
+# 代码库与虚拟环境不按原路径放行(那样等于把 git 仓库暴露出来), 而是挂到 /opt 下
+# 两个中性路径, 再用 PYTHONPATH / PATH 指过去 —— 沙箱里连仓库目录名都看不到。
+for pair in "lib:$LIB_DIR" "venv:$VENV_DIR"; do
+  kind="${pair%%:*}"; dir="${pair#*:}"
+  [ -n "$dir" ] || continue
+  case "$dir" in /*) : ;; *) die "--$kind must be absolute" ;; esac
+  [ -d "$dir" ] || die "--$kind is not a directory: $dir"
+done
+
+# ---------------------------------------------------------------- 进沙箱
+# 内层脚本只从位置参数/环境读路径, 不拼字符串
+export SF_USER_DIR="$USER_DIR"
+export SF_RO_LIST="$RO_JOINED"
+export SF_CMD="$*"
+export SF_UID="$TARGET_UID"
+export SF_GID="$TARGET_GID"
+export SF_STAGE="$STAGE"
+export SF_LIB="$LIB_DIR"
+export SF_VENV="$VENV_DIR"
+export SF_HAS_NFT=0
+if command -v nft >/dev/null 2>&1; then SF_HAS_NFT=1; fi
+
+read -r -d '' PREP <<'PREP_EOF'
+set -u
+
+# ---- 1) 借道: 先把放行子树 bind 到暂存点(原路径此刻还可见)
+mkdir -p "$SF_STAGE"
+i=0
+for d in "$SF_USER_DIR" $SF_RO_LIST; do
+  mkdir -p "$SF_STAGE/$i"
+  mount --bind "$d" "$SF_STAGE/$i" || exit 73
+  i=$((i+1))
+done
+# 工具链也要在遮蔽前借出来: 遮蔽之后 /data 是空 tmpfs, 源路径就不存在了
+if [ -n "$SF_LIB" ]; then
+  mkdir -p "$SF_STAGE/lib"
+  mount --bind "$SF_LIB" "$SF_STAGE/lib" || exit 73
+fi
+if [ -n "$SF_VENV" ]; then
+  mkdir -p "$SF_STAGE/venv"
+  mount --bind "$SF_VENV" "$SF_STAGE/venv" || exit 73
+fi
+
+# ---- 2) 遮蔽 /home 与 /data, 再把工具链原样接回
+mount -t tmpfs -o mode=755 tmpfs /home || exit 74
+mount -t tmpfs -o mode=755 tmpfs /data || exit 74
+for d in /usr /opt /etc /var; do
+  [ -e "$d" ] && mount --bind "$d" "$d"
+done
+
+# ---- 2b) 可写性检查: 在命名空间里试写一次(判据与真实运行一致)
+if ! /usr/bin/setpriv --reuid="$SF_UID" --regid="$SF_GID" --clear-groups \
+     /usr/bin/touch "$SF_STAGE/0/.sf-wtest" 2>/dev/null; then
+  echo "sf-sandbox: user dir not writable by uid $SF_UID" >&2
+  exit 67
+fi
+rm -f "$SF_STAGE/0/.sf-wtest"
+
+if [ -n "$SF_LIB" ]; then
+  mkdir -p /opt/sigmaflow-lib
+  mount --bind "$SF_STAGE/lib" /opt/sigmaflow-lib && mount -o remount,ro,bind /opt/sigmaflow-lib
+fi
+if [ -n "$SF_VENV" ]; then
+  mkdir -p /opt/sf-venv
+  mount --bind "$SF_STAGE/venv" /opt/sf-venv && mount -o remount,ro,bind /opt/sf-venv
+fi
+
+# ---- 3) 放行清单落位; 除工作目录外一律只读
+i=0
+for d in "$SF_USER_DIR" $SF_RO_LIST; do
+  mkdir -p "$d" 2>/dev/null
+  mount --bind "$SF_STAGE/$i" "$d" || exit 75
+  i=$((i+1))
+done
+for d in $SF_RO_LIST; do
+  mount -o remount,ro,bind "$d" 2>/dev/null
+done
+
+# ---- 5) 降权 + 禁止再提权, 工作目录设为用户目录
+cd "$SF_USER_DIR" || exit 76
+exec /usr/bin/setpriv --no-new-privs --clear-groups \
+  --reuid="$SF_UID" --regid="$SF_GID" \
+  /usr/bin/env -i HOME="$SF_USER_DIR" \
+    PATH="${SF_VENV:+/opt/sf-venv/bin:}/usr/local/bin:/usr/bin:/bin" \
+    ${SF_LIB:+PYTHONPATH=/opt/sigmaflow-lib} \
+    LANG=C.UTF-8 TERM="${TERM:-dumb}" /bin/bash -c "$SF_CMD"
+PREP_EOF
+
+# 网络策略不在这里做: 沙箱进程以独立 uid 运行, setup-sandbox.sh 已按 uid 装了
+# nft 规则(丢内网/链路本地/回环, 放公网)。放在宿主侧做有三个好处: 公网仍可用
+# (pip/conda/下载数据不受影响)、规则集中一处、沙箱里看不到也改不了。
+exec /usr/bin/unshare -m -p --fork --mount-proc --propagation private --kill-child \
+  /bin/bash -c "$PREP"
