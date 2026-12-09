@@ -4925,7 +4925,11 @@ CS.liveBlocks = {
     // 身份已知: 切到该账号自己的本地缓存桶(换账号不继承上一位用户)
     try {
       const uname = (CS.state.me && CS.state.me.user && CS.state.me.user.name) || '';
-      if (CS.adoptUser(uname)) CS.ui.conversations = [];
+      // 换桶 = 整个 CS.state 被重置(defaults + 该桶落盘内容)。启动早期那次
+      // applyRoute 已经发起的回源, 成果随 state 一起没了, 而去重标记还在 ——
+      // 不清掉的话, 身份确定后那次 applyRoute 会以为"已经拉过"而不再回源,
+      // 刷新直落 #/chat/<id> 就永远是空态(用户: 切走再切回才好)。
+      if (CS.adoptUser(uname)) { CS.ui.conversations = []; refreshedRuns.clear(); }
     } catch (e) { /* 缓存隔离失败不挡启动 */ }
     // 待发附件随账号桶: 身份确认后再读(此前读的是"上一位使用者"的指针桶)
     try { CS._restoreUploads(); } catch { /* 同上 */ }
@@ -4942,10 +4946,22 @@ CS.liveBlocks = {
     // 探测失败(网络/5xx)时 me 仍为 null: 此前这里不再渲染, 待定启动层会
     // 残留成"一直正在启动" —— 现在重画一次落回真实页面
     if (me === null) CS.render();
-    // 多用户已登录(或单用户): 刷新直落的非 auth 路由在此恢复正常视图
-    // (boot 门禁在 me 未就绪时可能把当前路由误判为 auth, 见下)
-    if (CS.ui.route === 'auth' && location.hash !== '#/auth' && location.hash !== '#/login') {
-      CS.ui.route = applyRoute(); CS.render();
+    // 身份确定后再对齐一次地址栏路由 —— 地址栏是权威。
+    //
+    // 不能只在 route==='auth' 时做: 启动早期那次 applyRoute(模块求值末尾)跑在
+    // adoptUser **之前**, 而 adoptUser 换账号缓存桶时会把 CS.state 整体重置
+    // (defaults + 该桶落盘内容), 于是 currentRunId 被桶里"上一次保存时"的值
+    // 覆盖。后果就是刷新直落 #/chat/<id> 时 currentRunId 变 null —— 页面落到
+    // 空态"开始一个新的科研任务", 用户切到别的页面再切回来(走 hashchange →
+    // applyRoute)才恢复。桶里的 currentRunId 与地址栏无关, 不该赢。
+    //
+    // 已登录(或单用户)时无条件重跑 applyRoute: 它对同一个 id 是幂等的
+    // (loadRemoteConversation 由 refreshedRuns 去重), 而漏跑一次就要用户手点。
+    if (!(CS.ui.route === 'auth' && (location.hash === '#/auth' || location.hash === '#/login'))) {
+      const barRoute = applyRoute();
+      if (barRoute !== CS.ui.route || CS.state.currentRunId !== (parseHash().id || null)) {
+        CS.ui.route = barRoute; CS.render();
+      }
     }
     if (ssoWelcome && me && me.user && me.user.name) CS.toast(ssoWelcome);
     CS.agent.loadModels();
