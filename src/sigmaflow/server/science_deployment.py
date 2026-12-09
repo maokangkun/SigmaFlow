@@ -15,6 +15,8 @@
       "systemPrompt": {"firstLine": "You are a pathogen expert.",
                        "prompt": "<完整系统提示词, 优先于 firstLine>"},
       "files":   {"publicHome": "/srv/pathoseer-home"},
+      "sandbox": {"enabled": true,
+                  "readOnly": ["/data/miniconda3", "/data/dataset/bio"]},
       "home":    {"cards": [{"title": "病原体识别", "icon": "virus",
                              "prompt": "<内置提示词, 点击卡片即填入输入框, 不自动运行>"}]}
     }
@@ -38,6 +40,12 @@
 ``files`` 面向对外部署: 指定后每个用户只能看到自己的个人目录
 ``<publicHome>/<user>`` —— 项目默认在里面建同名文件夹(目录选项不再提供),
 非项目会话的工作目录也限制在该个人目录内。不配置时行为不变(仍可在 ~ 下选目录)。
+
+``sandbox`` 是命令沙箱的**配置关口, 默认关闭**: 不写时三处执行入口(bash 工具 /
+PTY 终端 / /fs/exec)都跑原生 bash, 与改造前逐字一致; 需要隔离的部署显式打开。
+打开后 ``sandbox.readOnly`` 列的目录会一并放行成只读(数据集、conda 安装、模型缓存),
+与 ``files.dataRoots`` 合并进启动器的 ``--ro``。环境变量 ``SIGMAFLOW_SANDBOX``
+(1/0)是部署期应急开关, 优先级高于配置。详见 docs/SECURITY_SANDBOX.md。
 
 设计取舍: 只做"收窄"不做"新增" —— 配置能关掉功能和页面、改文案与默认值,
 但不会凭空造出新页面。未知字段直接忽略, 拼错的开关不会把服务弄坏。
@@ -326,6 +334,36 @@ class Deployment:
         feats = self.raw.get("features") or {}
         value = feats.get(name)
         return default if not isinstance(value, bool) else value
+
+    # ---- 命令沙箱(默认关闭的配置关口)
+    def sandbox_enabled(self) -> bool:
+        """命令沙箱开关(``sandbox.enabled``), **默认关闭**。
+
+        关闭时三处执行入口(bash 工具 / PTY 终端 / /fs/exec)都直接跑原生 bash,
+        行为与该改造前完全一致; 打开需要宿主上装好启动器(sf-sandbox)与建号脚本
+        (sf-account), 见 docs/SECURITY_SANDBOX.md。
+
+        环境变量 ``SIGMAFLOW_SANDBOX`` 可覆盖(部署期临时开关与测试), 优先级更高
+        —— 判定点在 ``science_sandbox.enabled()``。
+        """
+        raw = self.raw.get("sandbox") or {}
+        value = raw.get("enabled") if isinstance(raw, dict) else None
+        return value if isinstance(value, bool) else False
+
+    def sandbox_roots(self) -> List[str]:
+        """沙箱里放行成**只读**的额外目录(``sandbox.readOnly``)。
+
+        与 ``files.dataRoots`` 合在一起进启动器的 ``--ro``(两者都不进"不可见"区);
+        只收绝对路径, 去重保序。
+        """
+        raw = self.raw.get("sandbox") or {}
+        items = raw.get("readOnly") if isinstance(raw, dict) else None
+        out: List[str] = []
+        for item in items or []:
+            text = str(item or "").strip()
+            if text and os.path.isabs(text) and text not in out:
+                out.append(text.rstrip("/") or "/")
+        return out
 
     # ---- 自助注册
     def self_register(self) -> bool:

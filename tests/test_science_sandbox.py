@@ -24,6 +24,8 @@ def _fresh(monkeypatch):
     monkeypatch.delenv("SIGMAFLOW_SANDBOX_RO", raising=False)
     monkeypatch.setattr(sb, "_LAST_BOUND", "")
     monkeypatch.setattr(sb, "_known_accounts", set())
+    # 配置关口的默认是"关闭": 每条用例自己决定要不要开(下表用例都用 env 显式开)
+    monkeypatch.setattr(sb, "_config_flag", lambda: None)
     sb._SANDBOX_USER.set("")  # 上下文变量不会随 monkeypatch 复位, 每条用例自己清
     sb.reset_cache()
     yield
@@ -39,6 +41,49 @@ def test_disabled_by_default_and_falls_back_to_plain_bash(monkeypatch, tmp_path)
         "-c",
         "echo hi",
     ]
+
+
+def test_disabled_when_neither_config_nor_env_says_yes(monkeypatch, tmp_path):
+    """配置关口: 配置与 env 都没表态时**关闭**(默认关闭, 由部署显式打开)。"""
+    helper = tmp_path / "sf-sandbox"
+    helper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    helper.chmod(0o755)
+    monkeypatch.setenv("SIGMAFLOW_SANDBOX_HELPER", str(helper))
+    monkeypatch.delenv("SIGMAFLOW_SANDBOX", raising=False)
+    monkeypatch.setattr(sb, "_config_flag", lambda: None)
+    sb.reset_cache()
+    assert sb.enabled() is False
+
+
+def test_config_can_enable_and_env_overrides_both_ways(monkeypatch, tmp_path):
+    """优先级: 环境变量 > 配置 sandbox.enabled > 关闭。"""
+    helper = tmp_path / "sf-sandbox"
+    helper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    helper.chmod(0o755)
+    monkeypatch.setenv("SIGMAFLOW_SANDBOX_HELPER", str(helper))
+
+    monkeypatch.delenv("SIGMAFLOW_SANDBOX", raising=False)
+    monkeypatch.setattr(sb, "_config_flag", lambda: True)
+    sb.reset_cache()
+    assert sb.enabled() is True
+
+    monkeypatch.setenv("SIGMAFLOW_SANDBOX", "0")  # 部署期应急关闭仍能压过配置
+    sb.reset_cache()
+    assert sb.enabled() is False
+
+    monkeypatch.setenv("SIGMAFLOW_SANDBOX", "1")
+    monkeypatch.setattr(sb, "_config_flag", lambda: False)
+    sb.reset_cache()
+    assert sb.enabled() is True
+
+
+def test_config_enabled_still_requires_executable_helper(monkeypatch, tmp_path):
+    """配置打开但机器上没装启动器时仍按关闭处理(不让所有命令失败)。"""
+    monkeypatch.delenv("SIGMAFLOW_SANDBOX", raising=False)
+    monkeypatch.setenv("SIGMAFLOW_SANDBOX_HELPER", str(tmp_path / "missing"))
+    monkeypatch.setattr(sb, "_config_flag", lambda: True)
+    sb.reset_cache()
+    assert sb.enabled() is False
 
 
 def test_enabled_requires_an_executable_helper(monkeypatch, tmp_path):

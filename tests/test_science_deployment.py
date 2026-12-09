@@ -41,6 +41,45 @@ def test_defaults_when_no_config(monkeypatch):
     }
 
 
+def test_sandbox_is_a_config_gate_off_by_default(tmp_path, monkeypatch):
+    """命令沙箱是配置关口: 不写就**关闭**, 写了 sandbox.enabled 才打开。"""
+    monkeypatch.delenv("SIGMAFLOW_DEPLOYMENT", raising=False)
+    monkeypatch.delenv("SIGMAFLOW_SANDBOX", raising=False)
+    assert dep.load(None).sandbox_enabled() is False
+
+    off = dep.load(_cfg(tmp_path, {"sandbox": {"enabled": False}}))
+    assert off.sandbox_enabled() is False
+    on = dep.load(_cfg(tmp_path, {"sandbox": {"enabled": True}}))
+    assert on.sandbox_enabled() is True
+    # 形态不对(字符串/列表)按"未配置"处理 —— 拼错的配置不会把服务弄坏
+    assert (
+        dep.load(_cfg(tmp_path, {"sandbox": {"enabled": "yes"}})).sandbox_enabled()
+        is False
+    )
+
+
+def test_sandbox_read_only_roots_are_absolute_and_deduped(tmp_path, monkeypatch):
+    """sandbox.readOnly: 只收绝对路径, 去重保序(它们进启动器的 --ro)。"""
+    monkeypatch.delenv("SIGMAFLOW_DEPLOYMENT", raising=False)
+    assert dep.load(None).sandbox_roots() == []
+    cfg = {
+        "sandbox": {
+            "enabled": True,
+            "readOnly": [
+                "/data/mkk/dataset/bio/",
+                "/data/mkk/miniconda3",
+                "relative/x",
+                42,
+                "/data/mkk/dataset/bio",
+            ],
+        }
+    }
+    assert dep.load(_cfg(tmp_path, cfg)).sandbox_roots() == [
+        "/data/mkk/dataset/bio",
+        "/data/mkk/miniconda3",
+    ]
+
+
 def test_full_config(tmp_path, monkeypatch):
     monkeypatch.delenv("SIGMAFLOW_DEPLOYMENT", raising=False)
     d = dep.load(

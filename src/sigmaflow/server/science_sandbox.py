@@ -98,15 +98,43 @@ def helper_path() -> str:
     )
 
 
-def enabled() -> bool:
-    """沙箱是否启用: ``SIGMAFLOW_SANDBOX=1`` 且启动器可执行。
+_TRUE = ("1", "true", "yes", "on")
+_FALSE = ("0", "false", "no", "off")
 
-    默认关闭 —— 没有 helper(普通 pip 安装、容器里没装启动器)时不能让所有执行
-    都失败; 部署方显式打开, 由部署脚本负责把 helper 装到 root 可写的位置。
+
+def _config_flag() -> Optional[bool]:
+    """部署配置里的开关(``sandbox.enabled``); 未配置/读不到时 None。
+
+    配置是**关口**, 环境变量只是部署期覆盖: 两者都没表态时按**关闭**处理。
+    这条路径每次都读一次部署对象(进程内单例, 无 IO), 所以改配置重启即生效。
+    """
+    try:
+        from .science_deployment import current as _deploy
+
+        return _deploy().sandbox_enabled()
+    except Exception:  # noqa: BLE001 —— 配置读不到按"未表态"处理
+        return None
+
+
+def enabled() -> bool:
+    """沙箱是否启用: 配置 ``sandbox.enabled``(或环境变量覆盖)为真, 且启动器可执行。
+
+    默认**关闭** —— 这是配置关口而不是常量: 没有 helper(普通 pip 安装、容器里没装
+    启动器)、或用不到隔离的部署, 不让所有执行都失败; 需要隔离的部署(pathoseer)
+    在配置里显式打开, 由部署脚本把 helper 装到 root 可写的位置。
+
+    优先级: 环境变量 ``SIGMAFLOW_SANDBOX`` > 配置 ``sandbox.enabled`` > 关闭。
     """
     global _helper_ok
-    flag = str(os.environ.get("SIGMAFLOW_SANDBOX") or "").strip().lower()
-    if flag not in ("1", "true", "yes", "on"):
+    env = str(os.environ.get("SIGMAFLOW_SANDBOX") or "").strip().lower()
+    if env in _TRUE:
+        flag = True
+    elif env in _FALSE:
+        flag = False
+    else:
+        configured = _config_flag()
+        flag = bool(configured) if configured is not None else False
+    if not flag:
         return False
     if _helper_ok is None:
         with _helper_lock:
@@ -143,7 +171,11 @@ def _ro_roots() -> List[str]:
     try:
         from .science_deployment import current as _deploy
 
-        for item in _deploy().data_roots():
+        dep = _deploy()
+        for item in dep.data_roots():
+            _add(item)
+        # sandbox.readOnly: 数据集/工具链这类"沙箱里要用但不该改"的目录
+        for item in dep.sandbox_roots():
             _add(item)
     except Exception:  # noqa: BLE001 —— 部署配置读不到不该让执行失败
         pass
@@ -375,8 +407,12 @@ def spawn(
 
 def describe() -> dict:
     """设置页/诊断用的一句话状态(不含任何提权细节)。"""
+    env = str(os.environ.get("SIGMAFLOW_SANDBOX") or "").strip().lower()
+    source = "env" if env in _TRUE + _FALSE else "config"
     return {
         "enabled": enabled(),
+        "decidedBy": source,
+        "config": _config_flag(),
         "helper": helper_path(),
         "shadowed": list(SHADOWED_ROOTS),
         "readOnly": _ro_roots(),

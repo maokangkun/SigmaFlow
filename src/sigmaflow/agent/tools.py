@@ -157,6 +157,24 @@ def _shell_argv(command: str):
     return [_BASH, "-c", command] if _BASH else command
 
 
+# 与 server/science_sandbox.SHADOWED_ROOTS 同一口径: 沙箱把这几个根整体换成 tmpfs,
+# 只有放行清单里的子树能 bind 回来。因此"工作目录在这些根之外"就等于"沙箱里根本
+# 不存在" —— 必须退回原生执行, 否则用户选 /srv、/mnt 之类的工作目录时, 沙箱里的
+# cd 会失败(或更糟: 在别处跑)。
+_SANDBOX_COVERED_ROOTS = ("/home", "/data")
+
+
+def _sandbox_covers(workdir: str) -> bool:
+    """工作目录是否落在沙箱能表达的位置(即在被遮蔽的根之下)。"""
+    try:
+        real = os.path.realpath(str(workdir or ""))
+    except Exception:  # noqa: BLE001
+        return False
+    if not real or not os.path.isabs(real):
+        return False
+    return any(real == r or real.startswith(r + os.sep) for r in _SANDBOX_COVERED_ROOTS)
+
+
 def _sandboxed() -> bool:
     """当前进程是否挂了沙箱(服务端启用时)。
 
@@ -181,7 +199,7 @@ def _sandbox_argv(command: str, workdir: str) -> list:
     try:
         from ..server.science_sandbox import current_account, sandbox_argv
 
-        if enabled_or_false():
+        if enabled_or_false() and _sandbox_covers(workdir):
             return sandbox_argv(
                 command, workdir=workdir, user=current_account() or None
             )

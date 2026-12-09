@@ -993,14 +993,19 @@ def _effective_system_prompts() -> tuple:
     from .science_deployment import augment_system_prompt
 
     system, sub_system = _default_system_prompts()
+    # _default_system_prompts 已经拼过部署的末尾追加段(systemPrompt.append/appendFiles),
+    # 这里**不能再拼一次**: 之前两处都调 augment_system_prompt, 结果每一段都出现两遍
+    # (实测 系统安全边界 / 科研环境和工具说明 各 3 次), 系统提示词白涨约 10K 字符。
+    # settings 页的自定义提示词覆盖的是"底座", 追加段属于底座的一部分, 所以在覆盖后
+    # 重新拼一次 —— 且只在这里拼。
     cfg = _load_system_prompt_config()
     if cfg.get("enabled"):
         custom = str(cfg.get("prompt") or "").strip()
         if custom:
             listing = _agent_tools_module().skill_loader.get_descriptions()
             system = f"{custom}\n\n{listing}"
-    # 部署的末尾追加段在 settings 覆盖之后也要生效(它属于底座, 不属于用户覆盖)
-    system = augment_system_prompt(system)
+            # 覆盖后重拼: 追加段在覆盖之后也必须生效; 未覆盖时上面已经拼过, 不重复
+            system = augment_system_prompt(system)
     return system, sub_system
 
 

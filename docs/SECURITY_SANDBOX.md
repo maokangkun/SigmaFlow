@@ -115,11 +115,42 @@ sudo -u sigmaflow sudo -n -l | grep -c sf-sandbox     # 应为 2
 - 建不出来时命令仍以服务进程身份执行（有 `[sandbox] 严重: …未经隔离` 告警）——
   这是"可用"与"隔离"之间刻意的取舍，日志里能查到。
 
-## 应急开关
+## 开关：配置关口，默认关闭
 
-- `SIGMAFLOW_SANDBOX=0`：三处入口退回原生 bash（行为与改造前完全一致）。
-- 未装 helper 的部署（普通 pip 安装、容器）自动退化成原生 bash —— 不会因为缺
-  helper 而让所有命令失败。
+沙箱是**部署配置的关口**（`sandbox` 段），默认关闭：
+
+```json
+{
+  "sandbox": {
+    "enabled": true,
+    "readOnly": ["/data/mkk/miniconda3", "/data/mkk/dataset/bio"]
+  }
+}
+```
+
+| 项 | 作用 |
+|---|---|
+| `sandbox.enabled` | 打开三处入口（bash 工具 / PTY / `/fs/exec`）的沙箱。不写＝关闭，行为与改造前逐字一致 |
+| `sandbox.readOnly` | 额外放行成**只读**的目录（数据集、conda 安装、模型缓存）。绝对路径、去重保序；与 `files.dataRoots` 合并进启动器的 `--ro` |
+
+优先级：环境变量 `SIGMAFLOW_SANDBOX`（1/0）> 配置 `sandbox.enabled` > 关闭。
+环境变量是部署期应急开关，改配置重启即生效（每次判定都读进程内的部署对象，无 IO）。
+
+**即使打开，机器上没装启动器（sf-sandbox）时仍按关闭处理** —— 不会因为缺 helper
+而让所有命令失败。
+
+### 工作目录必须在被遮蔽的根之下
+
+启动器把 `/home`、`/data` 整体换成 tmpfs，只把放行清单 bind 回来。工作目录若落在
+这两个根之外（例如 `/srv`、`/mnt`），沙箱里它**根本不存在**，所以 `_sandbox_argv`
+会退回原生执行。要放行这类外面的目录，先把它挪进 `/home` 或 `/data`，再写进
+`sandbox.readOnly`。
+
+### 为什么 PathoSeer 打开、其它部署默认关
+
+科研工具链（conda 环境、数据库、模型权重）都装在 `/data/mkk` 下，多用户共享一台
+8 卡机 —— 隔离身份与文件边界比"省事"重要；而普通 pip 安装、容器部署既没有 helper
+也常常只有一个用户，默认关闭可以避免"装完发现每条命令都失败"。
 
 ## 为什么不是白名单 / 不是容器
 
