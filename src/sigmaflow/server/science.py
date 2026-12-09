@@ -2477,6 +2477,26 @@ class ScienceAPI:
 
         @router.get("/logs")
         async def logs_tail(tail: int = 500, q: str = ""):
+            """服务端日志尾部。
+
+            日志里有所有用户的路径、会话与异常栈, 不是"自己的数据": 多用户部署下
+            只有管理员能读。普通用户拿到的是一句说明(而不是 403), 因为前端
+            "日志与反馈"页对所有账号开放, 只是这一块对普通账号留空。
+            """
+            if _multi_user():
+                from .science_admin_api import _is_admin
+
+                try:
+                    is_admin = _is_admin(_current_user())
+                except Exception:  # noqa: BLE001
+                    is_admin = False
+                if not is_admin:
+                    return {
+                        "file": "",
+                        "total": 0,
+                        "lines": [],
+                        "hint": "服务端日志仅管理员可查看；反馈可以直接在下方提交。",
+                    }
             return await asyncio.to_thread(_read_log_tail, tail, q)
 
         @router.post("/feedback")

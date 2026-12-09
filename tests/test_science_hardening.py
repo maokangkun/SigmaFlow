@@ -550,3 +550,26 @@ def test_project_pointing_at_data_root_cannot_read_secrets(monkeypatch, tmp_path
     assert not ok_proj.get("dirBlocked")
     body = fs_mod._fs_file_payload(ok_proj, "notes.md")
     assert "hi" in body.get("content", "")
+
+
+# ------------------------------------------------------------------ 服务端日志
+
+
+def test_server_logs_are_admin_only(monkeypatch, tmp_path):
+    """日志里有所有用户的路径与异常栈: 多用户下普通账号不该读到。"""
+    _isolate(monkeypatch, tmp_path)
+    log = tmp_path / "science" / "web.log"
+    log.write_text("alice 的项目路径 /home/alice/secret\n", encoding="utf-8")
+    monkeypatch.setenv("SIGMAFLOW_LOG_FILE", str(log))
+
+    api = object.__new__(ScienceAPI)
+    router = APIRouter(prefix="/api")
+    ScienceAPI._register_system_routes(api, router)
+    app = FastAPI()
+    app.include_router(router)
+    c = TestClient(app, raise_server_exceptions=False)
+    c.cookies.update(_cookie("alice"))
+
+    body = c.get("/api/logs?tail=10").json()
+    assert body["lines"] == [] and body["hint"], body
+    assert "alice" not in str(body), body
