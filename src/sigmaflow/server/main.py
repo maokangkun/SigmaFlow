@@ -1,7 +1,8 @@
 from pathlib import Path
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, Request, WebSocketException
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.requests import HTTPConnection
 from starlette.responses import FileResponse
 from starlette.status import HTTP_404_NOT_FOUND
 
@@ -42,27 +43,11 @@ class _GuardedWorkspaceStatic(StaticFiles):
         from .science_common import _multi_user
 
         if _multi_user():
-            # StaticFiles 无 Request 对象: 从 asgi scope 原始头解析会话 cookie
-            from http.cookies import SimpleCookie
+            # 复用 _cookie_user(scope): 遍历全部 Cookie 头(兼容 HTTP/2 多头拆分),
+            # 与 _auth_http 保持完全一致的会话解析口径。
+            from .science_auth import _cookie_user
 
-            cookie = next(
-                (
-                    v.decode("latin-1")
-                    for k, v in (scope.get("headers") or [])
-                    if k == b"cookie"
-                ),
-                "",
-            )
-            jar = SimpleCookie()
-            try:
-                jar.load(cookie)
-            except Exception:  # noqa: BLE001 — 畸形 cookie 视为未登录
-                pass
-            from .science_auth import _session_cookie_name, _user_from_token
-
-            raw = jar.get(_session_cookie_name(), None)
-            token = raw.value if raw else ""
-            if not (token and _user_from_token(token)):
+            if not _cookie_user(scope):
                 from starlette.exceptions import HTTPException as _HE
                 from starlette.status import HTTP_401_UNAUTHORIZED
 
@@ -167,16 +152,31 @@ class PipelineServer:
         from fastapi import HTTPException
         from fastapi.responses import FileResponse
 
+        from .science import _auth_http, _check_origin, _current_user
+
         async def mod_ui_asset(mod_id: str, file_path: str):
             rec = MODS.host.registry.get(mod_id)
-            if rec is None or rec.state != "enabled" or rec.path is None:
-                # core 虚拟记录(path=None)没有磁盘目录: 按不存在处理, 不是 500
+            if (
+                rec is None
+                or rec.state != "enabled"
+                or rec.path is None
+                or not rec.manifest.capabilities.ui
+            ):
+                # core 虚拟记录(path=None)或未声明 ui 能力的 mod: 按不存在处理
                 raise HTTPException(status_code=404, detail="unknown mod")
+            # 可见边界与 /api/mods/ui/registry 一致: 注册表按用户出单(他人自装的 mod
+            # 不出单), 资源端点此前只看全局 state —— 未登录者与别的用户都能凭 mod id
+            # 取到用户自装 mod 的 ui/ 文件。只做 O(1) 的属主比对, 不读用户状态文件。
+            if (
+                rec.origin.startswith("user:")
+                and rec.origin != f"user:{_current_user()}"
+            ):
+                raise HTTPException(status_code=404, detail="not found")
             root = (rec.path / "ui").resolve()
             target = (root / file_path).resolve()
             if not str(target).startswith(str(root) + "/") or not target.is_file():
                 raise HTTPException(status_code=404, detail="not found")
-            return FileResponse(target)
+            return FileResponse(target, headers={"X-Content-Type-Options": "nosniff"})
 
         api = PipelineAPI(pipeline_manager)
         task = TaskAPI(pipeline_manager)
@@ -198,8 +198,35 @@ class PipelineServer:
         admin = AdminAPI(pipeline_manager)
         science = ScienceAPI()
 
-        self.app.include_router(api.router)
-        self.app.include_router(task.router)
+        # 旧 pipeline/任务路由(ComfyUI 时代)自身不挂鉴权与同源校验: 多用户下
+        # /api/update(可达 update_pipe -> eval)、/api/run、/task 与 /ws 曾对未登录者
+        # 敞开。用 HTTPConnection 统一守卫 HTTP 与 WebSocket(单用户仅拦跨源写/WS,
+        # 多用户额外要求有效 science 会话)。
+        async def _legacy_guard(conn: HTTPConnection) -> None:
+            from .science_auth import _cookie_user
+            from .science_common import _multi_user
+
+            scope_type = conn.scope.get("type")
+            if scope_type == "websocket":
+                origin = conn.headers.get("origin")
+                host = conn.headers.get("host", "")
+                if origin and origin not in (f"http://{host}", f"https://{host}"):
+                    raise WebSocketException(
+                        code=1008, reason="Cross-origin WebSocket rejected"
+                    )
+                if _multi_user() and not _cookie_user(conn):
+                    raise WebSocketException(code=1008, reason="未登录")
+                return
+            # 非幂等方法先做同源校验(与 science 写接口同策)
+            if conn.scope.get("method", "GET") not in ("GET", "HEAD", "OPTIONS"):
+                _check_origin(conn)
+            # 登录要求与用户上下文直接复用 _auth_http: 它在多用户模式下校验会话,
+            # 并把 _CURRENT_USER 设成该用户(单用户模式设为服务账号)。这里不自己
+            # 再写一遍 —— 否则旧路由里按用户取数会静默回落到服务账号。
+            await _auth_http(conn)
+
+        self.app.include_router(api.router, dependencies=[Depends(_legacy_guard)])
+        self.app.include_router(task.router, dependencies=[Depends(_legacy_guard)])
         self.app.include_router(workspace.router)
         self.app.include_router(admin.router)
         self.app.include_router(science.router)
@@ -298,7 +325,10 @@ class PipelineServer:
                     )
             # UI mod 资源: 前端在根部署下拼 /m/<id>/entry.js
             self.app.add_api_route(
-                "/m/{mod_id}/{file_path:path}", mod_ui_asset, methods=["GET"]
+                "/m/{mod_id}/{file_path:path}",
+                mod_ui_asset,
+                methods=["GET"],
+                dependencies=[Depends(_auth_http)],
             )
 
         # UI mod 静态资源: /science/m/<mod-id>/... 按注册表现查目录伺服。
@@ -306,10 +336,12 @@ class PipelineServer:
         # 所以必须注册在下面的 "/science/" 挂载之前(否则请求全被 StaticFiles 接管,
         # 找不到文件就 404 —— /sigmaflow/science/m/example-ui/entry.js 就是这么 404 的)。
         # GET+HEAD: 浏览器动态 import 用 GET, 预取/探测用 HEAD
+        # 多用户要求会话(与 /api/mods/ui/registry 同边界; 单用户放行)
         self.app.add_api_route(
             "/science/m/{mod_id}/{file_path:path}",
             mod_ui_asset,
             methods=["GET", "HEAD"],
+            dependencies=[Depends(_auth_http)],
         )
 
         # Science workspace: /science/ 挂 dist(与历史行为一致)

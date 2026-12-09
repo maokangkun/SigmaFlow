@@ -524,3 +524,108 @@ def test_bad_user_param_rejected_at_the_route(env):
         == 1
     )
     assert client.delete("/api/admin/projects/alice/pr-a").status_code == 200
+
+
+# ---------------------------------------------------------------- 边界与回显(安全回归)
+
+
+def test_client_ip_trusts_xff_only_from_private_peer_ranges():
+    """XFF 只在直连对端是回环/RFC1918 私网时可信: 172.32.0.0/11 等是公网段。
+
+    原先按 "172.2"/"172.3" 前缀匹配, 把公网的 172.20-172.63 也当成反代, 这些
+    地址的直连客户端伪造 X-Forwarded-For 就能改写访问统计里的来源 IP。
+    """
+    from sigmaflow.server import science_metrics as m
+
+    class Req:
+        def __init__(self, peer, xff=None):
+            self.client = type("C", (), {"host": peer})()
+            self.headers = {"x-forwarded-for": xff} if xff else {}
+
+    for private in ("172.16.0.1", "172.20.1.5", "172.31.255.1", "::ffff:172.20.1.5"):
+        assert m.client_ip(Req(private, "1.2.3.4")) == "1.2.3.4", private
+    for public in ("172.15.0.1", "172.32.1.5", "172.63.0.1", "8.8.8.8"):
+        assert m.client_ip(Req(public, "1.2.3.4")) == public.replace("::ffff:", ""), (
+            public
+        )
+
+
+def test_client_ip_drops_markup_from_forwarded_for():
+    """XFF 的值是对端给的任意字符串: 落盘前只留 IP 字符集, 管理页回显不带标记。"""
+    from sigmaflow.server import science_metrics as m
+
+    class Req:
+        client = type("C", (), {"host": "127.0.0.1"})()
+        headers = {"x-forwarded-for": "<script>alert(1)</script>"}
+
+    out = m.client_ip(Req)
+    assert out and "<" not in out and ">" not in out and "(" not in out
+    assert len(out) <= 64
+
+
+def test_purge_boundary_is_path_segment_based(tmp_path):
+    """rmtree 前的边界判定按路径段: 同级的 users_backup 不算在 users/ 之下。"""
+    from sigmaflow.server.science_admin_api import _is_under_dir
+
+    users = tmp_path / "users"
+    assert _is_under_dir(str(users / "alice"), str(users))
+    assert _is_under_dir(str(tmp_path / "users_backup" / "alice"), str(users)) == ""
+    assert _is_under_dir(str(users), str(users)) == ""
+
+
+def test_token_listing_never_returns_short_keys_in_plaintext(monkeypatch, tmp_path):
+    """列表接口的 keyHint 只给掩码: 短密钥(<=8 位)原先整串原样回显。"""
+    from sigmaflow.server import science_admin as admin
+
+    monkeypatch.setenv("SIGMAFLOW_SCIENCE_DIR", str(tmp_path))
+    monkeypatch.delenv("SIGMAFLOW_MULTI_USER", raising=False)
+    monkeypatch.setenv("ANYSEARCH_API_KEY", "sk-short1")  # 8 位, 原先明文回显
+    # 内置 MCP 指向远端: 这里只需要 tools 模块的 env 回落值, 不联网
+    (tmp_path / "mcp.json").write_text(json.dumps({"servers": {}}), encoding="utf-8")
+    admin._atomic_write_json(
+        admin._tokens_config_path(), {"tokens": {"sciverse": "sk-123456789"}}
+    )
+    rows = {r["id"]: r for r in admin._token_listing()}
+    assert rows["anysearch"]["configured"] is True
+    assert rows["anysearch"]["keyHint"] == "****"
+    assert rows["sciverse"]["keyHint"] == "sk-1****6789"
+
+
+def test_concurrent_project_deletes_keep_store_intact(env):
+    """并发删除同一用户的不同项目: 各写各的临时文件, 存储永远是完整 JSON。
+
+    原先临时文件名是固定的 projects.json.tmp, 两路并发写互相截断, 落盘可能是
+    半截内容或其中一路 500。
+    """
+    import threading
+
+    client, tmp = env
+    _login(client, "boss")
+    for round_no in range(3):
+        projects = {f"pr-{i}": {"id": f"pr-{i}", "name": f"p{i}"} for i in range(6)}
+        _write(
+            tmp / "users" / "alice" / "projects.json",
+            {"projects": projects, "conversations": {}},
+        )
+        statuses, errors = [], []
+
+        def deleter(i):
+            c = TestClient(client.app)
+            _login(c, "boss")
+            try:
+                r = c.delete(f"/api/admin/projects/alice/pr-{i}")
+                statuses.append((i, r.status_code))
+            except Exception as err:  # noqa: BLE001
+                errors.append(repr(err))
+
+        threads = [threading.Thread(target=deleter, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert errors == [], errors[:2]
+        assert [s for _, s in sorted(statuses)] == [200] * 6, (round_no, statuses)
+        store = json.loads(
+            (tmp / "users" / "alice" / "projects.json").read_text(encoding="utf-8")
+        )
+        assert store["projects"] == {} and store["conversations"] == {}

@@ -6,6 +6,7 @@ Currently uses JSON file-based persistent storage.
 from datetime import datetime
 from typing import Optional, Dict, List, Any
 import uuid
+import hmac
 import json
 import os
 from pathlib import Path
@@ -211,6 +212,8 @@ class AdminStorage:
         workflow_name: str,
         group_id: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        *,
+        persist: bool = True,
     ) -> StorageTrace:
         """Save or update a trace"""
         if trace_id in self.traces:
@@ -223,7 +226,8 @@ class AdminStorage:
         else:
             trace = StorageTrace("trace", trace_id, workflow_name, group_id, metadata)
             self.traces[trace_id] = trace
-        self._save_traces()
+        if persist:
+            self._save_traces()
         return trace
 
     def get_trace(self, trace_id: str) -> Optional[StorageTrace]:
@@ -328,6 +332,8 @@ class AdminStorage:
         ended_at: Optional[str] = None,
         span_data: Optional[Dict[str, Any]] = None,
         error: Optional[SpanError] = None,
+        *,
+        persist: bool = True,
     ) -> StorageSpan:
         """Save or update a span"""
         if span_id in self.spans:
@@ -351,7 +357,8 @@ class AdminStorage:
                 error,
             )
             self.spans[span_id] = span
-        self._save_spans()
+        if persist:
+            self._save_spans()
         return span
 
     def get_spans_by_trace(self, trace_id: str) -> List[StorageSpan]:
@@ -414,15 +421,17 @@ class AdminStorage:
         return self.api_keys.get(key_id)
 
     def find_api_key_by_key(self, api_key: str) -> Optional[StorageApiKey]:
-        """Find API key by the actual key string"""
-        # In production, this would be more efficient with proper hashing
+        """Find API key by the actual key string (constant-time hash comparison)"""
         from .admin_auth import hash_api_key
 
         key_hash = hash_api_key(api_key)
+        matched: Optional[StorageApiKey] = None
         for stored_key in self.api_keys.values():
-            if stored_key.key_hash == key_hash and stored_key.is_active:
-                return stored_key
-        return None
+            if stored_key.is_active and hmac.compare_digest(
+                stored_key.key_hash, key_hash
+            ):
+                matched = stored_key
+        return matched
 
     def get_active_api_keys(
         self, created_by: Optional[str] = None
@@ -456,19 +465,21 @@ class AdminStorage:
     # ========================================================================
 
     def get_model_pricing_file_path(self) -> Path:
-        """Get the path to the model pricing configuration file"""
-        # Look for model_pricing.json in the server directory first
+        """Get the path to the model pricing configuration file.
+
+        运行时修改落在 storage_dir/model_pricing.json(用户数据目录), 不改写安装包内的
+        model_pricing.json(只读安装下会 500, 可写安装会污染源码树); 读时优先用户覆盖,
+        再回落包内默认配置。
+        """
+        user_path = self.storage_dir / "model_pricing.json"
+        if user_path.exists():
+            return user_path
         server_dir = Path(__file__).parent
-        config_path = server_dir / "model_pricing.json"
-
-        # If not found in server dir, use storage dir
-        if not config_path.exists():
-            config_path = self.storage_dir / "model_pricing.json"
-            # If still not found, create default config
-            if not config_path.exists():
-                self._create_default_pricing_config(config_path)
-
-        return config_path
+        packaged = server_dir / "model_pricing.json"
+        if packaged.exists():
+            return packaged
+        self._create_default_pricing_config(user_path)
+        return user_path
 
     def _create_default_pricing_config(self, config_path: Path):
         """Create default model pricing configuration"""
@@ -531,7 +542,7 @@ class AdminStorage:
 
     def save_model_pricing(self, pricing_data: Dict[str, Any]) -> bool:
         """Save model pricing configuration"""
-        config_path = self.get_model_pricing_file_path()
+        config_path = self.storage_dir / "model_pricing.json"
 
         try:
             # Ensure parent directory exists

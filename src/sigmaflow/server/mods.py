@@ -336,8 +336,27 @@ class ModSubsystem:
         if len(self._events) > 500:
             self._events.popleft()
 
-    def events(self, limit: int = 100) -> List[dict]:
-        return list(self._events)[-limit:]
+    def events(self, limit: int = 100, user: Optional[str] = None) -> List[dict]:
+        n = max(1, min(int(limit or 100), 500))
+        items = list(self._events)
+        if user and self._user_data_resolver is not None:
+            filtered: List[dict] = []
+            for ev in items:
+                ev_user = ev.get("user")
+                if ev_user and ev_user != user:
+                    continue
+                ev_mod = ev.get("mod")
+                if ev_mod:
+                    rec = self.host.registry.get(ev_mod)
+                    if (
+                        rec is not None
+                        and rec.origin.startswith("user:")
+                        and rec.origin != f"user:{user}"
+                    ):
+                        continue
+                filtered.append(ev)
+            items = filtered
+        return items[-n:]
 
     # ----------------------------------------------------------- 装配
     def bootstrap(
@@ -464,13 +483,17 @@ class ModSubsystem:
             return False
         if self.scope_of(mod_id) == "shared":
             return rec.state == "enabled"
+        # 用户自装 mod: 仅属主可见(origin 编码属主: "user:<name>")。属主判定必须先于
+        # 用户覆盖查询: 否则别人在自己状态文件里的一条 enabled=true 覆盖就能把该 mod
+        # 的工具/钩子拉进自己的会话(非属主改不了它, 但曾经能这样"订阅"它)。
+        if rec.origin.startswith("user:") and user != rec.origin.split(":", 1)[1]:
+            return False
         if user and self._user_data_resolver is not None:
             override = self._user_state(user).get_enabled(mod_id)
             if override is not None:
                 return override
-        # 用户自装 mod: 仅属主可见(origin 编码属主: "user:<name>")
         if rec.origin.startswith("user:"):
-            return user == rec.origin.split(":", 1)[1] and rec.state == "enabled"
+            return rec.state == "enabled"
         if rec.origin == "core":
             # core 记录不走 load/unload 状态机: 全局启停以 patch 覆盖为准
             if self.host.store is not None:
@@ -505,6 +528,16 @@ class ModSubsystem:
         return names
 
     # ------------------------------------------------------- 启停/重载
+    @staticmethod
+    def _require_owner(rec, user: Optional[str]) -> None:
+        """用户自装 mod 的生命周期操作(重载/改配置)只许属主: 这些 mod 的代码跑在
+        服务进程里, 重载会重新执行 activate() 并重置 mod 内部状态 —— 别的用户不能
+        凭 mod id 触发(卸载此前已有同一校验)。"""
+        if rec.origin.startswith("user:"):
+            owner = rec.origin.split(":", 1)[1]
+            if user and user != owner:
+                raise PermissionError(f"mod {rec.mod_id!r} 属于用户 {owner!r}")
+
     def set_enabled(
         self, mod_id: str, enabled: bool, user: Optional[str] = None
     ) -> dict:
@@ -516,6 +549,7 @@ class ModSubsystem:
                 raise PermissionError(
                     f"core mod {mod_id!r} 是系统骨架, 不可停用(可查看/被替换)"
                 )
+            self._require_owner(rec, user)
             store = self.host.store
             assert store is not None
             user_scoped = (
@@ -557,17 +591,18 @@ class ModSubsystem:
             )
             return rec.to_dict()
 
-    def reload_mod(self, mod_id: str) -> dict:
+    def reload_mod(self, mod_id: str, user: Optional[str] = None) -> dict:
         with self._lock:
             rec = self.host.registry.get(mod_id)
             if rec is None:
                 raise KeyError(mod_id)
+            self._require_owner(rec, user)
             errors = self.host.unload(mod_id)
             ok = self.host.load(rec)
             self.host.registry.bump_epoch()
             if self.host.store is not None:
                 self.host.store.audit("mod.reloaded", mod=mod_id, ok=ok, errors=errors)
-            self.broadcast("mod.reloaded", mod=mod_id, ok=ok)
+            self.broadcast("mod.reloaded", mod=mod_id, ok=ok, user=user or "")
             return rec.to_dict()
 
     def config_view(self, mod_id: str, user: Optional[str] = None) -> dict:
@@ -579,6 +614,7 @@ class ModSubsystem:
         rec = self.host.registry.get(mod_id)
         if rec is None:
             raise KeyError(mod_id)
+        self._require_owner(rec, user)
         from ..kernel import resolve_config
 
         layers: List[List[PatchEntry]] = []
@@ -600,6 +636,7 @@ class ModSubsystem:
             rec = self.host.registry.get(mod_id)
             if rec is None:
                 raise KeyError(mod_id)
+            self._require_owner(rec, user)
             store = self.host.store
             assert store is not None
             entries = store.read_patch()
@@ -607,15 +644,24 @@ class ModSubsystem:
             if entry is None:
                 entry = PatchEntry(mod=mod_id)
                 entries.append(entry)
-            if user and self._user_data_resolver is not None:
+            user_scoped = bool(user and self._user_data_resolver is not None)
+            if user_scoped:
                 self._user_state(user).update_config(mod_id, updates)
             else:
                 entry.config.update(updates)
                 store.write_patch(entries)
-            store.audit("mod.config", mod=mod_id, keys=sorted(updates))
-            if rec.manifest.reload == "instant" and rec.state == "enabled":
-                self.reload_mod(mod_id)
-            self.broadcast("mod.config", mod=mod_id, keys=sorted(updates))
+            store.audit("mod.config", mod=mod_id, keys=sorted(updates), user=user or "")
+            # 仅改全局配置或用户自装 mod 时热重载; 普通用户改内置/共享 mod 的个人覆盖
+            # 不应触发全进程 reload(避免跨租户干扰)。
+            if (
+                rec.manifest.reload == "instant"
+                and rec.state == "enabled"
+                and (not user_scoped or rec.origin == f"user:{user}")
+            ):
+                self.reload_mod(mod_id, user)
+            self.broadcast(
+                "mod.config", mod=mod_id, keys=sorted(updates), user=user or ""
+            )
             return self.config_view(mod_id, user)
 
     # ------------------------------------------------------- 安装/卸载
@@ -638,6 +684,7 @@ class ModSubsystem:
             staged: List[Path] = []
             try:
                 src, resolved_origin, remote = _resolve_source(source, staged)
+                _reject_symlinks(src)
                 if remote:
                     from ..kernel.modsign import verify_mod
 
@@ -652,12 +699,28 @@ class ModSubsystem:
                 record = ModRegistry.record_from_dir(
                     src, origin=resolved_origin or "local"
                 )
-                if (
-                    user
+                existing = self.host.registry.get(record.mod_id)
+                if user and self._user_data_resolver is not None:
+                    if existing is not None:
+                        if existing.origin in ("builtin", "core"):
+                            raise PermissionError(
+                                f"不可覆盖内置/核心 mod {record.mod_id!r}"
+                            )
+                        if (
+                            existing.origin.startswith("user:")
+                            and existing.origin != f"user:{user}"
+                        ):
+                            raise PermissionError(
+                                f"mod {record.mod_id!r} 属于其他用户, 不可覆盖"
+                            )
+                is_user_target = (
+                    bool(user)
                     and self._user_data_resolver is not None
+                    and record.manifest.target != "server"
                     and self.scope_of(record.mod_id) == "user"
-                ):
-                    # 用户自装: 落自己的 mods 目录, origin=user
+                )
+                if is_user_target:
+                    # 用户自装: 落自己的 mods 目录, origin=user:<name>
                     dest = self._user_data_resolver(user) / "mods" / record.mod_id
                     resolved_origin = f"user:{user}"
                     record = ModRegistry.record_from_dir(src, origin=resolved_origin)
@@ -675,31 +738,36 @@ class ModSubsystem:
                         dest, origin=resolved_origin or "local"
                     )
                 self.host.registry.add(record)
-                if resolved_origin == "user" and user:
+                if resolved_origin.startswith("user:") and user:
                     self._user_loaded.add(user)
                 ok = self.host.load(record)
                 self.host.registry.bump_epoch()
                 self.host.store.audit(
-                    "mod.installed", mod=record.mod_id, source=str(source)
+                    "mod.installed",
+                    mod=record.mod_id,
+                    source=str(source),
+                    user=user or "",
                 )
                 d = record.to_dict()
                 d["loaded"] = ok
-                self.broadcast("mod.installed", mod=record.mod_id, loaded=ok)
+                self.broadcast(
+                    "mod.installed", mod=record.mod_id, loaded=ok, user=user or ""
+                )
                 return d
             finally:
                 for tmp in staged:
                     shutil.rmtree(tmp, ignore_errors=True)
 
     def uninstall(self, mod_id: str, user: Optional[str] = None) -> dict:
-        """卸载: 仅允许非内置; 停用 → 摘注册 → 删目录 → 清 patch 条目。"""
+        """卸载: 仅允许非内置/非核心; 停用 → 摘注册 → 删目录 → 清 patch 条目。"""
         import shutil
 
         with self._lock:
             rec = self.host.registry.get(mod_id)
             if rec is None:
                 raise KeyError(mod_id)
-            if rec.origin == "builtin":
-                raise PermissionError(f"builtin mod {mod_id!r} 不可卸载, 可停用")
+            if rec.origin in ("builtin", "core"):
+                raise PermissionError(f"{rec.origin} mod {mod_id!r} 不可卸载, 可停用")
             if rec.origin.startswith("user:"):
                 owner = rec.origin.split(":", 1)[1]
                 if user and user != owner:
@@ -719,9 +787,9 @@ class ModSubsystem:
                 target = self.host.store.mods_dir / mod_id
                 if target.is_dir():
                     shutil.rmtree(target)
-                self.host.store.audit("mod.uninstalled", mod=mod_id)
+                self.host.store.audit("mod.uninstalled", mod=mod_id, user=user or "")
             self.host.registry.bump_epoch()
-            self.broadcast("mod.uninstalled", mod=mod_id)
+            self.broadcast("mod.uninstalled", mod=mod_id, user=user or "")
             return {"id": mod_id, "uninstalled": True}
 
     def describe(self, user: Optional[str] = None) -> dict:
@@ -750,7 +818,7 @@ class ModSubsystem:
             "epoch": self.host.registry.epoch,
             "user": user or "",
             "mods": mods,
-            "events": list(self._events)[-50:],
+            "events": self.events(50, user=user),
         }
 
 
@@ -810,6 +878,26 @@ MODS = ModSubsystem.instance()
 
 
 # ------------------------------------------------------------- 来源解析
+_MAX_MOD_ARCHIVE_BYTES = 50 * 1024 * 1024  # 50 MiB 下载/本地压缩包上限
+_MAX_MOD_UNPACK_BYTES = 50 * 1024 * 1024  # 50 MiB 解压总字节上限(防 zip bomb)
+_MAX_MOD_FILES = 2000  # 单 mod 最大文件数
+_GIT_CLONE_TIMEOUT = 120  # 秒: 防远端挂起长期占住 ModSubsystem._lock
+_ALLOWED_GIT_SCHEMES = ("https://", "http://", "ssh://", "git://", "file://")
+
+
+def _reject_symlinks(root: Path) -> None:
+    """拒绝含符号链接的 mod 源目录: shutil.copytree 默认解引用符号链接,
+    会把目录外敏感文件(如 session_secret)原样拷进 mod 的 ui/ 目录被静态伺服。"""
+    if root.is_symlink():
+        raise PermissionError(f"mod 目录不允许符号链接: {root.name}")
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        base = Path(dirpath)
+        for name in (*dirnames, *filenames):
+            p = base / name
+            if p.is_symlink():
+                raise PermissionError(f"mod 内不允许符号链接: {p.relative_to(root)}")
+
+
 def _resolve_source(source: str, staged: List[Path]) -> tuple:
     """安装来源 → (mod 目录, origin, remote?)。
 
@@ -818,23 +906,43 @@ def _resolve_source(source: str, staged: List[Path]) -> tuple:
     - ``*.zip`` 本地路径或 http(s) URL → 解压临时目录 → (含 mod.toml 的目录, "zip", True)
     远程拉取物落在 staged 里, 调用方 finally 统一清理。
     """
+    import stat
     import subprocess
     import tempfile
     import zipfile
 
     src = source.strip()
     if src.startswith("git+"):
-        url = src[4:]
+        url = src[4:].strip()
         ref = None
         if "#" in url:
             url, ref = url.split("#", 1)
+            ref = ref.strip() or None
+        if (
+            not url
+            or url.startswith("-")
+            or any(c.isspace() or ord(c) < 32 for c in url)
+            or not url.startswith(_ALLOWED_GIT_SCHEMES)
+        ):
+            raise ValueError(f"非法的 git 来源 URL: {url!r}")
+        if ref and (
+            ref.startswith("-") or any(c.isspace() or ord(c) < 32 for c in ref)
+        ):
+            raise ValueError(f"非法的 git 分支/标签名: {ref!r}")
         tmp = Path(tempfile.mkdtemp(prefix="sfmod-git-"))
         staged.append(tmp)
         cmd = ["git", "clone", "--depth", "1", "--quiet"]
         if ref:
             cmd += ["--branch", ref]
-        cmd.append(url)
-        proc = subprocess.run(cmd + [str(tmp / "repo")], capture_output=True, text=True)
+        # `--` 阻断把 url 当成 git clone 选项注入(如 --upload-pack=...)
+        cmd += ["--", url, str(tmp / "repo")]
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=_GIT_CLONE_TIMEOUT,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
         if proc.returncode != 0:
             raise RuntimeError(f"git clone 失败: {proc.stderr.strip()[:300]}")
         repo = tmp / "repo"
@@ -853,19 +961,76 @@ def _resolve_source(source: str, staged: List[Path]) -> tuple:
         if src.startswith(("http://", "https://")):
             import requests
 
-            resp = requests.get(src, timeout=60)
-            resp.raise_for_status()
-            zpath.write_bytes(resp.content)
+            with requests.get(src, timeout=60, stream=True) as resp:
+                resp.raise_for_status()
+                if not str(resp.url or "").startswith(("http://", "https://")):
+                    raise RuntimeError("zip 下载被重定向到非 http(s) 协议")
+                downloaded = 0
+                with open(zpath, "wb") as out_fh:
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        downloaded += len(chunk)
+                        if downloaded > _MAX_MOD_ARCHIVE_BYTES:
+                            raise RuntimeError(
+                                f"zip 体积超过上限({_MAX_MOD_ARCHIVE_BYTES} bytes)"
+                            )
+                        out_fh.write(chunk)
         else:
-            zpath.write_bytes(Path(src).expanduser().read_bytes())
-        # zip-slip 防护: 成员路径必须落在解压目录内
+            local_zip = Path(src).expanduser()
+            if local_zip.stat().st_size > _MAX_MOD_ARCHIVE_BYTES:
+                raise RuntimeError(f"zip 体积超过上限({_MAX_MOD_ARCHIVE_BYTES} bytes)")
+            zpath.write_bytes(local_zip.read_bytes())
+        # zip-slip / 符号链接条目 / zip bomb 防护: 先逐条校验再流式按字节计数落盘
         extract = tmp / "mod"
+        extract.mkdir(parents=True, exist_ok=True)
+        extract_root = extract.resolve()
+        extract_prefix = str(extract_root) + os.sep
         with zipfile.ZipFile(zpath) as zf:
-            for member in zf.namelist():
-                target = (extract / member).resolve()
-                if not str(target).startswith(str(extract.resolve()) + "/"):
-                    raise RuntimeError(f"zip 路径越界(疑似 zip-slip): {member}")
-            zf.extractall(extract)
+            infos = zf.infolist()
+            if len(infos) > _MAX_MOD_FILES:
+                raise RuntimeError(f"zip 文件数超过上限({_MAX_MOD_FILES})")
+            declared_total = 0
+            for info in infos:
+                mode = info.external_attr >> 16
+                if stat.S_ISLNK(mode):
+                    raise RuntimeError(f"zip 不允许符号链接条目: {info.filename}")
+                target = (extract_root / info.filename).resolve()
+                if info.is_dir():
+                    if target != extract_root and not str(target).startswith(
+                        extract_prefix
+                    ):
+                        raise RuntimeError(
+                            f"zip 路径越界(疑似 zip-slip): {info.filename}"
+                        )
+                else:
+                    if not str(target).startswith(extract_prefix):
+                        raise RuntimeError(
+                            f"zip 路径越界(疑似 zip-slip): {info.filename}"
+                        )
+                declared_total += max(0, info.file_size)
+                if declared_total > _MAX_MOD_UNPACK_BYTES:
+                    raise RuntimeError(
+                        f"zip 解压总大小超过上限({_MAX_MOD_UNPACK_BYTES} bytes)"
+                    )
+            unpacked = 0
+            for info in infos:
+                target = (extract_root / info.filename).resolve()
+                if info.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as zsrc, open(target, "wb") as dst:
+                    while True:
+                        buf = zsrc.read(65536)
+                        if not buf:
+                            break
+                        unpacked += len(buf)
+                        if unpacked > _MAX_MOD_UNPACK_BYTES:
+                            raise RuntimeError(
+                                f"zip 解压总大小超过上限({_MAX_MOD_UNPACK_BYTES} bytes)"
+                            )
+                        dst.write(buf)
         if (extract / "mod.toml").is_file():
             return extract, "zip", True
         cands = sorted(d for d in extract.iterdir() if (d / "mod.toml").is_file())
@@ -891,6 +1056,15 @@ def mods_api(subsystem: ModSubsystem = MODS) -> APIRouter:
             return _current_user() if _multi_user() else None
         except Exception:  # noqa: BLE001
             return None
+
+    def _require_admin(user: Optional[str], action: str) -> None:
+        """多用户模式下把会改变服务进程代码/全局态的操作收口到管理员白名单。"""
+        if not _multi_user():
+            return
+        from .science_admin_api import _is_admin
+
+        if not (user and _is_admin(user)):
+            raise HTTPException(status_code=403, detail=f"{action}需要管理员权限")
 
     @router.get("")
     async def list_mods():
@@ -930,40 +1104,65 @@ def mods_api(subsystem: ModSubsystem = MODS) -> APIRouter:
 
     @router.get("/events")
     async def mod_events(limit: int = 100):
-        return {"events": subsystem.events(limit)}
+        return {"events": subsystem.events(limit, user=_user())}
 
     @router.post("/{mod_id}/enable")
     async def enable_mod(mod_id: str, request: Request):
         _check_origin(request)
         u = _user()
+        if subsystem.scope_of(mod_id) == "shared":
+            _require_admin(u, "启停全局 mod ")
         try:
             rec = subsystem.set_enabled(mod_id, True, user=u)
         except KeyError:
             raise HTTPException(status_code=404, detail=f"unknown mod: {mod_id}")
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
         return {"mod": rec}
 
     @router.post("/{mod_id}/disable")
     async def disable_mod(mod_id: str, request: Request):
         _check_origin(request)
         u = _user()
+        if subsystem.scope_of(mod_id) == "shared":
+            _require_admin(u, "启停全局 mod ")
         try:
             rec = subsystem.set_enabled(mod_id, False, user=u)
         except KeyError:
             raise HTTPException(status_code=404, detail=f"unknown mod: {mod_id}")
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
         return {"mod": rec}
 
     @router.post("/{mod_id}/reload")
     async def reload_mod(mod_id: str, request: Request):
         _check_origin(request)
+        u = _user()
+        rec_existing = subsystem.host.registry.get(mod_id)
+        if rec_existing is None:
+            raise HTTPException(status_code=404, detail=f"unknown mod: {mod_id}")
+        # 全局/内置 mod 重载会重新执行进程内代码并影响全体用户: 非本人自装 mod 须管理员
+        if not (u and rec_existing.origin == f"user:{u}"):
+            if rec_existing.origin.startswith("user:"):
+                raise HTTPException(
+                    status_code=403, detail=f"mod {mod_id!r} 属于其他用户"
+                )
+            _require_admin(u, "重载全局 mod ")
         try:
-            rec = subsystem.reload_mod(mod_id)
+            rec = subsystem.reload_mod(mod_id, user=u)
         except KeyError:
             raise HTTPException(status_code=404, detail=f"unknown mod: {mod_id}")
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
         return {"mod": rec}
 
     @router.post("/install")
     async def install_mod(request: Request):
         _check_origin(request)
+        u = _user()
+        # 安装 mod 会立刻在共享服务进程内加载并执行 entry.py(可读取会话密钥/提权/
+        # 持久化到全局 mods 目录): 多用户下只许管理员安装。
+        _require_admin(u, "安装 mod ")
         body = await request.json()
         source = str((body or {}).get("source") or "").strip()
         allow_unsigned = bool((body or {}).get("allowUnsigned"))
@@ -971,7 +1170,6 @@ def mods_api(subsystem: ModSubsystem = MODS) -> APIRouter:
             raise HTTPException(
                 status_code=400, detail="source 不能为空(本地目录/git+url/zip)"
             )
-        u = _user()
         subsystem.refresh_user_mods(u)
         try:
             rec = subsystem.install(source, allow_unsigned=allow_unsigned, user=u)
@@ -986,8 +1184,20 @@ def mods_api(subsystem: ModSubsystem = MODS) -> APIRouter:
     @router.delete("/{mod_id}")
     async def uninstall_mod(mod_id: str, request: Request):
         _check_origin(request)
+        u = _user()
+        rec_existing = subsystem.host.registry.get(mod_id)
+        if (
+            rec_existing is not None
+            and rec_existing.origin not in ("builtin", "core")
+            and not (u and rec_existing.origin == f"user:{u}")
+        ):
+            if rec_existing.origin.startswith("user:"):
+                raise HTTPException(
+                    status_code=403, detail=f"mod {mod_id!r} 属于其他用户"
+                )
+            _require_admin(u, "卸载全局 mod ")
         try:
-            return subsystem.uninstall(mod_id, user=_user())
+            return subsystem.uninstall(mod_id, user=u)
         except KeyError:
             raise HTTPException(status_code=404, detail=f"unknown mod: {mod_id}")
         except PermissionError as exc:
@@ -999,16 +1209,23 @@ def mods_api(subsystem: ModSubsystem = MODS) -> APIRouter:
             return subsystem.config_view(mod_id, user=_user())
         except KeyError:
             raise HTTPException(status_code=404, detail=f"unknown mod: {mod_id}")
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
 
     @router.put("/{mod_id}/config")
     async def put_config(mod_id: str, request: Request):
         _check_origin(request)
+        u = _user()
+        if subsystem.scope_of(mod_id) == "shared":
+            _require_admin(u, "修改全局 mod 配置")
         body = await request.json()
         if not isinstance(body, dict):
             raise HTTPException(status_code=400, detail="invalid config payload")
         try:
-            return subsystem.update_config(mod_id, body, user=_user())
+            return subsystem.update_config(mod_id, body, user=u)
         except KeyError:
             raise HTTPException(status_code=404, detail=f"unknown mod: {mod_id}")
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
 
     return router

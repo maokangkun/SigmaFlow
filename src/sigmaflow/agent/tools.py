@@ -1785,7 +1785,15 @@ class MCPClient:
         url = server_cfg["url"]
         payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
         try:
-            resp = self.session.post(url, json=payload, timeout=30)
+            # 与 call_tool 一致地带上该服务器配置的请求头: 以前列工具时不带,
+            # 配了 Authorization 的服务器列工具就是匿名请求; 本服务自带的回环
+            # MCP 入口现在也要凭内部令牌, 不带就连工具都列不出来。
+            resp = self.session.post(
+                url,
+                json=payload,
+                headers=server_cfg.get("headers") or None,
+                timeout=30,
+            )
             resp.raise_for_status()
             data = resp.json()
             return [

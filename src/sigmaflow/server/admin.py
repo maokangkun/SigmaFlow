@@ -28,6 +28,7 @@ from .constant import (
     ModelPricingResponse,
 )
 from .admin_auth import (
+    API_KEY_PREFIX,
     hash_password,
     compare_password,
     generate_jwt,
@@ -44,24 +45,68 @@ class AdminAPI:
         """Initialize AdminAPI with optional pipeline manager and storage directory"""
         router = APIRouter(prefix="/admin/api")
 
+        # 管理类端点(账号 / API key / 模型价格): JWT 时代靠各端点里的 role 校验, 后来
+        # 门禁接受 science 会话 cookie, 那条校验对 cookie 请求形同虚设(不带
+        # Authorization 头时 jwt_payload=None 直接跳过) —— 任何登录用户都能建管理员
+        # 账号、签发 ak_ key、改模型价格。cookie 请求在这里补同一份管理员白名单判断
+        # (science_admin_api._is_admin); JWT 请求仍由各端点自带的角色校验负责。
+        _ADMIN_ONLY_PREFIXES = (
+            "/admin/api/create-user",
+            "/admin/api/api-keys",
+            "/admin/api/model-prices",
+        )
+
         def _admin_gate(request: Request) -> None:
             """统一鉴权门: 单用户模式免登录(与 science 一致); 多用户模式
-            复用 science 会话 cookie, 或接受原有 Bearer JWT(CLI/旧客户端)。"""
+            复用 science 会话 cookie, 或接受原有 Bearer JWT(CLI/旧客户端)。
+            无论单/多用户, 非幂等请求均做同源校验防 CSRF。"""
+            if request.method not in ("GET", "HEAD", "OPTIONS"):
+                from .science import _check_origin
+
+                _check_origin(request)
             from .science_common import _multi_user
 
             if not _multi_user():
                 return
-            # auth 端点自守(mode 要能匿名探测, setup/login 有各自的凭据校验)
-            if request.url.path.startswith("/admin/api/auth/"):
-                return
             from .science_auth import _cookie_user
 
-            if _cookie_user(request):
+            # 与路由匹配同一口径: 反代保留前缀(root_path)部署时 url.path 带前缀
+            path = request.scope.get("path", "")
+            root_path = request.scope.get("root_path", "")
+            if root_path and path.startswith(root_path):
+                path = path[len(root_path) :] or "/"
+            # auth 端点自守: mode 要能匿名探测, login 有凭据校验。setup/setup-status
+            # 多用户下必须由已登录的 science 管理员调用 —— 旧后台"首个账号即管理员"的
+            # 首次建号不能被未登录者或普通用户认领(单用户部署的老 admin 流程不变)。
+            if path.startswith("/admin/api/auth/"):
+                if path.startswith("/admin/api/auth/setup"):
+                    user = _cookie_user(request)
+                    if not user:
+                        raise HTTPException(status_code=401, detail="未登录")
+                    from .science_admin_api import _is_admin
+
+                    if not _is_admin(user):
+                        raise HTTPException(status_code=403, detail="需要管理员权限")
+                return
+            user = _cookie_user(request)
+            if user:
+                if path.startswith(_ADMIN_ONLY_PREFIXES):
+                    from .science_admin_api import _is_admin
+
+                    if not _is_admin(user):
+                        raise HTTPException(status_code=403, detail="需要管理员权限")
                 return
             auth = request.headers.get("authorization") or ""
             if auth.startswith("Bearer "):
+                token = auth[7:]
+                if (
+                    token.startswith(API_KEY_PREFIX)
+                    and path == "/admin/api/traces/event"
+                ):
+                    # 上报端点自带 API key 校验: ak_ 的 Bearer 不是 JWT, 交给端点判
+                    return
                 try:
-                    verify_jwt(auth[7:])
+                    verify_jwt(token)
                     return
                 except Exception as exc:  # noqa: BLE001
                     raise HTTPException(status_code=401, detail=str(exc))
@@ -118,6 +163,8 @@ class AdminAPI:
                 return SetupResponse(
                     message="Setup completed successfully", token=token
                 )
+            except HTTPException:
+                raise
             except ValidationError as e:
                 raise HTTPException(status_code=400, detail=str(e))
             except Exception as e:
@@ -213,7 +260,12 @@ class AdminAPI:
                 # Update last used
                 self.storage.update_api_key_usage(stored_key.id)
 
-                # Process events
+                # Process events (cap batch size and flush once per batch to avoid O(N^2) disk I/O)
+                if len(request.data) > 1000:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="单批事件数超过上限(1000)",
+                    )
                 trace_count = 0
                 span_count = 0
 
@@ -224,6 +276,7 @@ class AdminAPI:
                             event.workflow_name,
                             event.group_id,
                             event.metadata,
+                            persist=False,
                         )
                         trace_count += 1
                     elif isinstance(event, SpanPayload):
@@ -235,8 +288,13 @@ class AdminAPI:
                             event.ended_at,
                             event.span_data,
                             event.error,
+                            persist=False,
                         )
                         span_count += 1
+                if trace_count:
+                    self.storage._save_traces()
+                if span_count:
+                    self.storage._save_spans()
 
                 return {"success": True, "traces": trace_count, "spans": span_count}
             except HTTPException:
@@ -264,6 +322,12 @@ class AdminAPI:
                 # 鉴权统一在路由依赖(_admin_gate); 见上
                 if authorization and authorization.startswith("Bearer "):
                     verify_jwt(authorization[7:])
+
+                if page < 1 or limit < 1 or limit > 200:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="分页参数非法(要求 page>=1 且 1<=limit<=200)",
+                    )
 
                 # Build filters
                 filters = {}
@@ -467,7 +531,9 @@ class AdminAPI:
 
         @router.post("/api-keys", response_model=CreateApiKeyResponse)
         async def create_api_key(
-            request: CreateApiKeyRequest, authorization: Optional[str] = Header(None)
+            request: CreateApiKeyRequest,
+            http_request: Request,
+            authorization: Optional[str] = Header(None),
         ):
             """Create a new API key"""
             try:
@@ -493,9 +559,15 @@ class AdminAPI:
                     expire_delta = parse_expiry(request.expires_in)
                     expires_at = (datetime.utcnow() + expire_delta).isoformat()
 
-                # Save API key
+                # Save API key (支持 science 会话 cookie 调用: 无 JWT 时记会话用户名)
+                if jwt_payload is not None:
+                    creator_id = jwt_payload.id
+                else:
+                    from .science_auth import _cookie_user
+
+                    creator_id = _cookie_user(http_request) or "local"
                 stored_key = self.storage.save_api_key(
-                    request.name, key_hash, prefix, suffix, jwt_payload.id, expires_at
+                    request.name, key_hash, prefix, suffix, creator_id, expires_at
                 )
 
                 return CreateApiKeyResponse(
@@ -530,6 +602,7 @@ class AdminAPI:
 
                 masked_keys = []
                 for key in api_keys:
+                    creator = self.storage.get_user_by_id(key.created_by)
                     masked_keys.append(
                         {
                             "id": key.id,
@@ -538,9 +611,9 @@ class AdminAPI:
                             "prefix": key.prefix,
                             "suffix": key.suffix,
                             "createdBy": {
-                                "email": self.storage.get_user_by_id(
-                                    key.created_by
-                                ).email
+                                "email": creator.email
+                                if creator
+                                else (key.created_by or "")
                             },
                             "expiresAt": key.expires_at,
                             "lastUsedAt": key.last_used_at,
@@ -572,6 +645,7 @@ class AdminAPI:
                 if not key:
                     raise HTTPException(status_code=404, detail="API key not found")
 
+                creator = self.storage.get_user_by_id(key.created_by)
                 return {
                     "id": key.id,
                     "name": key.name,
@@ -579,7 +653,7 @@ class AdminAPI:
                     "suffix": key.suffix,
                     "masked_key": f"{key.prefix}...{key.suffix}",
                     "created_by": {
-                        "email": self.storage.get_user_by_id(key.created_by).email
+                        "email": creator.email if creator else (key.created_by or "")
                     },
                     "expires_at": key.expires_at,
                     "last_used_at": key.last_used_at,
@@ -940,6 +1014,19 @@ class AdminAPI:
                     # Align to the 1st of the month
                     bucket_start = start_dt.replace(
                         day=1, hour=0, minute=0, second=0, microsecond=0
+                    )
+
+                # 桶数封顶(5000 ≈ 天粒度 13 年 / 小时粒度 208 天): 建桶循环跑在事件
+                # 循环上(async 端点), 不封顶时 start=0001-01-01&end=9999-12-31 就是一次
+                # 上百秒、上 GB 的全局卡死
+                if end_dt < start_dt:
+                    raise HTTPException(
+                        status_code=400, detail="end_date 不能早于 start_date"
+                    )
+                if (end_dt - bucket_start) // delta > 5000:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="日期范围过大: 请缩小时间区间或改用更粗的粒度",
                     )
 
                 # Create time buckets aligned to boundaries
