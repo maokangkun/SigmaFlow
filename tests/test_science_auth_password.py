@@ -21,6 +21,8 @@ def auth_client(monkeypatch, tmp_path):
     """Only mount the auth sub-router; skip ScienceAPI's heavy __init__."""
     monkeypatch.setenv("SIGMAFLOW_MULTI_USER", "1")
     monkeypatch.setenv("SIGMAFLOW_SCIENCE_DIR", str(tmp_path))
+    # 自助注册默认关闭(安全审计 C3), 本文件用注册来造账号: 显式打开
+    monkeypatch.setenv("SIGMAFLOW_SELF_REGISTER", "1")
     api = object.__new__(ScienceAPI)
     auth_router = APIRouter(prefix="/api/auth")
     ScienceAPI._register_auth_routes(api, auth_router)
@@ -32,7 +34,7 @@ def auth_client(monkeypatch, tmp_path):
 def test_change_password_round_trip(auth_client):
     client = auth_client
     r = client.post(
-        "/api/auth/register", json={"username": "alice", "password": "secret1"}
+        "/api/auth/register", json={"username": "alice", "password": "secret11"}
     )
     assert r.status_code == 200, r.text
     me = client.get("/api/auth/me").json()
@@ -42,37 +44,37 @@ def test_change_password_round_trip(auth_client):
     # 旧密码错误 → 400(而非 401, 避免触发前端会话丢失浮层), 且密码未变
     r = client.post(
         "/api/auth/change-password",
-        json={"oldPassword": "wrong!", "newPassword": "secret2"},
+        json={"oldPassword": "wrong!", "newPassword": "secret22"},
     )
     assert r.status_code == 400
     assert "当前密码" in r.json()["detail"]
     r = client.post(
-        "/api/auth/login", json={"username": "alice", "password": "secret1"}
+        "/api/auth/login", json={"username": "alice", "password": "secret11"}
     )
     assert r.status_code == 200
 
     # 新密码太短 → 400
     r = client.post(
         "/api/auth/change-password",
-        json={"oldPassword": "secret1", "newPassword": "123"},
+        json={"oldPassword": "secret11", "newPassword": "123"},
     )
     assert r.status_code == 400
 
     # 正确流程 → 200, 会话令牌换发后仍登录有效
     r = client.post(
         "/api/auth/change-password",
-        json={"oldPassword": "secret1", "newPassword": "secret2"},
+        json={"oldPassword": "secret11", "newPassword": "secret22"},
     )
     assert r.status_code == 200, r.text
     assert client.get("/api/auth/me").json()["user"]["name"] == "alice"
 
     # 旧密码登录失败, 新密码成功
     r = client.post(
-        "/api/auth/login", json={"username": "alice", "password": "secret1"}
+        "/api/auth/login", json={"username": "alice", "password": "secret11"}
     )
     assert r.status_code == 401
     r = client.post(
-        "/api/auth/login", json={"username": "alice", "password": "secret2"}
+        "/api/auth/login", json={"username": "alice", "password": "secret22"}
     )
     assert r.status_code == 200
 
@@ -80,11 +82,11 @@ def test_change_password_round_trip(auth_client):
 def test_change_password_requires_login(auth_client):
     client = auth_client
     # 注册拿到 cookie 后手动清掉, 再改密 → 401
-    client.post("/api/auth/register", json={"username": "bob", "password": "secret1"})
+    client.post("/api/auth/register", json={"username": "bob", "password": "secret11"})
     client.cookies.clear()
     r = client.post(
         "/api/auth/change-password",
-        json={"oldPassword": "secret1", "newPassword": "secret2"},
+        json={"oldPassword": "secret11", "newPassword": "secret22"},
     )
     assert r.status_code == 401
 
@@ -145,12 +147,12 @@ def test_change_password_sets_password_for_wechat_account(auth_client, tmp_path)
     # 旧密码留空也可设置成功
     r = client.post(
         "/api/auth/change-password",
-        json={"oldPassword": "", "newPassword": "secret9"},
+        json={"oldPassword": "", "newPassword": "secret99"},
     )
     assert r.status_code == 200, r.text
     # 设置后即可用密码登录, wechat 字段保留
     r = client.post(
-        "/api/auth/login", json={"username": "wx_abcd1234", "password": "secret9"}
+        "/api/auth/login", json={"username": "wx_abcd1234", "password": "secret99"}
     )
     assert r.status_code == 200
     record = _effective_user(tmp_path, "wx_abcd1234")
@@ -168,7 +170,7 @@ def test_change_password_rejected_in_single_user_mode(monkeypatch):
     client = TestClient(app)
     r = client.post(
         "/api/auth/change-password",
-        json={"oldPassword": "old", "newPassword": "secret2"},
+        json={"oldPassword": "old", "newPassword": "secret22"},
     )
     assert r.status_code == 400
     assert "单用户" in r.json()["detail"]

@@ -18,6 +18,10 @@ from ..log import log
 from .task import WSConnectionManager, TaskQueue, TaskWorker
 from .constant import Events, Types, Message, WorkspacePromptData, InterruptData
 
+# 500 的统一对外文案: 回 Python 堆栈等于把源码绝对路径、行号与内部实现
+# 交给调用方(渗透测试 M2)。异常本身仍进服务端日志。
+_SERVER_ERROR_TEXT = "服务器内部错误，请联系管理员查看日志"
+
 
 class FileInfo(TypedDict):
     path: str
@@ -268,14 +272,14 @@ class WorkspaceAPI:
                 ret = {"storage": "server", "migrated": True}
                 return ret
             except Exception:
-                raise HTTPException(status_code=500, detail=traceback.format_exc())
+                raise HTTPException(status_code=500, detail=_SERVER_ERROR_TEXT)
 
         @router.get("/api/i18n")
         async def i18n():
             try:
                 return {}
             except Exception:
-                raise HTTPException(status_code=500, detail=traceback.format_exc())
+                raise HTTPException(status_code=500, detail=_SERVER_ERROR_TEXT)
 
         @router.get("/api/system_stats")
         async def system_stats():
@@ -307,7 +311,7 @@ class WorkspaceAPI:
                     ],
                 }
             except Exception:
-                raise HTTPException(status_code=500, detail=traceback.format_exc())
+                raise HTTPException(status_code=500, detail=_SERVER_ERROR_TEXT)
 
         @router.get("/api/settings")
         async def settings():
@@ -321,7 +325,7 @@ class WorkspaceAPI:
                     "Comfy.Locale": "en",
                 }
             except Exception:
-                raise HTTPException(status_code=500, detail=traceback.format_exc())
+                raise HTTPException(status_code=500, detail=_SERVER_ERROR_TEXT)
 
         @router.get("/api/global_subgraphs")
         async def global_subgraphs():
@@ -439,7 +443,7 @@ class WorkspaceAPI:
                 raise
             except Exception as e:
                 logging.error(f"Error in userdata endpoint: {e}")
-                raise HTTPException(status_code=500, detail=traceback.format_exc())
+                raise HTTPException(status_code=500, detail=_SERVER_ERROR_TEXT)
 
         def validate_userdata_path(file_path: str) -> str:
             """Validate and return absolute path for userdata file operations."""
@@ -520,7 +524,7 @@ class WorkspaceAPI:
                 raise
             except Exception as e:
                 logging.error(f"Error listing userdata: {e}")
-                raise HTTPException(status_code=500, detail=traceback.format_exc())
+                raise HTTPException(status_code=500, detail=_SERVER_ERROR_TEXT)
 
         @router.get("/api/userdata/{file_path:path}")
         async def get_userdata_file(file_path: str):
@@ -561,7 +565,7 @@ class WorkspaceAPI:
                 raise
             except Exception as e:
                 logging.error(f"Error downloading userdata file: {e}")
-                raise HTTPException(status_code=500, detail=traceback.format_exc())
+                raise HTTPException(status_code=500, detail=_SERVER_ERROR_TEXT)
 
         @router.post("/api/userdata/{file_path:path}")
         async def post_userdata_file(
@@ -617,7 +621,7 @@ class WorkspaceAPI:
                 raise
             except Exception as e:
                 logging.error(f"Error uploading userdata file: {e}")
-                raise HTTPException(status_code=500, detail=traceback.format_exc())
+                raise HTTPException(status_code=500, detail=_SERVER_ERROR_TEXT)
 
         @router.delete("/api/userdata/{file_path:path}")
         async def delete_userdata_file(file_path: str):
@@ -641,7 +645,7 @@ class WorkspaceAPI:
                 raise
             except Exception as e:
                 logging.error(f"Error deleting userdata file: {e}")
-                raise HTTPException(status_code=500, detail=traceback.format_exc())
+                raise HTTPException(status_code=500, detail=_SERVER_ERROR_TEXT)
 
         @router.post("/api/userdata/{file_path:path}/move/{dest_path:path}")
         async def move_userdata_file(
@@ -701,14 +705,14 @@ class WorkspaceAPI:
                 raise
             except Exception as e:
                 logging.error(f"Error moving userdata file: {e}")
-                raise HTTPException(status_code=500, detail=traceback.format_exc())
+                raise HTTPException(status_code=500, detail=_SERVER_ERROR_TEXT)
 
         @router.get("/api/extensions")
         async def extensions():
             try:
                 return []
             except Exception:
-                raise HTTPException(status_code=500, detail=traceback.format_exc())
+                raise HTTPException(status_code=500, detail=_SERVER_ERROR_TEXT)
 
         @router.get("/api/object_info")
         async def object_info():
@@ -721,7 +725,7 @@ class WorkspaceAPI:
                     obj |= json.load(f)
                 return obj
             except Exception:
-                raise HTTPException(status_code=500, detail=traceback.format_exc())
+                raise HTTPException(status_code=500, detail=_SERVER_ERROR_TEXT)
 
         @router.get("/api/experiment/models")
         async def models():
@@ -730,21 +734,21 @@ class WorkspaceAPI:
                 with open(cur_folder / "models.json", "r") as f:
                     return json.load(f)
             except Exception:
-                raise HTTPException(status_code=500, detail=traceback.format_exc())
+                raise HTTPException(status_code=500, detail=_SERVER_ERROR_TEXT)
 
         @router.get("/api/queue")
         async def queue():
             try:
                 return {"queue_running": [], "queue_pending": []}
             except Exception:
-                raise HTTPException(status_code=500, detail=traceback.format_exc())
+                raise HTTPException(status_code=500, detail=_SERVER_ERROR_TEXT)
 
         @router.get("/api/history")
         async def history(max_items: int):
             try:
                 return {}
             except Exception:
-                raise HTTPException(status_code=500, detail=traceback.format_exc())
+                raise HTTPException(status_code=500, detail=_SERVER_ERROR_TEXT)
 
         @router.get("/api/view")
         async def view(filename: str, subfolder: str):
@@ -753,7 +757,7 @@ class WorkspaceAPI:
                 image_path = "/home/kk/code/SigmaFlow/examples/demo/legend.png"
                 return FileResponse(image_path)
             except Exception:
-                raise HTTPException(status_code=500, detail=traceback.format_exc())
+                raise HTTPException(status_code=500, detail=_SERVER_ERROR_TEXT)
 
         @router.post("/api/prompt")
         async def prompt(data: WorkspacePromptData):
@@ -766,7 +770,7 @@ class WorkspaceAPI:
                 response = {"prompt_id": prompt_id, "number": 1, "node_errors": {}}
                 return response
             except Exception:
-                raise HTTPException(status_code=500, detail=traceback.format_exc())
+                raise HTTPException(status_code=500, detail=_SERVER_ERROR_TEXT)
 
         @router.post("/api/interrupt")
         async def interrupt(data: InterruptData):
@@ -782,7 +786,7 @@ class WorkspaceAPI:
                 else:
                     raise HTTPException(status_code=404, detail="Task not found")
             except Exception:
-                raise HTTPException(status_code=500, detail=traceback.format_exc())
+                raise HTTPException(status_code=500, detail=_SERVER_ERROR_TEXT)
 
         @router.websocket("/ws")
         async def websocket_endpoint(ws: WebSocket, clientId: Optional[str] = None):
@@ -850,4 +854,4 @@ class WorkspaceAPI:
             try:
                 return {}
             except Exception:
-                raise HTTPException(status_code=500, detail=traceback.format_exc())
+                raise HTTPException(status_code=500, detail=_SERVER_ERROR_TEXT)

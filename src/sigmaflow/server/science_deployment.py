@@ -327,6 +327,52 @@ class Deployment:
         value = feats.get(name)
         return default if not isinstance(value, bool) else value
 
+    # ---- 自助注册
+    def self_register(self) -> bool:
+        """是否允许匿名自助注册(默认关闭)。
+
+        渗透测试里开放的 /api/auth/register 是整条提权链的入口: 任何人都能建号,
+        再借管理端的 cookie 旁路拿管理员。默认关: 账号由管理员在「管理后台 → 用户」
+        建, 或走已配置的 SSO/微信。确实需要开放注册的部署写
+        ``features.selfRegister: true``; 环境变量 ``SIGMAFLOW_SELF_REGISTER`` 可覆盖
+        (0/1), 便于临时开关与测试。
+        """
+        env = str(os.environ.get("SIGMAFLOW_SELF_REGISTER") or "").strip().lower()
+        if env in ("1", "true", "yes", "on"):
+            return True
+        if env in ("0", "false", "no", "off"):
+            return False
+        return self.feature("selfRegister", False)
+
+    # ---- 会话 cookie 的 Secure 标志(L1)
+    def secure_cookies(self) -> bool:
+        """是否给会话 cookie 加 Secure(部署只经 HTTPS 访问时打开)。
+
+        默认关闭: 明文入口(http://host:4110 直连)也常见, 带 Secure 的 cookie 在
+        http 页面里不会被发回, 等于登不进去。对外只挂 HTTPS 的部署写
+        ``session.secureCookies: true``; 环境变量 ``SIGMAFLOW_HTTPS=1`` 同效。
+        """
+        raw = self.raw.get("session")
+        return bool(isinstance(raw, dict) and raw.get("secureCookies") is True)
+
+    # ---- 服务端主动出站的地址白名单(H4)
+    def egress_allow(self) -> List[str]:
+        """额外放行的出站目标(主机名或 CIDR); 默认只允许公网。
+
+        地址形如 ``10.20.30.40`` / ``10.20.0.0/16``(按解析后的目标 IP 比对)或
+        ``llm.corp.example``(按主机名比对, 域名解析后仍做 IP 校验以挡 DNS rebinding)。
+        本机回环不需要在这里列: 内置 MCP 入口、magpie 网关本来就允许。
+        """
+        raw = (self.raw.get("files") or {}).get("egressAllow")
+        if not isinstance(raw, list):
+            return []
+        out: List[str] = []
+        for item in raw[:64]:
+            text = str(item or "").strip()
+            if text and text not in out:
+                out.append(text[:80])
+        return out
+
     # ---- 系统提示词
     def system_prompt(self) -> str:
         return str((self.raw.get("systemPrompt") or {}).get("prompt") or "")
@@ -351,6 +397,8 @@ class Deployment:
                 "terminal": self.feature("terminal", True),
                 "fileUpload": self.feature("fileUpload", True),
                 "admin": self.admin_enabled(),
+                # 自助注册开关要下发给登录页: 关着的时候连注册页签都不显示
+                "selfRegister": self.self_register(),
             },
             "configured": bool(self.path),
             "path": self.path,

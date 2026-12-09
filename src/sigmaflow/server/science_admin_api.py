@@ -500,8 +500,12 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
                 status_code=400, detail="用户名需 3-32 位字母、数字、- 或 _ 开头字母"
             )
         password = str(payload.password or "")
-        if len(password) < 6:
-            raise HTTPException(status_code=400, detail="密码至少 6 位")
+        # 与注册/改密共用同一套密码策略: 管理员建号也不该开出 123456
+        from .science_auth import _weak_password_error
+
+        weak = _weak_password_error(password)
+        if weak:
+            raise HTTPException(status_code=400, detail=weak)
         salt = secrets.token_bytes(16)
         # 与注册接口同理: PBKDF2 出事件循环, 锁只护 users.json 读改写
         digest = await asyncio.to_thread(_hash_password, password, salt)
@@ -525,8 +529,11 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
     @router.post("/users/{name}/password")
     async def reset_password(name: str, payload: _ResetPassword, request: Request):
         password = str(payload.password or "")
-        if len(password) < 6:
-            raise HTTPException(status_code=400, detail="密码至少 6 位")
+        from .science_auth import _weak_password_error
+
+        weak = _weak_password_error(password)
+        if weak:
+            raise HTTPException(status_code=400, detail=weak)
         salt = secrets.token_bytes(16)
         digest = await asyncio.to_thread(_hash_password, password, salt)
         with _users_registry_guard():

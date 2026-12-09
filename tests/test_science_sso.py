@@ -192,6 +192,8 @@ class Env:
 def env(monkeypatch, tmp_path):
     monkeypatch.setenv("SIGMAFLOW_MULTI_USER", "1")
     monkeypatch.setenv("SIGMAFLOW_SCIENCE_DIR", str(tmp_path))
+    # 自助注册默认关闭(安全审计 C3); 本文件用注册来造本地账号, 显式打开
+    monkeypatch.setenv("SIGMAFLOW_SELF_REGISTER", "1")
     monkeypatch.delenv("SIGMAFLOW_SSO_CONFIG", raising=False)
     api = object.__new__(ScienceAPI)
     auth_router = APIRouter(prefix="/api/auth")
@@ -216,11 +218,17 @@ def _wait_for(fake, path):
 # ------------------------------------------------------------------ 未配置
 
 
-def test_sso_stays_hidden_without_config(env):
+def test_sso_stays_hidden_without_config(env, monkeypatch):
+    # /auth/me 的注册开关与 adminUrl 取自部署配置; 本文件其余用例都开了自助注册,
+    # 这一条断言的是**默认配置**(关闭)下的返回形状, 所以显式去掉覆盖。
+    monkeypatch.delenv("SIGMAFLOW_SELF_REGISTER", raising=False)
     assert env.client.get("/api/auth/me").json() == {
         "mode": "multi",
         "user": None,
         "sso": {"enabled": False},
+        # 自助注册默认关闭, 登录页据此隐藏注册页签(安全审计 C3)
+        "register": {"enabled": False},
+        "adminUrl": "/admin",
     }
     assert env.client.get("/api/auth/sso/start").status_code == 503
     assert env.client.post("/api/auth/sso/exchange", json={}).status_code == 503
@@ -497,7 +505,7 @@ def test_logout_can_skip_sso_and_password_sessions_never_call_sso(env):
     # 本地密码账号登出: 从不碰 SSO
     env.fake.calls.clear()
     env.client.post(
-        "/api/auth/register", json={"username": "bob", "password": "secret1"}
+        "/api/auth/register", json={"username": "bob", "password": "secret11"}
     )
     env.client.post("/api/auth/logout")
     time.sleep(0.2)
@@ -508,7 +516,7 @@ def test_password_login_still_works_with_sso_enabled(env):
     """SSO 只是多一个入口: 账号密码登录/注册不受影响。"""
     env.config()
     r = env.client.post(
-        "/api/auth/register", json={"username": "carol", "password": "secret1"}
+        "/api/auth/register", json={"username": "carol", "password": "secret11"}
     )
     assert r.status_code == 200, r.text
     me = env.client.get("/api/auth/me").json()

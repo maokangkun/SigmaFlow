@@ -50,11 +50,22 @@ class AdminAPI:
         # Authorization 头时 jwt_payload=None 直接跳过) —— 任何登录用户都能建管理员
         # 账号、签发 ak_ key、改模型价格。cookie 请求在这里补同一份管理员白名单判断
         # (science_admin_api._is_admin); JWT 请求仍由各端点自带的角色校验负责。
+        #
+        # 现在整组端点都按同一口径判: cookie 用户必须是管理员白名单成员, 否则 403。
+        # 渗透测试 C2 利用的正是"只要登录态有效就视作管理员"这条旁路 —— 配合当时
+        # 开放的注册, 普通账号拿自己的 cookie 就能调 /admin/api/create-user 建 ADMIN。
+        # 读端点(execution traces)也不放过: 里面是所有人的会话内容。
         _ADMIN_ONLY_PREFIXES = (
             "/admin/api/create-user",
             "/admin/api/api-keys",
             "/admin/api/model-prices",
         )
+
+        def _require_admin_cookie(user: str) -> None:
+            from .science_admin_api import _is_admin
+
+            if not _is_admin(user):
+                raise HTTPException(status_code=403, detail="需要管理员权限")
 
         def _admin_gate(request: Request) -> None:
             """统一鉴权门: 单用户模式免登录(与 science 一致); 多用户模式
@@ -91,10 +102,7 @@ class AdminAPI:
             user = _cookie_user(request)
             if user:
                 if path.startswith(_ADMIN_ONLY_PREFIXES):
-                    from .science_admin_api import _is_admin
-
-                    if not _is_admin(user):
-                        raise HTTPException(status_code=403, detail="需要管理员权限")
+                    _require_admin_cookie(user)
                 return
             auth = request.headers.get("authorization") or ""
             if auth.startswith("Bearer "):

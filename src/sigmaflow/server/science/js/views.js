@@ -204,7 +204,10 @@
   // 登录/注册页: 多用户模式未登录时展示完整页面(非浮层)
   // 登录/注册页: 多用户模式未登录时展示的完整页面(极简单卡设计)
   V.auth = () => {
-    const tab = CS.ui.authTab === 'register' ? 'register' : 'login';
+    // 自助注册由服务端开关决定(/auth/me 的 register.enabled): 关着时不显示注册页签,
+    // 直接提示"联系管理员创建账号" —— 渗透测试 C3 之后注册默认关闭。
+    const canRegister = !!(CS.state.me && CS.state.me.register && CS.state.me.register.enabled);
+    const tab = canRegister && CS.ui.authTab === 'register' ? 'register' : 'login';
     const draft = CS.ui.authDraft || {};
     return `<div class="auth-page">
       <div class="auth-glow" aria-hidden="true"></div>
@@ -213,20 +216,20 @@
         <h1 class="auth-title">${tab === 'register' ? '创建你的工作空间' : '欢迎回来'}</h1>
         <p class="auth-sub">${tab === 'register' ? '注册一个账号即可开始，会话与配置按账号隔离保存。' : '登录以访问本机上的科研工作空间。'}</p>
         ${CS.state.me?.sso?.enabled ? `<button type="button" class="auth-sso" data-action="sso-login">${i('shield', '', 17)}实验室统一认证登录</button><div class="auth-or">或</div>` : ''}
-        <div class="auth-tabs" role="tablist">
+        ${canRegister ? `<div class="auth-tabs" role="tablist">
           <button type="button" class="auth-tab${tab === 'login' ? ' active' : ''}" data-action="auth-tab" data-tab="login" role="tab" aria-selected="${tab === 'login'}">登录</button>
           <button type="button" class="auth-tab${tab === 'register' ? ' active' : ''}" data-action="auth-tab" data-tab="register" role="tab" aria-selected="${tab === 'register'}">注册</button>
-        </div>
+        </div>` : ''}
         <form id="auth-form" data-form="auth" autocomplete="on">
           <div class="field"><label for="auth-username">用户名</label>
             <input id="auth-username" name="username" maxlength="32" required autofocus autocomplete="username" autocapitalize="off" spellcheck="false" value="${e(draft.username || '')}" placeholder="3-32 位字母、数字、- 或 _"></div>
           <div class="field"><label for="auth-password">密码</label>
-            <input id="auth-password" name="password" type="password" minlength="6" maxlength="128" required autocomplete="${tab === 'register' ? 'new-password' : 'current-password'}" value="${e(draft.password || '')}" placeholder="至少 6 位"></div>
-          ${tab === 'register' ? `<div class="field"><label for="auth-confirm">确认密码</label><input id="auth-confirm" name="confirm" type="password" minlength="6" maxlength="128" required autocomplete="new-password" placeholder="再输入一次"></div>` : ''}
+            <input id="auth-password" name="password" type="password" minlength="${tab === 'register' ? '8' : '1'}" maxlength="128" required autocomplete="${tab === 'register' ? 'new-password' : 'current-password'}" value="${e(draft.password || '')}" placeholder="${tab === 'register' ? '至少 8 位，别用常见弱口令' : '输入密码'}"></div>
+          ${tab === 'register' ? `<div class="field"><label for="auth-confirm">确认密码</label><input id="auth-confirm" name="confirm" type="password" minlength="8" maxlength="128" required autocomplete="new-password" placeholder="再输入一次"></div>` : ''}
           <button class="auth-submit" type="submit" form="auth-form">${tab === 'register' ? '创建账号并进入' : '登录'}${i('arrowright', '', 15)}</button>
         </form>
         ${CS.state.wechatLogin ? `<div class="auth-or">或</div><button type="button" class="auth-wechat" data-action="wechat-login">${i('wechat', '', 17)}微信扫码登录</button>` : ''}
-        <p class="auth-note tiny muted">${tab === 'register' ? '登录凭据以 PBKDF2 存储，不可逆向还原。' : '登录会话在本机保留 7 天。'}</p>
+        <p class="auth-note tiny muted">${canRegister ? (tab === 'register' ? '登录凭据以 PBKDF2 存储，不可逆向还原。' : '登录会话在本机保留 7 天。') : '本部署未开放自助注册，账号请联系管理员创建。'}</p>
       </section>
       <p class="auth-foot tiny muted">${e(CS.brand)} · 多用户模式</p>
     </div>`;

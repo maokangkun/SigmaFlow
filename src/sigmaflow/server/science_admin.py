@@ -6,11 +6,14 @@ import ipaddress
 import json
 import os
 import logging
+import socket
 import threading
 import urllib.parse
 import uuid
 
 from typing import Any, Dict, Optional
+
+import requests
 
 from fastapi import (
     HTTPException,
@@ -81,7 +84,12 @@ def _is_metadata_host(host: str) -> bool:
 def _check_outbound_url(
     url: str, *, label: str = "地址", allow_fragment: bool = True
 ) -> str:
-    """校验服务端将主动发起 HTTP 请求的目标地址: 仅允许 http(s), 拒绝云元数据/链路本地。"""
+    """校验服务端将主动发起 HTTP 请求的目标地址: 仅允许 http(s), 拒绝云元数据/链路本地/内网。
+
+    渗透测试里 ``/api/providers/test`` 把 baseUrl 指向 127.0.0.1:22 就拿到了 SSH
+    banner —— 服务端成了内网扫描器。字面量主机在这里判, 域名留给真正建连时按解析
+    结果判(:func:`_guarded_requests`, 挡 DNS rebinding)。
+    """
     text = str(url or "").strip()
     if not text or any(ch.isspace() or ord(ch) < 32 for ch in text):
         raise HTTPException(status_code=400, detail=f"{label}格式不合法")
@@ -94,11 +102,142 @@ def _check_outbound_url(
         raise HTTPException(status_code=400, detail=f"{label}端口不合法")
     if not allow_fragment and parsed.fragment:
         raise HTTPException(status_code=400, detail=f"{label}不能包含 # 片段")
+    # 元数据主机名(metadata.google.internal 之类)没有"内网白名单"可言, 一律拒
     if _is_metadata_host(parsed.hostname):
         raise HTTPException(
             status_code=400, detail=f"{label}不允许指向元数据或链路本地地址"
         )
+    # 字面量 IP / localhost 直接判; 写在这儿是为了让表单保存前就拒绝, 不必等一次连接
+    if _host_is_literal(parsed.hostname) and not _egress_allowed(
+        parsed.hostname, parsed.hostname
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=f"{label}不允许指向内网、回环或元数据地址",
+        )
     return text
+
+
+def _host_is_literal(host: str) -> bool:
+    """True 当主机名本身就是 IP 字面量(含 IPv4-mapped IPv6 与 IPv6 zone)。"""
+    try:
+        ipaddress.ip_address(str(host or "").strip().split("%", 1)[0])
+        return True
+    except ValueError:
+        return False
+
+
+def _deploy_egress_allow() -> list:
+    """部署配置里的出站白名单(files.egressAllow); 读不到时为空 —— 只允许公网。"""
+    try:
+        from .science_deployment import current as _deploy
+
+        return list(_deploy().egress_allow())
+    except Exception:  # noqa: BLE001 —— 配置坏了不该让出站校验 500
+        return []
+
+
+def _ip_is_internal(ip) -> bool:
+    """回环/私网/链路本地/保留地址一律算内网(只放行可路由的公网地址)。"""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    )
+
+
+def _egress_allowed(host: str, ip_text: str) -> bool:
+    """出站目标是否放行: 公网 IP 放行; 内网/回环只有显式白名单(或本机服务)放行。
+
+    白名单条目可以是 CIDR(按 IP 比)、主机名(按域名比)或 ``:port`` 后缀(按端口限定)。
+    本机回环默认放行: 内置 MCP 入口(self-pathenv)、magpie/vLLM 网关都跑在 127.0.0.1,
+    而模型供应商本就可以指向本机服务。
+    """
+    name = (host or "").strip().lower().rstrip(".")
+    raw_ip = str(ip_text or "").strip().split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_loopback:
+        return True
+    if _is_metadata_host(raw_ip):
+        # 云元数据/链路本地: 白名单也不能开 —— 那是凭据通道, 不是内网服务
+        return False
+    if not _ip_is_internal(ip):
+        return True
+    for entry in _deploy_egress_allow():
+        cand = str(entry or "").strip().lower().rstrip(".")
+        if not cand:
+            continue
+        if "/" in cand:
+            try:
+                if ip in ipaddress.ip_network(cand, strict=False):
+                    return True
+            except ValueError:
+                continue
+        elif cand == name or (name and cand == name.split(":", 1)[0]):
+            return True
+    return False
+
+
+class _GuardedAdapter:
+    """requests 的传输层包装: 建连前按**实际要连的 IP** 判出站白名单。
+
+    只在 URL 字符串上判内网是不够的 —— ``http://evil.example`` 解析到 127.0.0.1
+    就绕过了(DNS rebinding)。这里取本次请求的目标主机(重定向的每一跳都会经这里),
+    自己解析一次域名再判, 与 urllib3 真正建连时的地址一致。
+    """
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+
+    def send(self, request, **kwargs):
+        url = str(getattr(request, "url", "") or "")
+        parsed = urllib.parse.urlsplit(url)
+        host = str(parsed.hostname or "")
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        if _host_is_literal(host):
+            if not _egress_allowed(host, host):
+                raise OSError("出站目标不在允许范围内(内网/回环/元数据地址)")
+        else:
+            try:
+                infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+                resolved = sorted({i[4][0] for i in infos if i and i[4]})
+            except OSError as err:
+                raise OSError(f"出站目标无法解析: {host}") from err
+            # 任一解析结果落在内网就拒绝(比"任一放行即可"更保守, 挡多 A 记录混投)
+            if not resolved or any(
+                not _egress_allowed(host, addr) for addr in resolved
+            ):
+                raise OSError("出站目标不在允许范围内(解析到内网/回环地址)")
+        return self._inner.send(request, **kwargs)
+
+    def close(self):
+        return self._inner.close()
+
+
+def _guarded_session(session=None):
+    """给 requests 会话套上出站白名单(逐跳生效, 含重定向)。"""
+    sess = session or requests.Session()
+    try:
+        for scheme in ("http://", "https://"):
+            sess.mount(scheme, _GuardedAdapter(sess.get_adapter(scheme)))
+    except Exception:  # noqa: BLE001 —— 套不上时保持原样(调用方仍会做 URL 层校验)
+        return sess
+    return sess
+
+
+def _guarded_get(url: str, **kwargs):
+    """带出站白名单的 GET。"""
+    return _guarded_session().get(url, **kwargs)
 
 
 def _atomic_write_json(path: str, payload: Any) -> None:

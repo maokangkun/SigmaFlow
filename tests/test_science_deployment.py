@@ -27,7 +27,13 @@ def test_defaults_when_no_config(monkeypatch):
     assert d.system_prompt() == "" and d.system_first_line() == ""
     public = d.public()
     assert public["configured"] is False
-    assert public["features"] == {"terminal": True, "fileUpload": True, "admin": True}
+    assert public["features"] == {
+        "terminal": True,
+        "fileUpload": True,
+        "admin": True,
+        # 自助注册默认关闭(安全审计 C3)
+        "selfRegister": False,
+    }
 
 
 def test_full_config(tmp_path, monkeypatch):

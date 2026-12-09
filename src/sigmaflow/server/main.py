@@ -55,9 +55,28 @@ class _GuardedWorkspaceStatic(StaticFiles):
         return await super().get_response(path, scope)
 
 
+# 全站安全响应头(渗透测试 L3)。前端是同源单页 + 内联样式/脚本, 所以 CSP 采用
+# "只限制危险的来源" 而不是白名单式 script-src: 真正的 XSS 面(用户内容渲染)已经
+# 在各处转义, 这里补的是框架嵌套、MIME 嗅探、Referer 泄露、权限这三个方面。
+_SECURITY_HEADERS = {
+    # 禁止被别的站点嵌进 iframe 做点击劫持(展示台 /wv/* 自带 sandbox CSP, 不受影响)
+    "X-Frame-Options": "SAMEORIGIN",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "same-origin",
+    "Permissions-Policy": "geolocation=(), microphone=(), camera=()",
+}
+
+
 class PipelineServer:
     def __init__(self, pipeline_manager=None):
-        self.app = FastAPI(title="Sigmaflow Server")
+        # 生产环境不暴露交互式文档: /openapi.json 等于把 131 条路由与全部数据模型
+        # 的结构直接交出去(渗透测试 M1)。路由本身不依赖 OpenAPI schema。
+        self.app = FastAPI(
+            title="Sigmaflow Server",
+            openapi_url=None,
+            docs_url=None,
+            redoc_url=None,
+        )
 
         @self.app.on_event("startup")
         async def _tune_runtime() -> None:
@@ -69,6 +88,37 @@ class PipelineServer:
             from .science_runtime import tune_default_executor
 
             await tune_default_executor()
+
+        @self.app.middleware("http")
+        async def security_headers(request, call_next):
+            """全站安全响应头。静态资源与接口一并覆盖。"""
+            response = await call_next(request)
+            try:
+                for k, v in _SECURITY_HEADERS.items():
+                    response.headers.setdefault(k, v)
+                # 展示台/网页代理(/wv/*)转发的是第三方页面: 它要靠远端脚本与样式
+                # 才能渲染(验证码、登录页), 套本站 CSP 会把页面打空。这类路径只加
+                # 上面的框架/MIME 头, 不注入 CSP; /wv/file 另有自己的 sandbox CSP。
+                if "/wv/" in request.url.path or "/wv/" in str(
+                    request.scope.get("path") or ""
+                ):
+                    return response
+                # CSP: 允许同源脚本/样式/图片与内联(应用大量使用 style 属性与
+                # 模板内联脚本), 但禁止把本站当脚本源、禁止 object/embed,
+                # connect-src 放开到 https/http(模型网关与 webview 代理需要)
+                response.headers.setdefault(
+                    "Content-Security-Policy",
+                    "default-src 'self'; script-src 'self' 'unsafe-inline' "
+                    "'unsafe-eval'; style-src 'self' 'unsafe-inline'; "
+                    "img-src 'self' data: blob: https: http:; "
+                    "font-src 'self' data:; connect-src 'self' https: http: ws: wss:; "
+                    "media-src 'self' data: blob: https: http:; "
+                    "frame-src 'self' https: http:; object-src 'none'; "
+                    "base-uri 'self'; form-action 'self'",
+                )
+            except Exception:  # noqa: BLE001 —— 响应头失败不该影响业务
+                pass
+            return response
 
         @self.app.middleware("http")
         async def access_stats(request, call_next):

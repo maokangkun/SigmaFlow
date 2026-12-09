@@ -10,6 +10,7 @@ import os
 import secrets
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 import urllib.parse
 import urllib.request
@@ -329,6 +330,15 @@ def _hash_password(password: str, salt: bytes) -> str:
     return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200_000).hex()
 
 
+def _weak_hash_placeholder(password: str) -> str:
+    """账号不存在时也跑一遍等价的 PBKDF2, 抹平登录响应的时间差(用户名枚举侧信道).
+
+    返回值没人用, 只为了让"用户不存在"和"密码错误"花一样的时间。单独成函数是为了
+    测试能盯住它: 直接调 _hash_password 会被别处的调用掩盖。
+    """
+    return _hash_password(str(password or ""), b"\x00" * 16)
+
+
 def _verify_password(password: str, salt_hex: str, stored: str) -> bool:
     """校验密码(纯同步, 不碰网络与文件)。
 
@@ -424,9 +434,295 @@ def _read_session_secret(path: str) -> str:
     return data.decode("utf-8", "replace").strip()
 
 
+# ------------------------------------------------- 会话版本号(登出/改密即失效)
+#
+# 会话令牌是无状态 HMAC, 签名一旦发出就没法收回 —— 渗透测试里"登出只清浏览器
+# cookie, 服务端会话仍然有效"正是这个原因。这里给每个用户记一个会话版本号:
+# 令牌里带签发时的版本, 登出/改密时自增, 旧令牌随即作废(所有设备一起失效)。
+#
+# 落盘只在自增时发生(读路径默认 0, 文件不存在也不写), 按文件 mtime+大小缓存。
+# 多 worker 共享同一份文件: 自增在跨进程锁内做"读-加一-原子替换", 版本号只增不减。
+_SESSION_VER_TTL = 2.0
+# 缓存按"文件路径 + mtime + 大小"作键: 只按 mtime/大小会在换了数据根(测试、
+# 多套部署共进程)后认错文件 —— 两个不同文件撞上同一签名时, 读到的是别人的版本号,
+# 已签发的会话会被误判为"已登出"。
+_session_ver_cache = {"path": "", "sig": None, "data": {}, "at": 0.0}
+_session_ver_lock = threading.Lock()
+
+
+def _session_versions_path() -> str:
+    return os.path.join(_science_data_root(), "session-epochs.json")
+
+
+def _session_epochs() -> dict:
+    """{用户: 版本号}; 文件不存在/损坏按空表(全部为 0)。"""
+    path = _session_versions_path()
+    try:
+        st = os.stat(path)
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {}
+    now = time.time()
+    cached = _session_ver_cache
+    if (
+        cached["path"] == path
+        and cached["sig"] == sig
+        and now - cached["at"] < _SESSION_VER_TTL
+    ):
+        return cached["data"]
+    data: dict = {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                try:
+                    data[str(k)] = max(0, int(v))
+                except (TypeError, ValueError):
+                    continue
+    except Exception:
+        data = {}
+    cached.update({"path": path, "sig": sig, "data": data, "at": now})
+    return data
+
+
+def _session_ver(user: str) -> int:
+    return int(_session_epochs().get(user) or 0)
+
+
+def _bump_session_ver(user: str) -> int:
+    """把某用户的会话版本号加一(登出/改密): 已签发的旧令牌立刻失效。"""
+    if not user:
+        return 0
+    path = _session_versions_path()
+    with _users_registry_guard():
+        data = dict(_session_epochs())
+        ver = int(data.get(user) or 0) + 1
+        data[user] = ver
+        # 只留最近 5000 个账号, 防止文件无限长(账号表本身也没这么大)
+        if len(data) > 5000:
+            keep = sorted(data.items(), key=lambda kv: kv[1], reverse=True)[:5000]
+            data = dict(keep)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+        _session_ver_cache.update(
+            {"path": path, "sig": None, "data": data, "at": time.time()}
+        )
+    return ver
+
+
+def _session_cookie_path() -> str:
+    """会话 cookie 的 path: 部署声明了 publicPath 时限定在该子路径下.
+
+    定义在 science.py(它按部署配置算), 这里按需转发一次 —— 认证域内签发 cookie
+    的几处(登录/改密/注册/第三方)都走 :func:`_refresh_session_cookie`, 都得用同一个
+    path, 否则两套部署会互相认为对方的登录态有效。
+    """
+    from .science import _session_cookie_path as _impl
+
+    return _impl()
+
+
+def _refresh_session_cookie(response, user: str) -> None:
+    """签发当前版本的新会话 cookie(登录/改密/换发时用)。"""
+    response.set_cookie(
+        _session_cookie_name(),
+        _session_token(user),
+        max_age=_SESSION_TTL,
+        httponly=True,
+        samesite="lax",
+        # HTTPS 下加 Secure(渗透测试 L1); 纯 HTTP 部署保持可用, 见 _session_cookie_secure
+        secure=_session_cookie_secure(),
+        path=_session_cookie_path(),
+    )
+
+
+def _session_cookie_secure() -> bool:
+    """是否给会话 cookie 加 Secure: 有 HTTPS 入口(代理/部署声明)时才加.
+
+    直接加 Secure 会让纯 HTTP 部署(如 :4110 直连)登录后拿不到 cookie, 所以由
+    网关终结 TLS 时后端看到的是 http, 只能靠部署方声明: ``SIGMAFLOW_HTTPS=1``
+    或部署配置 ``session.secureCookies: true``。**只在没有明文入口时才开** ——
+    带上 Secure 的 cookie 在 http 页面里不会被发送, 明文入口会整个登不进去。
+    """
+    if str(os.environ.get("SIGMAFLOW_HTTPS") or "").strip() in ("1", "true", "yes"):
+        return True
+    try:
+        from .science_deployment import current as _deploy
+
+        return bool(_deploy().secure_cookies())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# ------------------------------------------------- 登录失败锁定(M3)
+#
+# 无状态的最简实现: 每个 "账号" 与 "IP" 各记一条 (失败数, 首次失败时间, 锁定到)。
+# 阈值内指数退避不必做到 —— 只需挡住无上限撞库: 账号维度 5 次/10 分钟, IP 维度
+# 20 次/10 分钟, 触发后锁 5 分钟(期间正确密码也拒绝, 免得"猜对了就进")。
+_LOGIN_MAX_USER = 5
+# 来源地址维度只挡"一台机器横扫一堆账号"; 阈值不能太低 —— 反代没带
+# X-Forwarded-For 时全站共用一个来源地址, 20 次就会把所有人挡在门外
+_LOGIN_MAX_IP = 50
+_LOGIN_WINDOW = 600.0
+_LOGIN_LOCK = 300.0
+_login_fails: dict = {}
+_login_lock = threading.Lock()
+
+
+def _login_key(kind: str, key: str) -> tuple:
+    return (kind, str(key or "")[:80])
+
+
+def _login_blocked(user: str, ip: str) -> float:
+    """还要等几秒才能再试(0 = 未锁定)。"""
+    now = time.time()
+    with _login_lock:
+        for kind, key in (
+            ("u", user),
+            ("i", ip),
+        ):
+            item = _login_fails.get(_login_key(kind, key))
+            if item and item.get("until", 0) > now:
+                return item["until"] - now
+    return 0.0
+
+
+def _note_failed_login(user: str, ip: str) -> None:
+    now = time.time()
+    with _login_lock:
+        for kind, key, limit in (
+            ("u", user, _LOGIN_MAX_USER),
+            ("i", ip, _LOGIN_MAX_IP),
+        ):
+            k = _login_key(kind, key)
+            item = _login_fails.get(k)
+            if not item or now - item.get("at", 0) > _LOGIN_WINDOW:
+                item = {"n": 0, "at": now, "until": 0.0}
+            item["n"] = int(item.get("n", 0)) + 1
+            if item["n"] >= limit:
+                item["until"] = now + _LOGIN_LOCK
+                item["n"] = 0
+                item["at"] = now
+            _login_fails[k] = item
+        # 表过大时清掉早就过期的条目
+        if len(_login_fails) > 20000:
+            for k, v in list(_login_fails.items()):
+                if now - v.get("at", 0) > _LOGIN_WINDOW and not v.get("until"):
+                    _login_fails.pop(k, None)
+
+
+def _clear_failed_logins(user: str, ip: str) -> None:
+    with _login_lock:
+        _login_fails.pop(_login_key("u", user), None)
+        _login_fails.pop(_login_key("i", ip), None)
+
+
+# ------------------------------------------------- 注册频率限制(C3)
+#
+# 公开注册默认关闭(见 Deployment.self_register); 开放时按 IP 限流, 免得一台机器
+# 批量造号。窗口计数足够: 管理员审批/邀请制才是真正的入口控制。
+_REGISTER_MAX_PER_HOUR = 10
+_register_hits: dict = {}
+_register_lock = threading.Lock()
+
+
+def _register_rate_limited(ip: str) -> bool:
+    now = time.time()
+    key = str(ip or "")[:80]
+    with _register_lock:
+        item = _register_hits.get(key)
+        if not item or now - item.get("at", 0) > 3600:
+            return False
+        return int(item.get("n", 0)) >= _REGISTER_MAX_PER_HOUR
+
+
+def _note_register(ip: str) -> None:
+    now = time.time()
+    key = str(ip or "")[:80]
+    with _register_lock:
+        item = _register_hits.get(key)
+        if not item or now - item.get("at", 0) > 3600:
+            item = {"n": 0, "at": now}
+        item["n"] = int(item.get("n", 0)) + 1
+        _register_hits[key] = item
+        if len(_register_hits) > 20000:
+            for k, v in list(_register_hits.items()):
+                if now - v.get("at", 0) > 3600:
+                    _register_hits.pop(k, None)
+
+
+# ------------------------------------------------- 密码强度(L2)
+_WEAK_PASSWORDS = frozenset(
+    {
+        "123456",
+        "1234567",
+        "12345678",
+        "123456789",
+        "1234567890",
+        "password",
+        "passw0rd",
+        "qwerty",
+        "qwertyui",
+        "abc123",
+        "111111",
+        "000000",
+        "888888",
+        "666666",
+        "iloveyou",
+        "admin",
+        "admin123",
+        "root1234",
+        "letmein",
+        "welcome",
+        "monkey",
+        "dragon",
+        "a1234567",
+        "1qaz2wsx",
+        "qazwsx",
+        "zxcvbnm",
+        "asdfgh",
+        "654321",
+        "666888",
+        "woaini",
+        "5201314",
+    }
+)
+
+
+def _weak_password_error(password: str) -> str:
+    """密码策略: 至少 8 位、不超过 128 位、不能全是同一个字符、不在弱口令表里。
+
+    返回中文错误文案; 空串表示合格。旧的"只校验 ≥6 位"实测接受 123456。
+    """
+    text = str(password or "")
+    if len(text) < 8:
+        return "密码至少 8 位"
+    if len(text) > 128:
+        return "密码不能超过 128 位"
+    if len(set(text)) < 3:
+        return "密码过于简单（字符种类太少）"
+    if text.strip().lower() in _WEAK_PASSWORDS:
+        return "该密码过于常见，请换一个"
+    return ""
+
+
 def _session_token(user: str) -> str:
-    """Signed and expiring session token, given out as an HttpOnly cookie."""
-    payload = f"{user}.{int(time.time()) + _SESSION_TTL}"
+    """Signed and expiring session token, given out as an HttpOnly cookie.
+
+    载荷是 ``user.exp.ver.signature``: ``ver`` 是该用户当前的会话版本号, 登出/改密时
+    自增, 于是所有已签发但未到期(7 天)的旧 cookie 当场失效 —— 渗透测试里"登出后用
+    旧 Cookie 重放 /auth/me 仍返回 200"就是缺了这一段。改密同理(其他设备上的会话
+    一并作废), 这也是改密应有的语义。
+    """
+    payload = f"{user}.{int(time.time()) + _SESSION_TTL}.{_session_ver(user)}"
     sig = hmac.new(
         _session_secret(), payload.encode("utf-8"), hashlib.sha256
     ).hexdigest()
@@ -434,7 +730,7 @@ def _session_token(user: str) -> str:
 
 
 def _user_from_token(token: str) -> str:
-    """校验会话令牌: 签名 + 过期 + **账号仍存在**.
+    """校验会话令牌: 签名 + 过期 + **账号仍存在** + **会话版本未作废**.
 
     令牌是无状态的, 删除账号不会动到已签发的令牌: 原先只验签名与过期, 被删
     用户的 cookie 在到期前(7 天)仍能通过所有鉴权面(router 守卫、WS、管理面、
@@ -442,8 +738,8 @@ def _user_from_token(token: str) -> str:
     按日志 stat 签名缓存, 这里的存在性检查是 O(1)(稳态下只有两次 stat)。
     """
     try:
-        user, exp, sig = str(token).rsplit(".", 2)
-        payload = f"{user}.{exp}"
+        user, exp, ver, sig = str(token).rsplit(".", 3)
+        payload = f"{user}.{exp}.{ver}"
         expected = hmac.new(
             _session_secret(), payload.encode("utf-8"), hashlib.sha256
         ).hexdigest()
@@ -452,6 +748,9 @@ def _user_from_token(token: str) -> str:
         if not hmac.compare_digest(sig, expected):
             return ""
         if not exp.isdigit() or int(exp) < time.time():
+            return ""
+        if not ver.isdigit() or int(ver) != _session_ver(user):
+            # 登出/改密时版本号自增: 旧令牌一律按未登录处理
             return ""
     except Exception:
         return ""
@@ -546,6 +845,7 @@ def _bind_oauth_state(
         max_age=int(ttl),
         httponly=True,
         samesite="lax",  # IdP 回跳是顶层 GET, Lax cookie 随之发送
+        secure=_session_cookie_secure(),
         path=path,
     )
 

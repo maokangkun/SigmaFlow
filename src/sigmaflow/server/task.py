@@ -17,6 +17,10 @@ from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from ..log import log
 from .constant import Events, Message, TaskData
 
+# 500 的统一对外文案: 回 Python 堆栈等于把源码绝对路径、行号与内部实现
+# 交给调用方(渗透测试 M2)。异常本身仍进服务端日志。
+_SERVER_ERROR_TEXT = "服务器内部错误，请联系管理员查看日志"
+
 
 class TaskQueue:
     def __init__(self, ws_msges, loop=None, max_history_size=10000):
@@ -348,7 +352,7 @@ class TaskAPI:
                 return ret
             except Exception:
                 print(traceback.format_exc())
-                raise HTTPException(status_code=500, detail=traceback.format_exc())
+                raise HTTPException(status_code=500, detail=_SERVER_ERROR_TEXT)
 
         @router.websocket("/ws")
         async def websocket_endpoint(ws: WebSocket, sid: Optional[str] = None):

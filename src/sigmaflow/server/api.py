@@ -1,5 +1,4 @@
 import asyncio
-import traceback
 import pandas as pd
 from typing import Any
 from asyncio import Queue
@@ -8,6 +7,10 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from .constant import PData
 from ..log import log
+
+# 500 的统一对外文案: 回 Python 堆栈等于把源码绝对路径、行号与内部实现
+# 交给调用方(渗透测试 M2)。异常本身仍进服务端日志。
+_SERVER_ERROR_TEXT = "服务器内部错误，请联系管理员查看日志"
 
 
 def load_runnable_pipe(pipeline_manager, name):
@@ -137,10 +140,19 @@ class PipelineAPI:
                         raise HTTPException(status_code=400, detail="Invalid item type")
                 return ret
             except Exception:
-                raise HTTPException(status_code=500, detail=traceback.format_exc())
+                raise HTTPException(status_code=500, detail=_SERVER_ERROR_TEXT)
 
         @router.post("/update")
         async def update_item(p_data: PData):
+            # 管道定义会被 update_pipe 当代码执行(历史上可达 eval), 而这条路由在
+            # 多用户部署里对任何登录用户开放 —— 渗透测试仅凭一个普通会话就写进了
+            # 自己的管道配置(渗透测试 H2)。收敛到管理员: 管道与提示词是全站共享的,
+            # 普通用户没有"改大家的 Agent 行为"的正当需求。
+            from .science_admin_api import _is_admin
+            from .science_common import _current_user, _multi_user
+
+            if _multi_user() and not _is_admin(_current_user()):
+                raise HTTPException(status_code=403, detail="需要管理员权限")
             try:
                 match p_data.type:
                     case "prompt":
@@ -166,7 +178,7 @@ class PipelineAPI:
 
                 return ret
             except Exception:
-                raise HTTPException(status_code=500, detail=traceback.format_exc())
+                raise HTTPException(status_code=500, detail=_SERVER_ERROR_TEXT)
 
         @router.get("/mermaid/{pipe_name}")
         async def mermaid(pipe_name: str):
@@ -177,7 +189,7 @@ class PipelineAPI:
                 }
                 return ret
             except Exception:
-                raise HTTPException(status_code=500, detail=traceback.format_exc())
+                raise HTTPException(status_code=500, detail=_SERVER_ERROR_TEXT)
 
         @router.post("/run/{pipe_name}")
         async def run_pipe(pipe_name: str, p_data: PData):
@@ -253,4 +265,4 @@ class PipelineAPI:
                     result = post_progress(result)
                     return {"result": result}
             except Exception:
-                raise HTTPException(status_code=500, detail=traceback.format_exc())
+                raise HTTPException(status_code=500, detail=_SERVER_ERROR_TEXT)

@@ -28,6 +28,8 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("SIGMAFLOW_MULTI_USER", "1")
     monkeypatch.setenv("SIGMAFLOW_SCIENCE_DIR", str(tmp_path))
     monkeypatch.setenv("SIGMAFLOW_ADMIN_USERS", "owner")
+    # 自助注册默认关闭(安全审计 C3); 本文件用注册来造账号, 显式打开
+    monkeypatch.setenv("SIGMAFLOW_SELF_REGISTER", "1")
     monkeypatch.delenv("SIGMAFLOW_SSO_CONFIG", raising=False)
     api = object.__new__(ScienceAPI)
     auth_router = APIRouter(prefix="/api/auth")

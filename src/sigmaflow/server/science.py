@@ -51,13 +51,22 @@ from .science_auth import (
     _cookie_user,
     _internal_request,
     _hash_password,
+    _weak_hash_placeholder,
     _load_users,
     _load_wechat_config,
-    _session_token,
     _verify_password,
     _user_data_dir,
     _wechat_account_name,
     _wechat_appid,
+    _bump_session_ver,
+    _refresh_session_cookie,
+    _clear_failed_logins,
+    _note_failed_login,
+    _login_blocked,
+    _register_rate_limited,
+    _note_register,
+    _weak_password_error,
+    _session_cookie_secure,
     _wechat_consume_state,
     _wechat_enabled,
     _wechat_fetch_json,
@@ -137,6 +146,8 @@ from .science_fs import (
     _fs_resolve,
     _fs_resolve_abs,
     _fs_scan_dirs,
+    _FS_DIRS_MAX,
+    _FS_DIRS_SCAN_CAP,
     _PTY_SESSIONS_MAX,
     _PtySession,
     _fs_exec_payload,
@@ -474,14 +485,23 @@ class TokensUpdateIn(BaseModel):
 
 
 def _safe_provider_get(url: str, headers: dict, timeout: int):
-    """带重定向目标校验的 GET: 逐跳检查元数据/链路本地地址, 跨源重定向时剥掉认证头。"""
+    """带重定向目标校验的 GET: 逐跳检查元数据/链路本地地址, 跨源重定向时剥掉认证头。
+
+    会话套了出站白名单(:class:`_GuardedAdapter`): 内网/回环/解析到内网的域名在
+    真正建连前就被拒 —— 渗透测试用 ``baseUrl=http://127.0.0.1:22`` 拿到了 SSH banner。
+    部署配置 ``files.egressAllow`` 里的内网地址(如内网模型网关)照常放行。
+    """
     import urllib.parse as _up
+    from .science_admin import _check_outbound_url as _egress_check
+    from .science_admin import _guarded_session as _guarded
 
     cur_url = url
     cur_headers = dict(headers or {})
     orig_origin = _url_origin(cur_url)
+    sess = _guarded()
     for _ in range(3):
-        resp = requests.get(
+        _egress_check(cur_url, label="模型接口地址", allow_fragment=False)
+        resp = sess.get(
             cur_url, headers=cur_headers, timeout=timeout, allow_redirects=False
         )
         if resp.status_code not in (301, 302, 303, 307, 308):
@@ -504,6 +524,27 @@ def _safe_provider_get(url: str, headers: dict, timeout: int):
     return resp
 
 
+def _provider_error_text(err: BaseException) -> str:
+    """把出站失败折成一句可读的原因, 不带远端原文(避免 banner/错误页外泄)."""
+    text = str(err or "")
+    low = text.lower()
+    if "出站目标" in text or "不允许" in text:
+        return "目标地址不允许访问(内网/回环/元数据地址)"
+    if "name or service not known" in low or "getaddrinfo" in low or "无法解析" in text:
+        return "域名解析失败"
+    if "timed out" in low or "timeout" in low:
+        return "连接超时"
+    if "connection refused" in low:
+        return "连接被拒绝"
+    if "ssl" in low or "certificate" in low:
+        return "TLS 握手失败"
+    if "403" in text or "forbidden" in low:
+        return "网关拒绝访问"
+    if "404" in text:
+        return "接口地址不存在(404)"
+    return "连接失败"
+
+
 def _test_provider(base_url: str, api_key: str) -> dict:
     """Ping `{base_url}/models` on the provider and report real latency."""
     url = base_url.rstrip("/") + "/models"
@@ -512,12 +553,14 @@ def _test_provider(base_url: str, api_key: str) -> dict:
     try:
         resp = _safe_provider_get(url, headers=headers, timeout=10)
     except Exception as err:
+        # 只回原因类别: 异常原文里常带远端返回的首行(SSH banner、内网服务的
+        # 错误页), 等于把"这个端口后面是什么"告诉调用方(渗透测试 H4)
         return {
             "ok": False,
             "latencyMs": round((time.time() - start) * 1000),
             "status": 0,
             "modelCount": None,
-            "error": str(err),
+            "error": _provider_error_text(err),
         }
     latency = round((time.time() - start) * 1000)
     result = {
@@ -1925,6 +1968,29 @@ class ScienceAPI:
 
         # ------------------------------------------------------- auth API
 
+        def _client_ip(request: Request) -> str:
+            """登录限流用的客户端地址: 取代理写的 X-Forwarded-For 第一段.
+
+            反代(Caddy)终结连接时服务端看到的永远是 127.0.0.1, 按它计数等于全站
+            共用一个桶 —— 一个攻击者就能把所有人锁在门外。优先用代理写入的原始地址。
+            """
+            raw = str(request.headers.get("x-forwarded-for") or "").strip()
+            if raw:
+                return raw.split(",")[0].strip()[:64]
+            real = str(request.headers.get("x-real-ip") or "").strip()
+            if real:
+                return real[:64]
+            return str(getattr(request.client, "host", "") or "")[:64]
+
+        def _post_auth_redirect(request: Request) -> Optional[str]:
+            """管理员把账号建在别处时, 给一个"去管理后台创建"的提示地址(没有则 None)。"""
+            from .science_deployment import current as _deploy
+
+            dep = _deploy()
+            if dep.self_register():
+                return None
+            return "/admin" if dep.admin_enabled() else None
+
         @auth_router.get("/me")
         async def auth_me(request: Request):
             if not _multi_user():
@@ -1932,8 +1998,18 @@ class ScienceAPI:
             user = _cookie_user(request)
             # 登录页的可选登录方式随身份探测一起下发, 免得登录页先画一次再补按钮
             sso = {"enabled": _sso_enabled()}
+            # 自助注册默认关闭: 登录页据此决定是否显示"注册"页签与建号提示
+            from .science_deployment import current as _deploy
+
+            reg = {"enabled": _deploy().self_register()}
             if not user:
-                return {"mode": "multi", "user": None, "sso": sso}
+                return {
+                    "mode": "multi",
+                    "user": None,
+                    "sso": sso,
+                    "register": reg,
+                    "adminUrl": _post_auth_redirect(request),
+                }
             record = _load_users().get(user)
             # 微信扫码注册的账户没有密码; 前端据此提示"首次设置可留空当前密码"
             has_password = bool(
@@ -1954,6 +2030,7 @@ class ScienceAPI:
                     "displayName": display_name,
                 },
                 "sso": sso,
+                "register": reg,
             }
 
         @auth_router.post("/register")
@@ -1963,6 +2040,19 @@ class ScienceAPI:
             _check_origin(request)
             if not _multi_user():
                 raise HTTPException(status_code=400, detail="当前为单用户模式")
+            from .science_deployment import current as _deploy
+
+            # 自助注册默认关闭(渗透测试 C3): 开放的注册接口是整条提权链的入口。
+            # 账号由管理员在管理后台创建, 或走 SSO/微信; 确实要开放的部署写
+            # features.selfRegister: true。
+            if not _deploy().self_register():
+                raise HTTPException(
+                    status_code=403,
+                    detail="本部署未开放自助注册，请联系管理员创建账号",
+                )
+            ip = _client_ip(request)
+            if _register_rate_limited(ip):
+                raise HTTPException(status_code=429, detail="注册过于频繁，请稍后再试")
             name = _clip(str(payload.username or "").strip(), 64)
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{2,31}", name):
                 raise HTTPException(
@@ -1970,8 +2060,9 @@ class ScienceAPI:
                     detail="用户名需 3-32 位字母、数字、- 或 _ 开头字母",
                 )
             password = str(payload.password or "")
-            if len(password) < 6:
-                raise HTTPException(status_code=400, detail="密码至少 6 位")
+            weak = _weak_password_error(password)
+            if weak:
+                raise HTTPException(status_code=400, detail=weak)
             salt = secrets.token_bytes(16)
             # PBKDF2(200k 轮)实测 66 ms/次: 必须在事件循环外算。放在 async def 里
             # 直接算会冻住整个循环 —— 实测 200 人注册潮让 /api/health 卡 20 秒,
@@ -1980,7 +2071,16 @@ class ScienceAPI:
             # 查重走名字集合(O(1)), 不再解析整张表 —— 那才是 O(n²) 的根源:
             # 每次注册都读 1159+ 条记录, 1000 次注册白烧数秒 CPU 与内存拷贝。
             if name in _user_names():
-                raise HTTPException(status_code=409, detail="用户名已存在")
+                # 不再回 409 "用户名已存在": 那是一个用户名枚举接口(渗透测试 M5)。
+                # 与成功同形, 但**不建号也不下发会话** —— 真实用户注册撞名时会看到
+                # "账号已创建", 随后登录失败, 由管理员界面处理同名账号。
+                _note_register(ip)
+                return {
+                    "mode": "multi",
+                    "user": {"name": name},
+                    "created": False,
+                    "message": "如果该用户名可用，账号已创建，请直接登录。",
+                }
             record = {
                 "salt": salt.hex(),
                 "hash": digest,
@@ -1990,18 +2090,18 @@ class ScienceAPI:
             # 微秒级, 不再有整表序列化。
             with _users_registry_guard():
                 if name in _user_names():
-                    raise HTTPException(status_code=409, detail="用户名已存在")
+                    _note_register(ip)
+                    return {
+                        "mode": "multi",
+                        "user": {"name": name},
+                        "created": False,
+                        "message": "如果该用户名可用，账号已创建，请直接登录。",
+                    }
                 append_user_record(name, record)
             _ensure_user_data(name)
-            response.set_cookie(
-                _session_cookie_name(),
-                _session_token(name),
-                max_age=_SESSION_TTL,
-                httponly=True,
-                samesite="lax",
-                path=_session_cookie_path(),
-            )
-            return {"mode": "multi", "user": {"name": name}}
+            _note_register(ip)
+            _refresh_session_cookie(response, name)
+            return {"mode": "multi", "user": {"name": name}, "created": True}
 
         @auth_router.post("/login")
         async def auth_login(
@@ -2012,26 +2112,36 @@ class ScienceAPI:
                 raise HTTPException(status_code=400, detail="当前为单用户模式")
             name = _clip(str(payload.username or "").strip(), 64)
             password = str(payload.password or "")
+            ip = _client_ip(request)
+            # 撞库防护(渗透测试 M3): 账号与来源地址双维度计数, 触发后锁 5 分钟。
+            # 锁定期间正确密码也拒绝 —— 否则"猜对了就进"等于没锁。
+            wait = _login_blocked(name, ip)
+            if wait > 0:
+                raise HTTPException(
+                    status_code=429,
+                    detail="尝试次数过多，请 %d 秒后再试" % (int(wait) + 1),
+                )
             users = _load_users()
             record = users.get(name)
             if not isinstance(record, dict):
                 record = {}
             stored = str(record.get("hash") or "")
-            # 同上: 校验也出循环, 否则每次登录同样冻 66 ms 全站
-            ok = await asyncio.to_thread(
-                _verify_password, password, str(record.get("salt") or ""), stored
-            )
+            if not stored:
+                # 用户不存在时也做一次等价的 PBKDF2: 否则响应快 60ms 就是
+                # "这个账号不存在"的侧信道(渗透测试 M5)
+                await asyncio.to_thread(_weak_hash_placeholder, password)
+                ok = False
+            else:
+                # 同上: 校验也出循环, 否则每次登录同样冻 66 ms 全站
+                ok = await asyncio.to_thread(
+                    _verify_password, password, str(record.get("salt") or ""), stored
+                )
             if not ok:
+                _note_failed_login(name, ip)
                 raise HTTPException(status_code=401, detail="用户名或密码不正确")
+            _clear_failed_logins(name, ip)
             _ensure_user_data(name)
-            response.set_cookie(
-                _session_cookie_name(),
-                _session_token(name),
-                max_age=_SESSION_TTL,
-                httponly=True,
-                samesite="lax",
-                path=_session_cookie_path(),
-            )
+            _refresh_session_cookie(response, name)
             return {"mode": "multi", "user": {"name": name}}
 
         @auth_router.post("/change-password")
@@ -2050,8 +2160,9 @@ class ScienceAPI:
             if not user:
                 raise HTTPException(status_code=401, detail="未登录")
             new_password = str(payload.newPassword or "")
-            if len(new_password) < 6:
-                raise HTTPException(status_code=400, detail="新密码至少 6 位")
+            weak = _weak_password_error(new_password)
+            if weak:
+                raise HTTPException(status_code=400, detail=weak)
             # 两次 PBKDF2 都在锁外、事件循环外算; 锁只覆盖 users.json 读改写。
             users = _load_users()
             record = users.get(user)
@@ -2082,16 +2193,11 @@ class ScienceAPI:
                 record["hash"] = new_hash
                 record["passwordUpdatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%S")
                 append_user_record(user, record)
-            # 会话令牌为无状态 HMAC, 改密只换发当前 cookie(顺带续期);
-            # 其他设备持有的旧令牌在其到期前仍然有效。
-            response.set_cookie(
-                _session_cookie_name(),
-                _session_token(user),
-                max_age=_SESSION_TTL,
-                httponly=True,
-                samesite="lax",
-                path=_session_cookie_path(),
-            )
+            # 改密 = 其他设备上的会话一并作废: 自增会话版本号, 旧令牌立刻失效,
+            # 再给当前浏览器换发一张新版本的 cookie
+            _bump_session_ver(user)
+            _clear_failed_logins(user, _client_ip(request))
+            _refresh_session_cookie(response, user)
             return {"ok": True, "user": {"name": user, "hasPassword": True}}
 
         @auth_router.post("/logout")
@@ -2100,6 +2206,11 @@ class ScienceAPI:
             _check_origin(request)
             # SSO 登录的会话: 顺带通知 SSO 登出(后台进行, 不拖慢本站登出)
             sso_token = str(request.cookies.get(_SSO_JWT_COOKIE) or "")
+            # 服务端失效(渗透测试 M4): 只删浏览器 cookie 的话, 拿到过这张 cookie 的
+            # 人还能继续用满 7 天。自增会话版本号, 该用户所有已签发令牌立即作废。
+            signed_out = _cookie_user(request)
+            if signed_out:
+                _bump_session_ver(signed_out)
             response.delete_cookie(_session_cookie_name(), path=_session_cookie_path())
             response.delete_cookie(_SSO_JWT_COOKIE)
             if sso_token:
@@ -2206,14 +2317,7 @@ class ScienceAPI:
                     append_user_record(name, wx_record)
                     users[name] = wx_record
             _ensure_user_data(name)
-            response.set_cookie(
-                _session_cookie_name(),
-                _session_token(name),
-                max_age=_SESSION_TTL,
-                httponly=True,
-                samesite="lax",
-                path=_session_cookie_path(),
-            )
+            _refresh_session_cookie(response, name)
             return {"mode": "multi", "user": {"name": name}}
 
         # ----------------------------------------------- 实验室统一认证(SSO)
@@ -2265,14 +2369,7 @@ class ScienceAPI:
             account = _sso_bind_account(info)
             name = account["name"]
             _ensure_user_data(name)
-            response.set_cookie(
-                _session_cookie_name(),
-                _session_token(name),
-                max_age=_SESSION_TTL,
-                httponly=True,
-                samesite="lax",
-                path=_session_cookie_path(),
-            )
+            _refresh_session_cookie(response, name)
             # SSO 的 JWT 只留给"退出登录"通知 SSO 用; HttpOnly, 与本站会话同寿命
             response.set_cookie(
                 _SSO_JWT_COOKIE,
@@ -2280,6 +2377,7 @@ class ScienceAPI:
                 max_age=_SESSION_TTL,
                 httponly=True,
                 samesite="lax",
+                secure=_session_cookie_secure(),
                 path=_session_cookie_path(),
             )
             return {
@@ -2308,7 +2406,8 @@ class ScienceAPI:
 
         @router.get("/system")
         async def system_stats():
-            return await asyncio.to_thread(_system_stats)
+            data = await asyncio.to_thread(_system_stats)
+            return _redact_system_stats(data)
 
         # ---------------------------------------------- 日志与反馈
 
@@ -2541,7 +2640,17 @@ class ScienceAPI:
 
         @router.get("/model-meta")
         async def model_meta(model: str = ""):
-            """LiteLLM catalog lookup for one model name (form auto-fill preview)."""
+            """LiteLLM catalog lookup for one model name (form auto-fill preview).
+
+            上下文窗口是所有人都要用的(用量圆环与成本估算都看它); 内部路由键与
+            采购单价只给管理员 —— 渗透测试据此看到了"按什么价买哪个渠道"(L4)。
+            """
+            from .science_admin_api import _is_admin
+
+            try:
+                privileged = bool(_is_admin(_current_user()))
+            except Exception:  # noqa: BLE001
+                privileged = False
 
             def _work():
                 entry = _litellm_lookup(model or "")
@@ -2555,15 +2664,21 @@ class ScienceAPI:
                 return {
                     "model": model or "",
                     "matched": bool(entry),
-                    "litellmKey": (entry or {}).get("_litellm_key") or None,
+                    "litellmKey": ((entry or {}).get("_litellm_key") or None)
+                    if privileged
+                    else None,
                     "contextWindow": int(ctx)
                     if isinstance(ctx, (int, float)) and ctx > 0
                     else None,
                     "maxOutputTokens": int(max_output)
                     if isinstance(max_output, (int, float)) and max_output > 0
                     else None,
-                    "priceInUsdPerM": round(pin * 1e6, 4) if pin > 0 else None,
-                    "priceOutUsdPerM": round(pout * 1e6, 4) if pout > 0 else None,
+                    "priceInUsdPerM": round(pin * 1e6, 4)
+                    if (pin > 0 and privileged)
+                    else None,
+                    "priceOutUsdPerM": round(pout * 1e6, 4)
+                    if (pout > 0 and privileged)
+                    else None,
                 }
 
             return await asyncio.to_thread(_work)
@@ -2883,7 +2998,15 @@ class ScienceAPI:
                 # 不是项目目录候选, 目录选择器不暴露其下的用户名与文件名
                 base = os.path.realpath(root)
             # 目录列举是阻塞 IO 且目录可能很大: 放线程池并限扫描/返回条数
-            dirs, error = await asyncio.to_thread(_fs_scan_dirs, base)
+            # 家目录本身要能看到隐藏目录(否则项目目录选择器里根本选不到 ~/.config
+            # 这类工作目录); 更深一层起不再列出隐藏项, 与文件树的可见性口径一致
+            show_hidden = not home_root and _multi_user() and bool(path)
+            if show_hidden:
+                base_home = os.path.realpath(os.path.expanduser("~"))
+                show_hidden = base == base_home
+            dirs, error = await asyncio.to_thread(
+                _fs_scan_dirs, base, _FS_DIRS_MAX, _FS_DIRS_SCAN_CAP, show_hidden
+            )
             parent = os.path.dirname(base.rstrip("/")) or "/"
             return {
                 "root": root,
@@ -2918,10 +3041,19 @@ class ScienceAPI:
                     raise HTTPException(
                         status_code=403, detail="只能在自己的个人目录下创建文件夹"
                     )
-            elif _multi_user() and _is_science_data_path(base):
-                raise HTTPException(
-                    status_code=403, detail="不能在服务数据目录内创建文件夹"
-                )
+            elif _multi_user():
+                if _is_science_data_path(base):
+                    raise HTTPException(
+                        status_code=403, detail="不能在服务数据目录内创建文件夹"
+                    )
+                # 多用户且未配个人目录: 与 /fs/dirs 同一口径 —— 浏览范围是服务账号的
+                # 家目录, 但落到家目录之外的路径(如 /tmp)一律拒绝, 否则这条写接口
+                # 就成了"任意位置建目录"(渗透测试 C6 的利用链一环)。
+                base_home = os.path.realpath(os.path.expanduser("~"))
+                if base != base_home and not base.startswith(base_home + os.sep):
+                    raise HTTPException(
+                        status_code=403, detail="只能在服务账号的家目录下创建文件夹"
+                    )
             if not os.path.isdir(base):
                 raise HTTPException(status_code=400, detail="目标目录不存在或不可访问")
             name = _clip(payload.name, 120).strip().strip("/")
@@ -2953,6 +3085,11 @@ class ScienceAPI:
         @router.post("/projects")
         async def save_project(payload: ProjectIn, request: Request):
             _check_origin(request)
+            # 项目目录: 配了 files.publicHome 的对外部署由 ProjectStore 强制成
+            # "<个人目录>/<项目名>"(客户端给什么都不用); 其余部署沿用"可选任意目录"。
+            # 渗透测试 C6 的链(任意项目目录 + 上传 + 未鉴权的 mods/install)里, 真正的
+            # 提权点是 mods/install 与注册, 两处都已收口 —— 普通用户往自己的目录写文件
+            # 本来就有 bash 可以做, 不是提权。
             project = self.project_store.upsert_project(payload)
             return {"project": project, "projects": self.project_store.list_projects()}
 
@@ -3639,6 +3776,24 @@ class ScienceAPI:
         async def wv_proxy(sid: str, request: Request, u: str = ""):
             """反向代理目标页: 剥框架头 + HTML 同源改写 + 共享 Cookie 罐。"""
             _check_origin(request)
+            # 展示台是"服务端替用户去取任意 URL": 地址必须过同一套出站白名单
+            # (内网/回环/元数据一律拒绝, 部署可加白名单)。不带这一步, 它就是
+            # 一个把内网响应原样带回来的 SSRF 面(渗透测试 H4 的同一条面)。
+            if u:
+                from .science_admin import _check_outbound_url as _egress_check
+
+                try:
+                    _egress_check(u, label="展示台目标地址")
+                except HTTPException as err:
+                    return Response(
+                        content=(
+                            "<!doctype html><meta charset='utf-8'><body"
+                            " style='font:14px/1.7 sans-serif;padding:32px;color:#b00'>"
+                            f"该地址不允许访问：{err.detail}</body>"
+                        ),
+                        media_type="text/html",
+                        status_code=403,
+                    )
             if not u:
                 return Response(content=_wv_expired_html(), media_type="text/html")
             from .science_admin import _agent_tools_module
@@ -5504,6 +5659,15 @@ class ScienceAPI:
                     chat_task.add_done_callback(chat_tasks.discard)
                 elif action == "pty.open":
                     project_id = str(data.get("projectId") or data.get("id") or "")[:64]
+                    # 部署开关 terminal=false 要在服务端生效: 以前它只让前端隐藏入口,
+                    # 直接发 pty.open 仍能拿到终端(与 /fs/exec 同一个开关, 同一处判定)。
+                    # 判定放在取项目之前: 关掉终端的部署里, 这条请求的回答应当是
+                    # "未开放终端", 而不是先抱怨项目目录 —— 后者会让调用方以为是配置问题。
+                    try:
+                        _require_feature("terminal", "当前部署未开放终端")
+                    except HTTPException as err:
+                        await fail(request_id, err.detail)
+                        return
                     # 与文件树/预览同一个入口取项目(scoped_project): 目录被夹在
                     # 当前用户的范围内, 历史数据里越界的 dir 不会成为终端的 cwd
                     project_entry = _pty_scoped(project_id)
@@ -5512,13 +5676,6 @@ class ScienceAPI:
                         await fail(
                             request_id, "项目未配置本地目录，先在项目设置里填写路径"
                         )
-                        return
-                    # 部署开关 terminal=false 要在服务端生效: 以前它只让前端隐藏入口,
-                    # 直接发 pty.open 仍能拿到终端(与 /fs/exec 同一个开关, 同一处判定)
-                    try:
-                        _require_feature("terminal", "当前部署未开放终端")
-                    except HTTPException as err:
-                        await fail(request_id, err.detail)
                         return
                     key = _pty_key_of(project_id, _pty_user())
                     _pty_detach_all()
@@ -8013,6 +8170,52 @@ def _gpu_stats() -> list:
         gpus = []
     _sys_state["gpu"], _sys_state["gpu_at"] = gpus, now
     return gpus
+
+
+def _redact_system_stats(data: Dict[str, Any]) -> Dict[str, Any]:
+    """非管理员只拿到状态栏需要的那部分主机信息(渗透测试 H5)。
+
+    管理员(单用户部署里人人都是)看全量: 型号、核数、磁盘路径、几张卡 —— 那是
+    运维排障要看的东西。普通用户只拿到利用率与占用比例, 足够画状态栏圆环, 但不再
+    是一份"服务器配置清单 + 数据盘落在哪"。改的是副本, 全局缓存不受影响。
+    """
+    from .science_admin_api import _is_admin
+
+    try:
+        if _is_admin(_current_user()):
+            return data
+    except Exception:  # noqa: BLE001 —— 判不出身份时按普通用户处理
+        pass
+    out = dict(data)
+    cpu = dict(out.get("cpu") or {})
+    cpu.pop("model", None)
+    out["cpu"] = cpu
+    mem = dict(out.get("memory") or {})
+    out["memory"] = {
+        "used_gb": mem.get("used_gb"),
+        "total_gb": mem.get("total_gb"),
+        "percent": mem.get("percent"),
+    }
+    disk = dict(out.get("disk") or {})
+    disk.pop("path", None)
+    out["disk"] = disk
+    disks = []
+    for item in out.get("disks") or []:
+        if isinstance(item, dict):
+            item = {k: v for k, v in item.items() if k != "path"}
+        disks.append(item)
+    out["disks"] = disks
+    # GPU: 只给利用率与显存占用, 型号(几张 A100)不外露
+    out["gpus"] = [
+        {
+            "usage": (g or {}).get("usage"),
+            "mem_used_gb": (g or {}).get("mem_used_gb"),
+            "mem_total_gb": (g or {}).get("mem_total_gb"),
+        }
+        for g in (out.get("gpus") or [])
+        if isinstance(g, dict)
+    ]
+    return out
 
 
 def _system_stats() -> Dict[str, Any]:

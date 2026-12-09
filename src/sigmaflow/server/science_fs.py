@@ -785,7 +785,10 @@ def _require_feature(name: str, detail: str) -> None:
 
 
 def _fs_scan_dirs(
-    base: str, max_dirs: int = _FS_DIRS_MAX, scan_cap: int = _FS_DIRS_SCAN_CAP
+    base: str,
+    max_dirs: int = _FS_DIRS_MAX,
+    scan_cap: int = _FS_DIRS_SCAN_CAP,
+    include_hidden: bool = False,
 ):
     """列举目录下的子文件夹(有扫描上限与返回上限, 供 /fs/dirs 与 /fs/mkdir 放线程池调用)。"""
     dirs, error = [], ""
@@ -796,7 +799,7 @@ def _fs_scan_dirs(
                 scanned += 1
                 if scanned > scan_cap:
                     break
-                if entry.name.startswith("."):
+                if entry.name.startswith(".") and not include_hidden:
                     continue
                 try:
                     if entry.is_dir():
@@ -1221,7 +1224,34 @@ def _fs_resolve_abs(rel: str, user: str = "") -> str:
             or (legacy and target.startswith(legacy + os.sep))
         ):
             raise HTTPException(status_code=403, detail="受保护的系统路径")
+    if _is_home_secret(target):
+        # 家目录里的点文件/点目录(.bash_history、.tailscale、.config/... 里的凭据):
+        # 黑名单只列了 .ssh/.aws 等几个, 但渗透测试正是从 .bash_history 里拿到了
+        # 明文 Tailscale 认证密钥。规则改为按形态判: 家目录下的隐藏项一律不走预览。
+        raise HTTPException(status_code=403, detail="受保护的系统路径")
     return target
+
+
+def _is_home_secret(target: str) -> bool:
+    """True 当路径落在某个家目录的隐藏项/隐藏子目录里(含 .bash_history 这类凭据点).
+
+    ``/home/<user>/`` 之后只要有任意一段以点开头就算: 既覆盖 ``~/.bash_history``
+    这类文件, 也覆盖 ``~/.config/...`` 这类藏着令牌的目录。测试环境的家目录常在
+    ``/tmp/pytest-*/.../home/<user>/``, 所以按路径里出现的 ``home``/``Users`` 段判,
+    而不是假定它就在根下。
+    """
+    parts = [p for p in str(target or "").split(os.sep) if p not in ("", ".")]
+    for i, part in enumerate(parts):
+        if part in ("home", "Users"):
+            rest = parts[i + 1 :]
+            if not rest:
+                return False
+            # rest[0] 通常是用户名; 家目录本身也可能直接跟着点文件
+            # (测试环境常见 .../home/.bash_history 这种形态)
+            at_home = rest if rest[0].startswith(".") else rest[1:]
+            return bool(at_home) and at_home[0].startswith(".")
+    # /root/... 整个目录都是服务账号的凭据区
+    return bool(parts) and parts[0] == "root"
 
 
 _FS_UPLOAD_B64_MAX = ((_FS_UPLOAD_MAX + 2) // 3) * 4 + 1024
