@@ -349,15 +349,31 @@ def arxiv_search(query: str, max_results: int = 5) -> "str | list[dict[str, Any]
     return results[::-1]  # oldest first
 
 
+# arXiv 编号形态: 新式 2101.00001 / 2101.00001v2, 老式 hep-th/9901001v1,
+# 以及少数带点的分类名(如 math.GT/0309136)。只允许这些字符, 其余一律拒绝 ——
+# 这个参数来自模型(间接来自用户), 拼进 shell 命令前必须白名单。
+_ARXIV_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-]*(?:/[A-Za-z0-9.\-]+)?(?:v\d+)?$")
+
+
 def read_arxiv(paper_id: str) -> str:
+    """抓 arXiv 论文正文(arxiv2md)。
+
+    paper_id 拼进的是**shell 命令**, 而这条路径此前既没过危险命令过滤、也没走沙箱
+    (对比 run_bash / 后台任务都会包沙箱), 一个 ``;`` 就能以服务进程身份执行任意
+    命令(渗透测试 H1 的同类变体)。三重防护: 形态白名单 → 走沙箱 → 参数用 -- 隔断。
+    """
     if not paper_id:
         return "Error: paper_id is required"
-    command = f"arxiv2md {paper_id} --remove-refs --remove-toc -o -"
+    pid = str(paper_id).strip()
+    if not _ARXIV_ID_RE.match(pid) or len(pid) > 64:
+        return "Error: invalid arXiv id"
+    command = f"arxiv2md -- {pid} --remove-refs --remove-toc -o -"
     try:
+        workdir = str(get_session_workdir())
         r = subprocess.run(
-            _shell_argv(command),
-            shell=not _BASH,
-            cwd=get_session_workdir(),
+            _sandbox_argv(command, workdir),
+            shell=False if _sandboxed() else not _BASH,
+            cwd=workdir,
             capture_output=True,
             text=True,
             timeout=120,
@@ -1550,10 +1566,14 @@ class BackgroundManager:
         status, output = "completed", ""
         proc = None
         try:
+            # 前台 run_bash 走沙箱, 后台任务此前直接用原生 shell —— 同一个会话换个
+            # 入口就绕过了 H1 的隔离(服务身份执行、可见数据根与内网)。三处 exec
+            # 入口必须一致。
+            _wd = str(workdir or WORKDIR)
             proc = subprocess.Popen(
-                _shell_argv(command),
-                shell=not _BASH,
-                cwd=workdir or WORKDIR,
+                _sandbox_argv(command, _wd),
+                shell=False if _sandboxed() else not _BASH,
+                cwd=_wd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,

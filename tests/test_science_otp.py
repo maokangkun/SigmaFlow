@@ -13,7 +13,9 @@ from sigmaflow.server import science_otp as otp
 
 
 @pytest.fixture(autouse=True)
-def _clean():
+def _clean(monkeypatch, tmp_path):
+    # 限流计数落在数据根下的共享文件里 —— 指到 tmp, 别污染真实部署的数据根
+    monkeypatch.setenv("SIGMAFLOW_SCIENCE_DIR", str(tmp_path / "science"))
     otp.reset_state()
     yield
     otp.reset_state()
@@ -77,42 +79,74 @@ def test_same_phone_cooldown():
     assert allowed is False and "秒后再试" in reason
 
 
-def test_phone_daily_cap(monkeypatch):
-    ip = "10.0.0.2"
+def test_phone_daily_cap():
+    """单号每日上限: 冷却过后仍受每日配额约束。"""
     phone = "13800138001"
-    # 绕过冷却(直接改上次发送时间), 只验每日上限
     for i in range(otp.OTP_PHONE_DAILY):
-        otp.note_sent(phone, ip)
-        otp._LAST_SEND[phone] = 0
-    allowed, reason = otp.check_quota(phone, ip)
+        otp.note_sent(phone, "10.9.0.%d" % (i + 1))
+    from sigmaflow.server import science_ratelimit as rl
+
+    rl.clear("otp_phone_cooldown", phone)  # 只放过冷却, 让每日配额来拦
+    allowed, reason = otp.check_quota(phone, "10.9.0.99")
     assert allowed is False and "该手机号今日" in reason
 
 
 def test_ip_daily_cap():
     ip = "10.0.0.3"
     for i in range(otp.OTP_IP_DAILY):
-        phone = "13800138%03d" % i
-        otp.note_sent(phone, ip)
-        otp._LAST_SEND[phone] = 0
+        otp.note_sent("13800138%03d" % i, ip)
     allowed, reason = otp.check_quota("13900139000", ip)
     assert allowed is False and "该网络今日" in reason
 
 
 def test_site_daily_cap():
-    # 每条用不同号码与不同来源, 否则会先撞上单号/单 IP 闸门(那样测的就不是全站闸门)
+    """全站每日上限 —— 决定账单上限的那道兜底闸门。"""
     for i in range(otp.OTP_SITE_DAILY):
-        phone = "1370013%04d" % i
-        otp.note_sent(phone, "10.9.%d.%d" % (i // 250, i % 250 + 1))
-        otp._LAST_SEND[phone] = 0
+        otp.note_sent("1370013%04d" % i, "10.8.%d.%d" % (i // 250, i % 250 + 1))
     allowed, reason = otp.check_quota("13600136000", "10.99.99.99")
     assert allowed is False and "今日短信额度已用完" in reason
+
+
+def test_limits_are_cross_process(tmp_path, monkeypatch):
+    """限流必须跨进程: 线上是 16 worker, 进程内字典会把阈值放大 16 倍。
+
+    另起一个解释器(独立进程)记一次发码, 主进程必须立刻被冷却拦下 —— 证明计数
+    落在数据根下的共享文件里, 而不是各自内存。
+    """
+    import os
+    import subprocess
+    import sys
+
+    root = str(tmp_path / "science")
+    monkeypatch.setenv("SIGMAFLOW_SCIENCE_DIR", root)
+    monkeypatch.setenv("SIGMAFLOW_OTP_ENDPOINT", "http://127.0.0.1:1")
+    monkeypatch.setenv("SIGMAFLOW_OTP_KEY", "k")
+    monkeypatch.setenv("SIGMAFLOW_OTP_CONFIG", str(tmp_path / "none.json"))
+
+    code = (
+        "from sigmaflow.server import science_otp as o;"
+        "o.note_sent('13800138000','10.0.0.1');"
+        "print('done')"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.path.abspath("src")
+    out = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=180,
+    )
+    assert out.returncode == 0, out.stderr[-800:]
+    allowed, reason = otp.check_quota("13800138000", "10.0.0.2")
+    assert allowed is False and "秒后再试" in reason
+    assert os.path.exists(os.path.join(root, "ratelimit.json"))
 
 
 def test_stats_hide_phone_numbers():
     otp.note_sent("13800138000", "10.0.0.5")
     stats = otp.otp_stats()
     assert stats["site_sent"] == 1
-    assert stats["distinct_phones"] == 1
     assert "13800138000" not in json.dumps(stats)
 
 

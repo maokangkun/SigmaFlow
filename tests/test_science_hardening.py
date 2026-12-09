@@ -724,3 +724,37 @@ def test_system_endpoint_hidden_when_hardware_bar_disabled(tmp_path, monkeypatch
     assert r.status_code == 200
     body = r.json()
     assert "cpu" in body and "gpus" in body
+
+
+# ------------------------------------------------ 同类漏洞复核(按维度补充)
+
+
+def test_read_arxiv_rejects_shell_injection():
+    """read_arxiv 的 paper_id 会拼进 shell 命令 —— 必须白名单 + 走沙箱。
+
+    这条路径此前既没过危险命令过滤, 也没走沙箱(前台 run_bash 与后台任务都走),
+    一个 `;` 就能以服务进程身份执行任意命令(渗透测试 H1 的同类变体)。
+    """
+    from sigmaflow.agent import tools
+
+    for bad in (
+        "2101.00001; touch /tmp/pwned",
+        "2101.00001 && whoami",
+        "$(id)",
+        "`id`",
+        "2101.00001 | cat /etc/passwd",
+        "2101.00001\nwhoami",
+    ):
+        assert tools.read_arxiv(bad).startswith("Error: invalid arXiv id"), bad
+
+
+def test_mod_download_uses_egress_guard():
+    """mod 安装的 zip 下载必须经统一出站守卫(H4 同类, 否则能打内网/云元数据)."""
+    import inspect
+
+    from sigmaflow.server import mods
+
+    src = inspect.getsource(mods)
+    marker = "requests.get(src, timeout=60, stream=True)"
+    assert marker not in src, "mod 下载又绕过了出站守卫"
+    assert "_guarded_session" in src

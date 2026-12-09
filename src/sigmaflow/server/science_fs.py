@@ -1388,6 +1388,10 @@ def _fs_upload_payload(project, name: str, data_base64: str, user: str = "") -> 
     ever associated).
     """
     _require_feature("fileUpload", "当前部署未开放文件上传")
+    # 读入口(tree/file)早已拒绝"项目目录指向服务数据根", 但**写入口原先漏了** ——
+    # 于是同一条越权链换个方向即可: 建一个 dir 指向数据根的项目, 再往里面上传
+    # 文件覆盖 users.json / session_secret。守卫必须读写一致。
+    _reject_blocked_dir(project)
     staging = project is None
     base = (
         _fs_upload_staging_dir(user)
@@ -1800,6 +1804,8 @@ def _fs_op_payload(project, action: str, src: str, dst: str, name: str) -> dict:
     """
     if action not in _FS_OP_ACTIONS:
         raise HTTPException(status_code=400, detail=f"未知操作: {action}")
+    # 同 _fs_upload_payload: 写入口也要拒绝落在服务数据根里的项目目录
+    _reject_blocked_dir(project)
     base = str((project or {}).get("dir") or "").strip()
     if not base or not os.path.isdir(base):
         raise HTTPException(

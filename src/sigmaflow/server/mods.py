@@ -959,9 +959,11 @@ def _resolve_source(source: str, staged: List[Path]) -> tuple:
         staged.append(tmp)
         zpath = tmp / "src.zip"
         if src.startswith(("http://", "https://")):
-            import requests
+            # 走统一出站守卫(H4 同类): 安装虽然要管理员, 但"管理员点了安装"不等于
+            # "允许服务端去连任意地址" —— 未加守卫时这里能打内网端口/云元数据。
+            from .science_admin import _guarded_session
 
-            with requests.get(src, timeout=60, stream=True) as resp:
+            with _guarded_session().get(src, timeout=60, stream=True) as resp:
                 resp.raise_for_status()
                 if not str(resp.url or "").startswith(("http://", "https://")):
                     raise RuntimeError("zip 下载被重定向到非 http(s) 协议")

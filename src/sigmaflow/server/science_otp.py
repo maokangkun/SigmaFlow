@@ -24,7 +24,6 @@ science_auth), 由 science.py 的 /auth/otp/* 路由在拿到手机号后签发�
 
 import json
 import os
-import threading
 import time
 import urllib.error
 import urllib.parse
@@ -41,29 +40,12 @@ OTP_PHONE_DAILY = 10
 OTP_IP_DAILY = 20
 OTP_SITE_DAILY = 300
 
-_STATE_LOCK = threading.Lock()
-# {手机号: 上次发送时间}
-_LAST_SEND: Dict[str, float] = {}
-# {日期: {手机号|ip: 次数}}, 跨日自动清空(只留当天)
-_COUNTS: Dict[str, Dict[str, int]] = {}
-# 全站每日总量(单独一把, 便于独立告警)
-_SITE: Dict[str, int] = {}
+# 计数全部落在 science_ratelimit 的跨进程表里: 发码与验码都发生在建立会话之前,
+# 请求会被摊到所有 worker, 进程内字典会让阈值乘上 worker 数。
 
 
 def _today() -> str:
     return time.strftime("%Y-%m-%d")
-
-
-def _bump_counts(field: str, key: str) -> int:
-    """当日计数 +1, 返回加完后的值。跨日自动重置, 表不超过两天。"""
-    day = _today()
-    bucket = _COUNTS.get(day)
-    if bucket is None:
-        _COUNTS.clear()
-        bucket = _COUNTS.setdefault(day, {})
-    k = field + ":" + str(key)[:80]
-    bucket[k] = int(bucket.get(k, 0)) + 1
-    return bucket[k]
 
 
 def otp_settings() -> dict:
@@ -142,56 +124,49 @@ def normalize_phone(raw: Any) -> str:
 
 
 def check_quota(phone: str, ip: str) -> Tuple[bool, str]:
-    """发送前检查四道闸门; 返回 (允许, 拒绝原因给用户看的文案)。"""
-    now = time.time()
-    day = _today()
-    with _STATE_LOCK:
-        last = _LAST_SEND.get(phone, 0)
-        if now - last < OTP_PHONE_COOLDOWN:
-            wait = int(OTP_PHONE_COOLDOWN - (now - last)) + 1
-            return False, "操作过于频繁，请 %d 秒后再试" % wait
-        bucket = _COUNTS.get(day) or {}
-        if int(bucket.get("phone:" + phone, 0)) >= OTP_PHONE_DAILY:
-            return False, "该手机号今日验证码次数已达上限，请明天再试"
-        if int(bucket.get("ip:" + str(ip)[:80], 0)) >= OTP_IP_DAILY:
-            return False, "该网络今日验证码次数已达上限，请明天再试"
-        if int(_SITE.get(day, 0)) >= OTP_SITE_DAILY:
-            return False, "本服务今日短信额度已用完，请明天再试"
+    """发送前检查四道闸门; 返回 (允许, 拒绝原因给用户看的文案)。
+
+    计数落在跨进程共享的表里(science_ratelimit): 发码发生在建立会话之前, 请求会
+    被摊到全部 worker, 进程内字典会让"全站 300 条"这道兜底账单闸门变成 300×N。
+    """
+    from .science_ratelimit import used, window_left
+
+    # 1) 同号冷却(60s 窗口内只允许一次)
+    if used("otp_phone_cooldown", phone, OTP_PHONE_COOLDOWN) >= 1:
+        wait = int(window_left("otp_phone_cooldown", phone, OTP_PHONE_COOLDOWN)) + 1
+        return False, "操作过于频繁，请 %d 秒后再试" % max(1, wait)
+    # 2) 单号每日 / 3) 单 IP 每日 / 4) 全站每日(账单兜底)
+    if used("otp_phone_day", phone, 86400.0) >= OTP_PHONE_DAILY:
+        return False, "该手机号今日验证码次数已达上限，请明天再试"
+    if used("otp_ip_day", str(ip)[:80], 86400.0) >= OTP_IP_DAILY:
+        return False, "该网络今日验证码次数已达上限，请明天再试"
+    if used("otp_site_day", "site", 86400.0) >= OTP_SITE_DAILY:
+        return False, "本服务今日短信额度已用完，请明天再试"
     return True, ""
 
 
 def note_sent(phone: str, ip: str) -> None:
-    """发送成功后记账(冷却 + 三个计数器)。"""
-    now = time.time()
-    with _STATE_LOCK:
-        _LAST_SEND[phone] = now
-        _bump_counts("phone", phone)
-        _bump_counts("ip", str(ip)[:80])
-        day = _today()
-        _SITE[day] = int(_SITE.get(day, 0)) + 1
-        # 冷却表别无限长: 顺手清理超过一小时的条目
-        if len(_LAST_SEND) > 20000:
-            for k, v in list(_LAST_SEND.items()):
-                if now - v > 3600:
-                    _LAST_SEND.pop(k, None)
+    """发送成功后记账(冷却 + 三个配额)。"""
+    from .science_ratelimit import consume
+
+    consume("otp_phone_cooldown", phone, 1, OTP_PHONE_COOLDOWN)
+    consume("otp_phone_day", phone, OTP_PHONE_DAILY, 86400.0)
+    consume("otp_ip_day", str(ip)[:80], OTP_IP_DAILY, 86400.0)
+    consume("otp_site_day", "site", OTP_SITE_DAILY, 86400.0)
 
 
 def otp_stats() -> dict:
     """当前计数(运维观察用; 不含任何手机号明文)。"""
-    day = _today()
-    with _STATE_LOCK:
-        bucket = dict(_COUNTS.get(day) or {})
-        phones = sum(1 for k in bucket if k.startswith("phone:"))
-        ips = sum(1 for k in bucket if k.startswith("ip:"))
-        return {
-            "day": day,
-            "site_sent": int(_SITE.get(day, 0)),
-            "site_limit": OTP_SITE_DAILY,
-            "distinct_phones": phones,
-            "distinct_ips": ips,
-            "phone_daily_limit": OTP_PHONE_DAILY,
-            "ip_daily_limit": OTP_IP_DAILY,
-        }
+    from .science_ratelimit import used
+
+    return {
+        "day": _today(),
+        "site_sent": used("otp_site_day", "site", 86400.0),
+        "site_limit": OTP_SITE_DAILY,
+        "phone_daily_limit": OTP_PHONE_DAILY,
+        "ip_daily_limit": OTP_IP_DAILY,
+        "cooldown_seconds": int(OTP_PHONE_COOLDOWN),
+    }
 
 
 class _OtpError(Exception):
@@ -320,24 +295,19 @@ def verify_otp(phone: str, verification_id: str, code: str) -> dict:
 
 
 VERIFY_MAX_ATTEMPTS = 5
-_VERIFY_ATTEMPTS: Dict[str, int] = {}
 
 
 def check_verify_attempt(verification_id: str) -> bool:
     """同一 verification_id 允许的错误次数(防 6 位码被穷举)。
 
     上游对错误码回 400, 但是否限制次数不可观测; 平台侧实测不拦重复下发, 所以
-    这里自己兜一道: 超过 5 次直接作废, 要求重新获取验证码。
+    这里自己兜一道: 超过 5 次直接作废, 要求重新获取验证码。计数同样跨进程 ——
+    否则 5 次 × worker 数, 6 位码的可试空间被放大。
     """
-    key = str(verification_id or "")[:120]
-    with _STATE_LOCK:
-        used = int(_VERIFY_ATTEMPTS.get(key, 0))
-        if used >= VERIFY_MAX_ATTEMPTS:
-            return False
-        _VERIFY_ATTEMPTS[key] = used + 1
-        if len(_VERIFY_ATTEMPTS) > 50000:
-            _VERIFY_ATTEMPTS.clear()
-        return True
+    from .science_ratelimit import consume
+
+    ok, _ = consume("otp_verify_attempt", verification_id, VERIFY_MAX_ATTEMPTS, 1800.0)
+    return ok
 
 
 def phone_account_name(phone: str) -> str:
@@ -388,8 +358,10 @@ def record_owned_by_phone(record: Any) -> bool:
 
 
 def reset_state() -> None:
-    """测试用: 清空限流状态。"""
-    with _STATE_LOCK:
-        _LAST_SEND.clear()
-        _COUNTS.clear()
-        _SITE.clear()
+    """测试用: 清空限流状态(共享表)。"""
+    try:
+        from .science_ratelimit import clear_all
+
+        clear_all()
+    except Exception:  # noqa: BLE001 —— 测试辅助, 失败不影响
+        pass

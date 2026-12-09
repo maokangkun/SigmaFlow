@@ -634,47 +634,32 @@ def _login_key(kind: str, key: str) -> tuple:
 
 
 def _login_blocked(user: str, ip: str) -> float:
-    """还要等几秒才能再试(0 = 未锁定)。"""
-    now = time.time()
-    with _login_lock:
-        for kind, key in (
-            ("u", user),
-            ("i", ip),
-        ):
-            item = _login_fails.get(_login_key(kind, key))
-            if item and item.get("until", 0) > now:
-                return item["until"] - now
-    return 0.0
+    """还要等几秒才能再试(0 = 未锁定)。
+
+    计数落在**跨进程共享**的 ratelimit 表里, 不是进程内字典: 线上是 16 worker 的
+    分片部署, 而登录发生在建立会话之前 —— 请求被摊到 16 个 worker, 进程内计数会
+    让 M3 的"5 次锁定"实际变成 80 次(见 science_ratelimit 模块头注释)。
+    """
+    from .science_ratelimit import blocked
+
+    wait = blocked("login_user", user)
+    if wait <= 0:
+        wait = blocked("login_ip", ip)
+    return max(0.0, wait)
 
 
 def _note_failed_login(user: str, ip: str) -> None:
-    now = time.time()
-    with _login_lock:
-        for kind, key, limit in (
-            ("u", user, _LOGIN_MAX_USER),
-            ("i", ip, _LOGIN_MAX_IP),
-        ):
-            k = _login_key(kind, key)
-            item = _login_fails.get(k)
-            if not item or now - item.get("at", 0) > _LOGIN_WINDOW:
-                item = {"n": 0, "at": now, "until": 0.0}
-            item["n"] = int(item.get("n", 0)) + 1
-            if item["n"] >= limit:
-                item["until"] = now + _LOGIN_LOCK
-                item["n"] = 0
-                item["at"] = now
-            _login_fails[k] = item
-        # 表过大时清掉早就过期的条目
-        if len(_login_fails) > 20000:
-            for k, v in list(_login_fails.items()):
-                if now - v.get("at", 0) > _LOGIN_WINDOW and not v.get("until"):
-                    _login_fails.pop(k, None)
+    from .science_ratelimit import note_failure
+
+    note_failure("login_user", user, _LOGIN_MAX_USER, _LOGIN_WINDOW, _LOGIN_LOCK)
+    note_failure("login_ip", ip, _LOGIN_MAX_IP, _LOGIN_WINDOW, _LOGIN_LOCK)
 
 
 def _clear_failed_logins(user: str, ip: str) -> None:
-    with _login_lock:
-        _login_fails.pop(_login_key("u", user), None)
-        _login_fails.pop(_login_key("i", ip), None)
+    from .science_ratelimit import clear
+
+    clear("login_user", user)
+    clear("login_ip", ip)
 
 
 # ------------------------------------------------- 注册频率限制(C3)
@@ -687,28 +672,16 @@ _register_lock = threading.Lock()
 
 
 def _register_rate_limited(ip: str) -> bool:
-    now = time.time()
-    key = str(ip or "")[:80]
-    with _register_lock:
-        item = _register_hits.get(key)
-        if not item or now - item.get("at", 0) > 3600:
-            return False
-        return int(item.get("n", 0)) >= _REGISTER_MAX_PER_HOUR
+    """来源地址一小时内能注册几次 —— 同样要跨进程, 否则 10 次/时 × 16 worker。"""
+    from .science_ratelimit import used
+
+    return used("register_ip", ip, 3600.0) >= _REGISTER_MAX_PER_HOUR
 
 
 def _note_register(ip: str) -> None:
-    now = time.time()
-    key = str(ip or "")[:80]
-    with _register_lock:
-        item = _register_hits.get(key)
-        if not item or now - item.get("at", 0) > 3600:
-            item = {"n": 0, "at": now}
-        item["n"] = int(item.get("n", 0)) + 1
-        _register_hits[key] = item
-        if len(_register_hits) > 20000:
-            for k, v in list(_register_hits.items()):
-                if now - v.get("at", 0) > 3600:
-                    _register_hits.pop(k, None)
+    from .science_ratelimit import consume
+
+    consume("register_ip", ip, _REGISTER_MAX_PER_HOUR + 1, 3600.0)
 
 
 # ------------------------------------------------- 密码强度(L2)
