@@ -2133,7 +2133,6 @@ class ScienceAPI:
             created = False
             with _users_registry_guard():
                 if name not in _user_names():
-                    salt = secrets.token_bytes(16)
                     # 手机号账号不设密码(salt/hash 留空): 它的登录凭据是短信验证码。
                     # 后台给这类账号设密码即可切换成"验证码 + 密码"双通道。
                     append_user_record(
