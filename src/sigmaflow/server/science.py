@@ -3008,8 +3008,23 @@ class ScienceAPI:
             if show_hidden:
                 base_home = os.path.realpath(os.path.expanduser("~"))
                 show_hidden = base == base_home
+            # 多用户部署: 只列当前账号真进得去的目录。否则 /home 一列就是整台机器
+            # 的用户名清单(渗透测试 C5)。拿不到 uid 时退回不过滤(单用户模式没有边界)。
+            browse_uid = None
+            if _multi_user():
+                try:
+                    import pwd
+
+                    browse_uid = pwd.getpwnam(_os_user()).pw_uid
+                except Exception:  # noqa: BLE001
+                    browse_uid = None
             dirs, error = await asyncio.to_thread(
-                _fs_scan_dirs, base, _FS_DIRS_MAX, _FS_DIRS_SCAN_CAP, show_hidden
+                _fs_scan_dirs,
+                base,
+                _FS_DIRS_MAX,
+                _FS_DIRS_SCAN_CAP,
+                show_hidden,
+                browse_uid,
             )
             parent = os.path.dirname(base.rstrip("/")) or "/"
             return {

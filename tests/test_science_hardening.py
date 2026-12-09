@@ -473,3 +473,80 @@ def test_provider_test_error_does_not_echo_remote_banner():
         _provider_error_text(Exception("[Errno 111] Connection refused"))
         == "连接被拒绝"
     )
+
+
+# ------------------------------------------------------------------ C5 目录枚举
+
+
+def test_dir_listing_hides_dirs_the_account_cannot_enter(monkeypatch, tmp_path):
+    """多用户部署: /home 只应列出当前账号能进入的目录, 不能成账号清单(渗透测试 C5)。"""
+    import os as _os
+    import pwd as _pwd
+
+    _isolate(monkeypatch, tmp_path)
+    from sigmaflow.server import science_fs as fs_mod
+
+    me = _pwd.getpwuid(_os.getuid())
+    root = tmp_path / "home"
+    mine = root / me.pw_name
+    other = root / "someone-else"
+    other.mkdir()
+    mine.mkdir()
+    # 别人的家目录 750 且组也不同: 当前账号进不去
+    _os.chmod(other, 0o750)
+    _os.chmod(mine, 0o755)
+
+    dirs, err = fs_mod._fs_scan_dirs(
+        str(root), include_hidden=False, readable_by=_os.getuid()
+    )
+    names = {d["name"] for d in dirs}
+    assert me.pw_name in names
+    if _os.stat(other).st_gid not in fs_mod._groups_of(_os.getuid()):
+        assert "someone-else" not in names, names
+    assert err == ""
+
+    # 不给 uid 时保持老行为(单用户模式没有租户边界)
+    dirs_all, _ = fs_mod._fs_scan_dirs(str(root), include_hidden=False)
+    assert "someone-else" in {d["name"] for d in dirs_all}
+
+
+# ------------------------------------------------- C4' 项目目录指向数据根
+
+
+def test_project_pointing_at_data_root_cannot_read_secrets(monkeypatch, tmp_path):
+    """项目目录可以由用户指定, 但不能指向服务数据根 —— 否则"项目内相对路径"
+    就能读到 session_secret 与 users.json(比绝对路径那条路更隐蔽)。"""
+    _isolate(monkeypatch, tmp_path)
+    from sigmaflow.server import science_fs as fs_mod
+
+    data_root = str(tmp_path / "science")
+    (tmp_path / "science" / "session_secret").write_text("topsecret\n")
+    project = {"id": "pr-1", "name": "p", "dir": data_root}
+
+    scoped = fs_mod.scoped_project(project, "alice")
+    assert scoped.get("dirBlocked") is True
+    assert scoped.get("dir") == ""
+
+    for fn in (
+        lambda: fs_mod._fs_tree_payload(scoped, ""),
+        lambda: fs_mod._fs_file_payload(scoped, "session_secret"),
+    ):
+        with pytest.raises(HTTPException) as err:
+            fn()
+        assert err.value.status_code == 403
+
+    # 同一道判据也挡绝对路径(两条路统一)
+    with pytest.raises(HTTPException) as err:
+        fs_mod._fs_resolve_abs(str(tmp_path / "science" / "session_secret"), "alice")
+    assert err.value.status_code == 403
+
+    # 正常项目不受影响
+    good = tmp_path / "proj"
+    good.mkdir()
+    (good / "notes.md").write_text("hi\n")
+    ok_proj = fs_mod.scoped_project(
+        {"id": "pr-2", "name": "q", "dir": str(good)}, "alice"
+    )
+    assert not ok_proj.get("dirBlocked")
+    body = fs_mod._fs_file_payload(ok_proj, "notes.md")
+    assert "hi" in body.get("content", "")

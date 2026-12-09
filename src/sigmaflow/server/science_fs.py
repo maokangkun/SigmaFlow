@@ -807,9 +807,17 @@ def _fs_scan_dirs(
     max_dirs: int = _FS_DIRS_MAX,
     scan_cap: int = _FS_DIRS_SCAN_CAP,
     include_hidden: bool = False,
+    readable_by=None,
 ):
-    """列举目录下的子文件夹(有扫描上限与返回上限, 供 /fs/dirs 与 /fs/mkdir 放线程池调用)。"""
+    """列举目录下的子文件夹(有扫描上限与返回上限, 供 /fs/dirs 与 /fs/mkdir 放线程池调用)。
+
+    ``readable_by`` 给一个 uid 时, 只返回该账号**进得去**的目录(按目标的
+    user/group/other 权限位判断, 不切换身份)。多用户部署里目录选择器只该列出
+    用户真能用的目录 —— 否则 /home 一列就是整台机器所有人名的清单
+    (渗透测试 C5: 实测能枚举出 26 个系统账号)。
+    """
     dirs, error = [], ""
+    gids = _groups_of(readable_by) if readable_by is not None else None
     try:
         with os.scandir(base) as it:
             scanned = 0
@@ -820,14 +828,62 @@ def _fs_scan_dirs(
                 if entry.name.startswith(".") and not include_hidden:
                     continue
                 try:
-                    if entry.is_dir():
-                        dirs.append({"name": entry.name, "path": entry.path})
+                    if not entry.is_dir():
+                        continue
+                    if gids is not None and not _dir_searchable(
+                        entry.stat(), readable_by, gids
+                    ):
+                        continue
+                    dirs.append({"name": entry.name, "path": entry.path})
                 except OSError:
                     continue
     except OSError:
         error = "目录不存在或不可访问"
     dirs.sort(key=lambda d: d["name"].lower())
     return dirs[:max_dirs], error
+
+
+# uid -> 该账号的全部组(主组 + 附加组)。按 uid 缓存: 组变动要重启才生效,
+# 而这条查询在每次目录列举里都会用到。
+_groups_cache: dict = {}
+
+
+def _groups_of(uid) -> set:
+    """某账号的全部 gid(主组 + 附加组); 查不到时按"只有主组"处理。"""
+    try:
+        key = int(uid)
+    except (TypeError, ValueError):
+        return set()
+    cached = _groups_cache.get(key)
+    if cached is not None:
+        return cached
+    gids = set()
+    try:
+        import pwd
+
+        pw = pwd.getpwuid(key)
+        gids.add(int(pw.pw_gid))
+        import grp
+
+        gids.update(
+            int(g.gr_gid)
+            for g in grp.getgrall()
+            if pw.pw_name in g.gr_mem or int(g.gr_gid) == int(pw.pw_gid)
+        )
+    except Exception:  # noqa: BLE001 —— 查不到就按最保守的身份判断
+        gids = {key}
+    _groups_cache[key] = gids
+    return gids
+
+
+def _dir_searchable(st, uid, gids) -> bool:
+    """目标目录的权限位是否允许 uid 进入(只看 x 位, 不切换身份)。"""
+    mode = int(st.st_mode)
+    if int(st.st_uid) == int(uid):
+        return bool(mode & 0o100)
+    if int(st.st_gid) in gids:
+        return bool(mode & 0o010)
+    return bool(mode & 0o001)
 
 
 class _PtySession:
@@ -1126,6 +1182,19 @@ def scoped_project(project: dict, user: str) -> dict:
         return project
     home_root = _deploy().public_home
     if not home_root:
+        # 没有个人目录体系时, 项目目录可以由客户端指定 —— 但**不能是服务数据根**:
+        # 指向那里的项目会让"项目内相对路径"通路绕过绝对路径的护栏, 直接读到
+        # session_secret(会话签名密钥)与 users.json(渗透测试复测时实测可复现)。
+        # 文件树/预览/exec 都从这里取项目, 一处收敛即可。
+        dirpath = str(project.get("dir") or "")
+        real = os.path.realpath(dirpath) if (dirpath and "\x00" not in dirpath) else ""
+        from .science_common import _multi_user
+
+        if _multi_user() and real and _is_science_data_path(real):
+            cloned = dict(project)
+            cloned["dir"] = ""
+            cloned["dirBlocked"] = True
+            return cloned
         return project
     user_root = os.path.realpath(_resolve_user_dir(home_root, user))
     dirpath = str(project.get("dir") or "")
@@ -1154,6 +1223,34 @@ def user_relative_roots(user: str) -> list:
     if not home_root:
         return []
     return [os.path.realpath(_resolve_user_dir(home_root, user))]
+
+
+def _check_science_data_root(target: str, user: str) -> None:
+    """把落在服务数据根里的路径挡掉(仅多用户模式), 放行例外只有自己的上传暂存目录。
+
+    为什么需要它: ``/fs/file`` 有两条路 —— 绝对路径(走 _fs_resolve_abs, 早就有这道
+    护栏)与**项目相对路径**。项目目录是用户能自己指定的, 于是建一个 dir 指向数据根
+    的项目, 再走相对路径就能读到 session_secret 与 users.json(实测可复现)。
+    相对路径那条路此前只做"别越出项目目录", 而项目目录本身在数据根里。这里把两条
+    路统一到同一道判据上。
+    """
+    from .science_common import _multi_user, _science_data_root
+
+    if not _multi_user():
+        return
+    root = os.path.realpath(_science_data_root())
+    if not (target == root or target.startswith(root + os.sep)):
+        return
+    try:
+        allowed = os.path.realpath(_fs_upload_staging_dir(user, create=False))
+    except HTTPException:
+        allowed = ""
+    legacy = _legacy_upload_staging_dir()
+    if (allowed and target.startswith(allowed + os.sep)) or (
+        legacy and target.startswith(legacy + os.sep)
+    ):
+        return
+    raise HTTPException(status_code=403, detail="受保护的系统路径")
 
 
 def _is_science_data_path(target: str) -> bool:
@@ -1231,7 +1328,7 @@ def _fs_resolve_abs(rel: str, user: str = "") -> str:
     单用户模式没有租户边界, 行为不变(个人目录/项目目录本来就可能在数据根内)。
     """
     target = _fs_abs_target(rel)
-    from .science_common import _current_user, _multi_user, _science_data_root
+    from .science_common import _current_user, _multi_user
     from .science_deployment import resolve_user_dir as _resolve_user_dir
 
     if not _multi_user():
@@ -1244,19 +1341,9 @@ def _fs_resolve_abs(rel: str, user: str = "") -> str:
         if not _under(target, user_root):
             raise HTTPException(status_code=403, detail="越界路径")
         return target
-    if _under(target, os.path.realpath(_science_data_root())):
-        # 服务数据根里的凭据与配置对预览通道不可见; 只放行自己的上传暂存目录,
-        # 以及改造前共享的 <data_root>/uploads(历史会话里的附件引用仍可预览, 只读旧数据)
-        try:
-            allowed = os.path.realpath(_fs_upload_staging_dir(owner, create=False))
-        except HTTPException:
-            allowed = ""
-        legacy = _legacy_upload_staging_dir()
-        if not (
-            (allowed and target.startswith(allowed + os.sep))
-            or (legacy and target.startswith(legacy + os.sep))
-        ):
-            raise HTTPException(status_code=403, detail="受保护的系统路径")
+    # 服务数据根里的凭据与配置对预览通道不可见; 只放行自己的上传暂存目录,
+    # 以及改造前共享的 <data_root>/uploads(历史会话里的附件引用仍可预览, 只读旧数据)
+    _check_science_data_root(target, owner)
     if _is_home_secret(target):
         # 家目录里的点文件/点目录(.bash_history、.tailscale、.config/... 里的凭据):
         # 黑名单只列了 .ssh/.aws 等几个, 但渗透测试正是从 .bash_history 里拿到了
@@ -1414,8 +1501,18 @@ def _git_status_map(root: str) -> Dict[str, str]:
     return result
 
 
+def _reject_blocked_dir(project) -> None:
+    """项目目录被判定不可用(落在服务数据根里)时明确拒绝, 不要退回含糊的 404。"""
+    if isinstance(project, dict) and project.get("dirBlocked"):
+        raise HTTPException(
+            status_code=403,
+            detail="该目录属于服务数据，不能作为项目目录",
+        )
+
+
 def _fs_tree_payload(project, rel: str) -> dict:
     """Directory listing + git status for the project file browser."""
+    _reject_blocked_dir(project)
     base = str((project or {}).get("dir") or "").strip()
     if not base or not os.path.isdir(base):
         raise HTTPException(
@@ -1466,6 +1563,7 @@ def _fs_file_payload(
     只按 projectId 解析会让这类卡片全部报"不在项目目录内"。越界判定不变,
     只是在多个根里找一个真实存在的文件。
     """
+    _reject_blocked_dir(project)
     base = str((project or {}).get("dir") or "").strip()
     if os.path.isabs(rel):
         # 绝对路径(present 卡片支持项目外文件如 /tmp 产物): 与 /wv/file/~abs~
@@ -1487,6 +1585,8 @@ def _fs_file_payload(
             if _fs_resolve(roots[0], rel)[0] is None:
                 raise HTTPException(status_code=403, detail="越界路径")
             raise HTTPException(status_code=404, detail="文件不存在")
+        # 相对路径同样要过数据根护栏: 项目目录本身可能是数据根(用户可自建项目)
+        _check_science_data_root(target, user)
     if not os.path.isfile(target):
         raise HTTPException(status_code=404, detail="文件不存在")
     size = os.path.getsize(target)
