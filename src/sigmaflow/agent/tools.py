@@ -1,4 +1,5 @@
 import os
+import sys
 import re
 import shlex
 import signal
@@ -2367,28 +2368,47 @@ class _WvLive:
                 "--disable-gpu",
                 "--hide-scrollbars",
             ] + base_flags
-        self.proc = _sp.Popen(
-            [chrome] + base_flags,
-            stdout=_sp.DEVNULL,
-            stderr=_sp.PIPE,
-            env=env,
-        )
-        # stderr 轮询等 "DevTools listening on ws://..."
-        deadline = time.time() + 15
-        browser_ws = ""
-        while time.time() < deadline:
-            line = (
-                self.proc.stderr.readline().decode("utf-8", "replace")
-                if self.proc.stderr
-                else ""
+
+        def _launch(flags):
+            """起一次 chrome, 等 DevTools 端点。返回 (ws_url, stderr 前若干行)。"""
+            proc = _sp.Popen(
+                [chrome] + flags,
+                stdout=_sp.DEVNULL,
+                stderr=_sp.PIPE,
+                env=env,
             )
-            m = re.search(r"DevTools listening on (ws://\S+)", line)
-            if m:
-                browser_ws = m.group(1)
-                break
-            if self.proc.poll() is not None:
-                break
-            time.sleep(0.1)
+            seen = []
+            deadline = time.time() + 15
+            found = ""
+            while time.time() < deadline:
+                line = (
+                    proc.stderr.readline().decode("utf-8", "replace")
+                    if proc.stderr
+                    else ""
+                )
+                if line:
+                    seen.append(line)
+                m = re.search(r"DevTools listening on (ws://\S+)", line)
+                if m:
+                    found = m.group(1)
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.1)
+            return proc, found, "".join(seen[:40])
+
+        self.proc, browser_ws, launch_err = _launch(base_flags)
+        if not browser_ws and "No usable sandbox" in launch_err:
+            # 容器/CI 里内核 userns 不可用时 chrome 会直接 abort(FATAL: No usable sandbox),
+            # 没有任何端点可等。这是环境限制而不是页面行为, 所以降到 --no-sandbox 重试一次。
+            # 只在认出这条错误时降级: 沙箱本身可用的机器始终带沙箱启动, 防护不减。
+            # (旧版 chrome 的报错文案是 "Running as root without --no-sandbox is not supported")
+            sys.stderr.write(
+                "[wv] chrome could not use its sandbox here; retrying once with --no-sandbox\n"
+            )
+            self._reap()
+            base_flags = base_flags + ["--no-sandbox", "--disable-setuid-sandbox"]
+            self.proc, browser_ws, launch_err = _launch(base_flags)
         if not browser_ws:
             self.close()
             raise RuntimeError("chrome devtools endpoint not found")
@@ -2635,6 +2655,28 @@ class _WvLive:
             if c.get("name") and c.get("value") is not None:
                 out.append((c["name"], c["value"], str(c.get("domain") or "")))
         return out
+
+    def _reap(self):
+        """释放当前这次启动占用的进程/临时目录, 但不置 dead。
+
+        start() 在回退重试前调用: close() 会把 self.dead 置 True, 而 dead 是"会话已失效"
+        的业务标记(GC 与复用都会读它), 重试期间不该被置位。
+        """
+        import tempfile as _tmpf
+
+        try:
+            if getattr(self, "proc", None) and self.proc.poll() is None:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(3)
+                except Exception:
+                    self.proc.kill()
+        except Exception:
+            pass
+        self.proc = None
+        if getattr(self, "userdir", ""):
+            shutil.rmtree(self.userdir, ignore_errors=True)
+        self.userdir = _tmpf.mkdtemp(prefix="wv-live-")
 
     def close(self):
         self.dead = True
