@@ -14,8 +14,12 @@
   if (CS.dotGlow) CS.dotGlow.sync(); // 点阵光斑: 主题/动效变更后重新对表(home 的端砚纸面效果)
   const e = CS.escape, i = CS.icon, H = CS.viewHelpers;
   const coreRoutes = Object.keys(CS.views).filter(x => !['sidebar','topbar','composer','inspector','scatterPanel','reportDocument','sequenceTool'].includes(x));
-  // SFM(P3): 动态视图路由 — mod 视图运行期注册进 CS.views, 白名单随之取实时值
-  const allowedRoutes = new Proxy(coreRoutes, { get(t, k) { if (k === 'includes') return v => t.includes(v) || !!(CS.views[v]); return t[k]; } });
+  // SFM(P3): 动态视图路由 — mod 视图运行期注册进 CS.views, 白名单随之取实时值。
+  // 只认自有属性: CS.views 是普通对象, `#[__proto__]`/`#/constructor` 之类的 hash
+  // 经原型链取值会"命中"(Object.prototype / Object), 前者让 CS.render() 在
+  // page() 处抛错(页面从此不再渲染, 一条链接即可把界面钉死), 后者渲染成
+  // "[object Object]"。hasOwn 是 O(1), 不在热路径上加任何 I/O。
+  const allowedRoutes = new Proxy(coreRoutes, { get(t, k) { if (k === 'includes') return v => t.includes(v) || (Object.prototype.hasOwnProperty.call(CS.views, v) && typeof CS.views[v] === 'function'); return t[k]; } });
   let uploadContext = 'data', modalReturnFocus = null;
   const parseHash = () => {
     const value = location.hash.replace(/^#\/?/, '').split('?')[0];
@@ -533,6 +537,30 @@
       }
     };
     ws.onclose = () => { CS._wvLive.delete(sid); const c = _cur(); if (c) c.views.forEach(v => v.classList.remove('wv-live-on')); };
+  };
+  // 本地 HTML 的「新窗口」: 项目内 HTML 由 /api/wv/file 以本站 origin 伺服(text/html,
+  // 无 CSP), 直接让窗口导航过去, 页面脚本就会以本站 origin 执行 —— 带着用户会话
+  // 调任意 /api(含 fs/exec), 等效 XSS。这里改为开一个 about:blank 窗口(继承本站
+  // origin, 内容只由本函数写入), 再用与卡片内同款的无同源沙箱 iframe 承载页面:
+  // 仍是"新窗口里的大图预览", 但页面脚本落在 opaque origin 下。
+  CS.openSandboxedPage = (url, title) => {
+    let abs;
+    try {
+      const u = new URL(url, location.href);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
+      abs = u.href;
+    } catch { return; }
+    const w = window.open('', '_blank');
+    if (!w) { CS.toast('浏览器拦截了弹出窗口，请允许本站弹窗后重试。', 'error'); return; }
+    try {
+      const d = w.document;
+      d.open('text/html', 'replace');
+      d.write('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>' + e(title || '预览') + '</title>'
+        + '<style>html,body{margin:0;height:100%;background:#fff}iframe{display:block;border:0;width:100vw;height:100vh}</style></head><body>'
+        + '<iframe sandbox="allow-scripts allow-forms allow-popups" referrerpolicy="no-referrer" src="' + e(abs) + '" title="' + e(title || '预览') + '"></iframe></body></html>');
+      d.close();
+      try { w.opener = null; } catch {}
+    } catch { CS.toast('无法打开预览窗口。', 'error'); }
   };
   // 表格/JSON 预览区允许选中文本, 点击不再冒泡触发整卡弹窗(图片点击仍进弹窗)
   document.addEventListener('click', ev => {
@@ -2382,7 +2410,10 @@ CS.liveBlocks = {
     // 登录的账号可能有自己的本地桶: 装回它的偏好, 而不是用默认值顶掉
     CS.adoptUser((out && out.user && out.user.name) || '');
     CS.state.me = out;
-    CS.clearAllDrafts(); CS.ui.composer = ''; CS.ui.attachments = []; CS.save();
+    CS.clearAllDrafts(); CS.ui.composer = ''; CS.ui.attachments = [];
+    // 待发附件属于上一位登录者: 换账号时清掉, 再按新账号的桶恢复(通常为空)
+    CS.ui.pendingUploads = []; CS._restoreUploads();
+    CS.save();
     CS.navigate('home');
     // 登录是 SPA 内切换(不刷新页面): 重新引导 UI mod —— 未登录期间注册表拉取
     // 已因无会话提前终止, 不补这次则 UI mod 要到刷新后才出现
@@ -2654,21 +2685,31 @@ CS.liveBlocks = {
   // 待发附件持久化: 上传后页面刷新/换标签页会让内存态清零, 附件凭空消失
   // (文件已在暂存区, 只是引用丢了)。落 localStorage, 启动时恢复; objectURL
   // 不可持久, 恢复项无缩略图(显示图标), 发送后消息内的图片预览不受影响。
+  // 键按账号分桶(与工作空间存档同桶): 附件名与暂存路径属于上传者, 同一浏览器
+  // 换账号登录时不能被下一位用户看到 —— 更不能被当成附件注进下一位用户的消息。
+  // 身份确认前(identityResolved=false)既不写也不读: 此时的桶是"上一位使用者"的指针桶。
   CS._persistUploads = () => {
+    if (!CS.state.identityResolved) return;
     try {
       const rows = (CS.ui.pendingUploads || []).filter(u => u.status === 'done' && u.path).map(u => ({ name: u.name, size: u.size, status: 'done', path: u.path, thumb: '', error: '' }));
-      localStorage.setItem('sigmaflow-science.pendingUploads', JSON.stringify(rows));
+      localStorage.setItem(CS.bucketKey() + '.uploads', JSON.stringify(rows));
     } catch {}
   };
+  // 恢复当前账号的待发附件(身份确认后调用: 启动段 adoptUser 之后 / 登录切换之后)。
+  // 只从当前账号的桶读, 按 path 去重并入内存态(鉴权探测超时放行后用户可能已先
+  // 上传了几份, 不能被后到的恢复覆盖掉); 换账号的清空由 enterAccount 显式完成。
   CS._restoreUploads = () => {
+    CS.ui.pendingUploads = Array.isArray(CS.ui.pendingUploads) ? CS.ui.pendingUploads : [];
+    if (!CS.state.identityResolved) return;
     try {
-      const raw = localStorage.getItem('sigmaflow-science.pendingUploads');
+      const raw = localStorage.getItem(CS.bucketKey() + '.uploads');
       if (!raw) return;
       const rows = JSON.parse(raw);
-      if (Array.isArray(rows) && rows.length) CS.ui.pendingUploads = (CS.ui.pendingUploads || []).concat(rows.filter(r => r && r.path && !(CS.ui.pendingUploads || []).some(u => u.path === r.path)));
+      const cur = CS.ui.pendingUploads || [];
+      for (const r of Array.isArray(rows) ? rows : []) if (r && typeof r.path === 'string' && r.path && !cur.some(u => u.path === r.path)) cur.push(r);
+      CS.ui.pendingUploads = cur;
     } catch {}
   };
-  CS._restoreUploads();
   // 本地文件上传(+号/粘贴): 文件进项目目录(/fs/upload, 同名自动改名), @引用
   // 插入输入框; 图片用 objectURL 做缩略图。上传中的附件会阻止发送。
   const uploadLocalFiles = async files => {
@@ -2928,8 +2969,14 @@ CS.liveBlocks = {
     },
     'wv-open': (id, el) => {
       // 远程页打开真实地址: Cloudflare 等强质询只能在真实域名上完成, 代理页里必然失败
-      const target = el?.dataset?.real || el?.dataset?.src || '';
-      if (target) window.open(target, '_blank', 'noopener');
+      const d = el?.dataset || {};
+      const target = d.real || d.src || '';
+      if (!target) return;
+      if (d.mode === 'local') { CS.openSandboxedPage(target, d.title || ''); return; }
+      // 只放行 http(s) 绝对地址: b.url 来自模型工具调用与会话存档(不可信内容),
+      // 不能把 javascript:/data: 或本站路径(/api/wv/file/*.html 以本站 origin 执行)交给 window.open
+      if (!/^https?:\/\/\S+$/i.test(target)) { CS.toast('只允许在新窗口打开 http(s) 网页地址。', 'error'); return; }
+      window.open(target, '_blank', 'noopener');
     },
     'wv-toggle': (id, el) => {
       // 网页卡片折叠/展开: 点头部切换(按钮点击不冒泡触发——closest 命中按钮自身 action)
@@ -4861,6 +4908,8 @@ CS.liveBlocks = {
       const uname = (CS.state.me && CS.state.me.user && CS.state.me.user.name) || '';
       if (CS.adoptUser(uname)) CS.ui.conversations = [];
     } catch (e) { /* 缓存隔离失败不挡启动 */ }
+    // 待发附件随账号桶: 身份确认后再读(此前读的是"上一位使用者"的指针桶)
+    try { CS._restoreUploads(); } catch { /* 同上 */ }
 
     clearTimeout(CS._authGuard);
     CS._authPending = false;

@@ -779,7 +779,7 @@ CS.defaults = () => ({
     // 否则之后的 save() 会把默认值写进 anon 桶, 而不是该用户的桶
     const bk = CS.bucketKey();
     const keepUser = CS.state.cacheUser, keepResolved = CS.state.identityResolved;
-    try { for (const suf of ['', '.persist', '.fold', '.foldProj', '.foldLoose', '.foldFs', '.foldBar', '.termW', '.settingsTab']) localStorage.removeItem(bk + suf); } catch {}
+    try { for (const suf of ['', '.persist', '.fold', '.foldProj', '.foldLoose', '.foldFs', '.foldBar', '.termW', '.settingsTab', '.uploads']) localStorage.removeItem(bk + suf); } catch {}
     CS.state = CS.defaults();
     CS.state.cacheUser = keepUser; CS.state.identityResolved = keepResolved;
     CS.files.clear(); CS.ui.attachments = []; CS.ui.datasetSelection.clear(); CS.save();

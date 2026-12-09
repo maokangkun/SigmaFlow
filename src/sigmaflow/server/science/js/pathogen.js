@@ -51,9 +51,13 @@
     if (kindsBox) kindsBox.innerHTML = KINDS.map(([k, zh]) =>
       `<button type="button" class="p2-chip ${P2.kind === k ? 'on' : ''}" onclick="PathoUI.setKind('${k}')">${zh}<i>${C.byKind(k).length}</i></button>`
     ).join('') + `<button type="button" class="p2-chip ${P2.kind === 'any' ? 'on' : ''}" onclick="PathoUI.setKind('any')">全部<i>${C.all().length}</i></button>`;
+    // 行内 onclick 里不拼动态值: HTML 转义挡不住 JS 字符串上下文(属性值先被实体解码,
+    // 再交给 JS 解析, &#39; 还原成 ' 即可闭合字符串)。目录 id 与测序样本 id 一律走
+    // data-* 属性, 由处理器经 this.dataset 读取 —— 样本 id 来自智能体的
+    // pathogen_sequence(label) 参数, 属不可信内容。
     const listBox = document.getElementById('p2List');
     if (listBox) listBox.innerHTML = list.map(it => `
-      <button type="button" class="p2-row ${it.id === P2.sel ? 'sel' : ''}" onclick="PathoUI.pick('${esc(it.id)}')">
+      <button type="button" class="p2-row ${it.id === P2.sel ? 'sel' : ''}" data-pick="${esc(it.id)}" onclick="PathoUI.pick(this.dataset.pick)">
         <span class="p2-name">${esc(it.zh)}${tierBadge(it.tier)}</span>
         <span class="p2-sub">${esc(it.id)} · ${esc(it.genomeType)}${it.r0 ? ` · R0 ${it.r0.lo}–${it.r0.hi}` : ''}${it.vaccine ? ' · 疫苗' : ''}</span>
       </button>`).join('') || '<div class="p2-empty">没有匹配的病原体</div>';
@@ -643,7 +647,7 @@
       const s = host() && host().state();
       const list = s && s.mol ? s.mol.samples : [];
       box.innerHTML = list.length
-        ? list.map(x => `<button type="button" class="p2-chip" onclick="PathoUI.molSelected='${esc(x.id)}';PathoUI.molRun('variants',{sample:'${esc(x.id)}'})">${esc(x.id)} <i>${Math.round(x.t)}d · ${x.depth}×</i></button>`).join('')
+        ? list.map(x => `<button type="button" class="p2-chip" data-sample="${esc(x.id)}" onclick="PathoUI.molSelected=this.dataset.sample;PathoUI.molRun('variants',{sample:this.dataset.sample})">${esc(x.id)} <i>${Math.round(x.t)}d · ${x.depth}×</i></button>`).join('')
         : '<span class="muted small">尚无样本: 点击「测序」生成。</span>';
     },
     molSelected: '',
