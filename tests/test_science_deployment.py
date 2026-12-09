@@ -33,6 +33,8 @@ def test_defaults_when_no_config(monkeypatch):
         "admin": True,
         # 自助注册默认关闭(安全审计 C3)
         "selfRegister": False,
+        # 硬件信息条默认开启; 不需要展示主机资源的部署可关掉
+        "hardwareBar": True,
     }
 
 
@@ -59,6 +61,8 @@ def test_full_config(tmp_path, monkeypatch):
     assert d.defaults() == {"theme": "duanyan", "reducedMotion": True}
     assert d.hidden_nav() == ["cell", "patient", "plague", "fly"]
     assert d.feature("terminal") is False and d.feature("fileUpload") is True
+    # 未显式配置时硬件信息条仍按默认开启下发, 显式 false 才关
+    assert d.feature("hardwareBar") is True
     assert d.admin_enabled() is False
     assert d.system_first_line() == "You are a pathogen expert."
 
@@ -397,3 +401,11 @@ def test_resolve_user_dir_rejects_escaping_symlink(tmp_path):
     (root / "alice").symlink_to(outside)
     with pytest.raises(ValueError):
         dep.resolve_user_dir(str(root), "alice")
+
+
+def test_hardware_bar_flag(tmp_path, monkeypatch):
+    """features.hardwareBar=false → 前端整条不渲染(PathoSeer 用法)."""
+    monkeypatch.delenv("SIGMAFLOW_DEPLOYMENT", raising=False)
+    d = dep.load(_cfg(tmp_path, {"features": {"hardwareBar": False}}))
+    assert d.feature("hardwareBar", True) is False
+    assert d.public()["features"]["hardwareBar"] is False

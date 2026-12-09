@@ -2,6 +2,7 @@
 
 由 science.py 路由层调用; _ensure_user_data 因跨界 seed skills 保留在 science.py。"""
 
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -369,7 +370,19 @@ def _session_secret() -> bytes:
     """
     path = os.path.join(_science_data_root(), "session_secret")
     global _SECRET_PERMS_FIXED
-    value = _read_session_secret(path)
+    state, value = _probe_session_secret(path)
+    if state == "unreadable":
+        # 绝不在这里生成新密钥: 覆盖它会当场作废所有人的会话(实测过一次 ——
+        # 宿主账号跑运维脚本时读到 EACCES, 旧实现在锁里又写了一把新的)。
+        raise RuntimeError(
+            "会话签名密钥存在但当前进程读不出来(%s: %s)。"
+            "请以服务账号运行, 不要用其他账号覆盖它。" % (path, value)
+        )
+    if state == "empty":
+        raise RuntimeError(
+            "会话签名密钥文件为空(%s)。删除它可让服务重新生成, "
+            "但那会让现有会话全部失效。" % path
+        )
     if value:
         if not _SECRET_PERMS_FIXED:
             # 旧部署落盘的是 0644: 每个进程首次读到时收一次口(一次 chmod, 不进热路径)
@@ -386,8 +399,14 @@ def _session_secret() -> bytes:
         return secrets.token_hex(32).encode("utf-8")
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        # 拿到锁后重读: 另一个进程可能刚写好了
-        value = _read_session_secret(path)
+        # 拿到锁后重读: 另一个进程可能刚写好了。这里同样只在"确实不存在"时往下走,
+        # 读得到但读不出来一律按上面处理(否则锁里又会生成一把新密钥)
+        state, value = _probe_session_secret(path)
+        if state == "unreadable":
+            raise RuntimeError(
+                "会话签名密钥存在但当前进程读不出来(%s: %s)。"
+                "请以服务账号运行, 不要用其他账号覆盖它。" % (path, value)
+            )
         if value:
             return value.encode("utf-8")
         value = secrets.token_hex(32)
@@ -407,6 +426,36 @@ def _session_secret() -> bytes:
             fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
+
+
+def _probe_session_secret(path: str) -> tuple:
+    """读密钥并**区分"不存在"与"存在但读不出来"**。
+
+    返回 ``(state, value)``, state ∈ {"ok", "missing", "unreadable", "empty"}。
+
+    这个区分是安全属性, 不是为了报错好看: 旧实现把"读不出来"和"没有文件"混为
+    一谈, 于是下面这条路径真的发生过 ——
+
+      宿主账号跑运维/测试脚本 → 进程没有读权限(EACCES, 数据根 0775 但密钥 0600
+      且属主是服务账号) → 旧实现认为"没有密钥" → 在排他锁里生成一把新的并
+      os.replace 覆盖 → 线上一瞬间所有人的 Cookie 验签失败, 全部掉线。
+
+    降权(H1)之后这个混用一定会被踩到, 所以"存在却读不出来"必须是硬错误。
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return "missing", ""
+    except OSError as exc:  # EACCES/EPERM/ELOOP/...
+        return "unreadable", errno.errorcode.get(exc.errno, str(exc))
+    try:
+        data = os.read(fd, 4096)
+    except OSError as exc:
+        return "unreadable", errno.errorcode.get(exc.errno, str(exc))
+    finally:
+        os.close(fd)
+    text = data.decode("utf-8", "replace").strip()
+    return ("ok", text) if text else ("empty", "")
 
 
 def _read_session_secret(path: str) -> str:

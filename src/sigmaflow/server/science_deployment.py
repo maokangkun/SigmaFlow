@@ -399,6 +399,11 @@ class Deployment:
                 "admin": self.admin_enabled(),
                 # 自助注册开关要下发给登录页: 关着的时候连注册页签都不显示
                 "selfRegister": self.self_register(),
+                # 输入框下方的硬件信息条(CPU/内存/磁盘/GPU/网速)。默认开;
+                # 不需要给使用者看主机资源的部署(如 PathoSeer)写
+                # ``features.hardwareBar: false`` 即可整条不渲染 —— 后端 /system
+                # 仍然可用, 只是前端不再拉取。
+                "hardwareBar": self.feature("hardwareBar", True),
             },
             "configured": bool(self.path),
             "path": self.path,

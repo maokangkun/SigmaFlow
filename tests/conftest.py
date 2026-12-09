@@ -24,6 +24,16 @@ os.environ.setdefault(
     "MAGPIE_HOME", os.path.join(tempfile.gettempdir(), "no-magpie-home-for-tests")
 )
 
+# 数据根也指到临时目录。测试进程以**宿主账号**运行, 而线上数据根(默认
+# ~/.sigmaflow/science)在降权部署里属主是服务账号: session_secret 是 0600,
+# 宿主账号读不出来 —— 不隔离的话, 任何碰到会话的用例都会撞上"密钥存在但读不
+# 出来"的硬失败(这条硬失败是本意, 见 science_auth._probe_session_secret)。
+# 用例需要自己的数据根时仍然自己 monkeypatch(优先级更高, 这里只是兜底)。
+os.environ.setdefault(
+    "SIGMAFLOW_SCIENCE_DIR",
+    tempfile.mkdtemp(prefix="sigmaflow-test-science-"),
+)
+
 
 @pytest.fixture(autouse=True)
 def _reset_auth_caches():

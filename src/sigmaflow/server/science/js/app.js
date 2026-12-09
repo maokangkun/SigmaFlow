@@ -328,27 +328,46 @@
       // 条既等长又随输入框宽度伸缩; 标签/数字列按内容宽度完整显示, 窄时条先收缩(下限 16px)
       const barCells = (lab, pct, tip, val) =>
         `<i class="sys-lab" title="${tip}">${lab}</i>${sysBar(val)}<i class="sys-pct">${pct}%</i>`;
-      const diskCells = (s.disks || [s.disk]).map((d, i) =>
-        barCells(`${i ? CS.escape(d.path) : '磁盘'} ${d.used_gb}/${d.total_gb}GB`, Math.round(d.percent),
-          `磁盘占用 (${CS.escape(d.path)}) ${d.used_gb}/${d.total_gb}GB`, d.percent)).join('');
+      // 容错: 非管理员拿到的 /system 是脱敏视图(H5), 没有 cpu.model / disk.path /
+      // gpus[].name —— 以前这里直接取 s.gpus[0].name.replace(...), 对普通账号抛
+      // TypeError, 整个 innerHTML 赋值被跳过, 状态栏永远停在骨架动画上(实测)。
+      // 现在缺字段一律降级省略, 绝不让渲染整体失败。
+      const num = v => (typeof v === 'number' && isFinite(v)) ? v : 0;
+      const gb = v => (typeof v === 'number' && isFinite(v)) ? v : null;
+      const diskCells = (s.disks || [s.disk]).filter(Boolean).map((d, i) => {
+        const used = gb(d.used_gb), total = gb(d.total_gb), pct = num(d.percent);
+        const size = (used != null && total != null) ? ` ${used}/${total}GB` : '';
+        const lab = (i && d.path) ? CS.escape(d.path) : '磁盘';
+        return barCells(`${lab}${size}`, Math.round(pct),
+          `磁盘占用${d.path ? ' (' + CS.escape(d.path) + ')' : ''}${size}`, pct);
+      }).join('');
+      const cpu = s.cpu || {}, mem = s.memory || {}, net = s.net || {};
+      const memSize = (gb(mem.used_gb) != null && gb(mem.total_gb) != null) ? ` ${mem.used_gb}/${mem.total_gb}GB` : '';
       const segs = [
-        `<span class="sys-seg sys-os" title="${CS.escape(s.os)}">${CS.escape(s.os)}</span>`,
+        s.os ? `<span class="sys-seg sys-os" title="${CS.escape(s.os)}">${CS.escape(s.os)}</span>` : '',
         `<span class="sys-bars">`
-        + barCells(`CPU ${s.cpu.cores}核`, Math.round(s.cpu.usage), CS.escape(s.cpu.model), s.cpu.usage)
-        + barCells(`内存 ${s.memory.used_gb}/${s.memory.total_gb}GB`, Math.round(s.memory.percent),
-          `内存 ${s.memory.used_gb}/${s.memory.total_gb}GB (${Math.round(s.memory.percent)}%)`, s.memory.percent)
+        + barCells(`CPU ${num(cpu.cores)}核`, Math.round(num(cpu.usage)), CS.escape(cpu.model || 'CPU'), num(cpu.usage))
+        + barCells(`内存${memSize}`, Math.round(num(mem.percent)),
+          `内存${memSize} (${Math.round(num(mem.percent))}%)`, num(mem.percent))
         + diskCells
         + `</span>`,
-        `<span class="sys-seg sys-net" title="网速(上传/下载)">网速 ↑${fmtBps(s.net.up_bps)} ↓${fmtBps(s.net.down_bps)}</span>`,
+        `<span class="sys-seg sys-net" title="网速(上传/下载)">网速 ↑${fmtBps(num(net.up_bps))} ↓${fmtBps(num(net.down_bps))}</span>`,
       ].join('');
-      const gpus = (s.gpus || []).map((g, idx) =>
-        `<span class="sys-gpu" title="GPU${idx} · ${CS.escape(g.name)} · 显存 ${g.mem_used_gb}/${g.mem_total_gb}GB (${Math.round(g.mem_used_gb / g.mem_total_gb * 100)}%) · 利用率 ${Math.round(g.usage)}%">`
-        + `<b>${idx}</b>${sysBar(g.mem_used_gb / g.mem_total_gb * 100, 'mem')}${sysBar(g.usage, 'util')}</span>`).join('');
-      const gpuModel = s.gpus?.length
-        ? `<span class="sys-seg sys-gpu-model" title="${CS.escape(s.gpus[0].name)}">${CS.escape(s.gpus[0].name.replace(/^NVIDIA\s+/i, ''))}${s.gpus.length > 1 ? ` ×${s.gpus.length}` : ''}</span>`
+      // GPU 只画有数据的卡: 脱敏视图没有型号名, 就不显示型号标签, 条形图照旧
+      const gpuList = (s.gpus || []).filter(g => g && gb(g.mem_total_gb));
+      const gpus = gpuList.map((g, idx) => {
+        const used = num(g.mem_used_gb), total = num(g.mem_total_gb), usage = num(g.usage);
+        const pct = total > 0 ? used / total * 100 : 0;
+        const name = g.name ? CS.escape(g.name) + ' · ' : '';
+        return `<span class="sys-gpu" title="GPU${idx} · ${name}显存 ${used}/${total}GB (${Math.round(pct)}%) · 利用率 ${Math.round(usage)}%">`
+          + `<b>${idx}</b>${sysBar(pct, 'mem')}${sysBar(usage, 'util')}</span>`;
+      }).join('');
+      const gpuName = gpuList.length && gpuList[0].name ? String(gpuList[0].name) : '';
+      const gpuModel = gpuName
+        ? `<span class="sys-seg sys-gpu-model" title="${CS.escape(gpuName)}">${CS.escape(gpuName.replace(/^NVIDIA\s+/i, ''))}${gpuList.length > 1 ? ` ×${gpuList.length}` : ''}</span>`
         : '';
       el.innerHTML = `<span class="sys-line sys-line1">${segs}</span>`
-        + (s.gpus?.length ? `<span class="sys-line sys-gpus" title="每卡: 上条=显存(绿), 下条=利用率(紫), ≥90% 变红">${gpuModel}${gpus}</span>` : '');
+        + (gpuList.length ? `<span class="sys-line sys-gpus" title="每卡: 上条=显存(绿), 下条=利用率(紫), ≥90% 变红">${gpuModel}${gpus}</span>` : '');
       _sysStatsHtml = el.innerHTML;
     } catch { /* 后端不可达时保持现状, 下轮再试 */ }
   };

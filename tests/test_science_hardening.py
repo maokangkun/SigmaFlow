@@ -605,3 +605,72 @@ def test_own_upload_is_previewable_but_others_secrets_are_not(monkeypatch, tmp_p
     with pytest.raises(HTTPException) as err:
         fs_mod._fs_resolve_abs(str(other / "x.txt"), "alice")
     assert err.value.status_code == 403
+
+
+def test_session_secret_never_rotated_when_unreadable(tmp_path, monkeypatch):
+    """密钥存在但读不出来时**绝不生成新密钥** —— 那会当场作废所有人的会话。
+
+    这条路径真的发生过: 宿主账号跑运维脚本读 0600 的 session_secret 得到 EACCES,
+    旧实现把"读不出来"当成"没有密钥", 在锁里生成一把新的 os.replace 覆盖,
+    线上一瞬间全部 Cookie 验签失败。H1 降权后服务不再以宿主账号运行, 所以
+    "身份不对"是常态而不是异常, 必须硬失败。
+    """
+    import os
+    import stat
+
+    from sigmaflow.server import science_auth as auth
+
+    root = tmp_path / "science"
+    root.mkdir()
+    secret = root / "session_secret"
+    secret.write_text("x" * 64, encoding="utf-8")
+    os.chmod(secret, 0o600)
+    monkeypatch.setenv("SIGMAFLOW_SCIENCE_DIR", str(root))
+    monkeypatch.setattr(auth, "_SECRET_PERMS_FIXED", False, raising=False)
+
+    # 没有读权限就相当于别的账号在读(不是 root 的测试进程)
+    real_open = os.open
+    target = str(secret.resolve())
+
+    def deny_open(path, flags, *a, **kw):
+        if str(path).startswith(target) and not (flags & (os.O_WRONLY | os.O_RDWR)):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_open(path, flags, *a, **kw)
+
+    monkeypatch.setattr(os, "open", deny_open)
+    try:
+        raised = None
+        try:
+            auth._session_secret()
+        except RuntimeError as exc:
+            raised = str(exc)
+        # 关键断言: 文件内容没被动过, 一个字节都没改
+        assert secret.read_text(encoding="utf-8") == "x" * 64
+        assert raised and "读不出来" in raised
+    finally:
+        monkeypatch.setattr(os, "open", real_open)
+
+    # 读得出来时照常返回同一把密钥(没有副作用)
+    monkeypatch.setattr(auth, "_SECRET_PERMS_FIXED", False, raising=False)
+    assert auth._session_secret() == b"x" * 64
+    assert secret.read_text(encoding="utf-8") == "x" * 64
+    assert stat.S_IMODE(os.stat(secret).st_mode) == 0o600
+
+
+def test_session_secret_created_once_when_missing(tmp_path, monkeypatch):
+    """文件确实不存在时才生成, 且落盘 0600; 再调一次读到同一把。"""
+    import os
+    import stat
+
+    from sigmaflow.server import science_auth as auth
+
+    root = tmp_path / "science"
+    root.mkdir()
+    monkeypatch.setenv("SIGMAFLOW_SCIENCE_DIR", str(root))
+    monkeypatch.setattr(auth, "_SECRET_PERMS_FIXED", False, raising=False)
+
+    first = auth._session_secret()
+    secret = root / "session_secret"
+    assert secret.exists() and len(first) == 64
+    assert stat.S_IMODE(os.stat(secret).st_mode) == 0o600
+    assert auth._session_secret() == first
