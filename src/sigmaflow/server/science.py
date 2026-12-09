@@ -8124,10 +8124,13 @@ def _bind_sandbox_user(user: str) -> None:
         try:
             from .science_deployment import current as _deploy
 
-            public = _deploy().public_home()
+            public = _deploy().public_home  # property, 不是方法
             if public:
                 home = os.path.join(public, account[: -len("-sf")])
-        except Exception:  # noqa: BLE001
+        except Exception as err:  # noqa: BLE001
+            # 家目录算不出来只影响建号的 --home; 但静默会让账号落到 /nonexistent
+            # (实测踩过), 所以留一条痕迹。
+            print(f"[sandbox] 计算沙箱家目录失败({account}): {err}", flush=True)
             home = ""
         ensure_account(account, home)
     except Exception:  # noqa: BLE001 —— 沙箱绑定失败不该让整个请求 500
