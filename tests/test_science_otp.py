@@ -242,3 +242,30 @@ def test_verify_attempts_limited():
     assert otp.check_verify_attempt(vid) is False
     # 另一个 verification_id 不受影响
     assert otp.check_verify_attempt("v-2") is True
+
+
+def test_ratelimit_file_is_private_and_hashed(tmp_path, monkeypatch):
+    """计数表落盘必须是 0600, 且不含明文 key(OTP 的 key 就是手机号)。
+
+    数据根是 0775, 用 open("w") 会按 umask 落成 0644 —— 同机任何账号都能读到
+    计数表。手机号属于个人信息, 不能以明文躺在那里。
+    """
+    import json
+    import os
+    import stat
+
+    root = str(tmp_path / "science")
+    monkeypatch.setenv("SIGMAFLOW_SCIENCE_DIR", root)
+    otp.note_sent("13800138000", "10.0.0.7")
+
+    path = os.path.join(root, "ratelimit.json")
+    assert os.path.exists(path)
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+
+    raw = open(path, encoding="utf-8").read()
+    assert "13800138000" not in raw, "手机号以明文落在计数表里"
+    # 计数本身仍然生效(哈希不改变语义)
+    allowed, reason = otp.check_quota("13800138000", "10.0.0.8")
+    assert allowed is False and "秒后再试" in reason
+    # 文件里能查到 otp_* 分组(证明确实记了, 不是根本没写)
+    assert "otp_phone_cooldown" in json.loads(raw)

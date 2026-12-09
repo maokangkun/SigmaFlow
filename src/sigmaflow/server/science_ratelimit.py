@@ -25,6 +25,7 @@
 
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import time
@@ -62,9 +63,16 @@ def _load(path: str) -> Dict[str, Any]:
 
 
 def _save(path: str, data: Dict[str, Any]) -> None:
+    """原子写, 且**显式 0o600**。
+
+    用 open("w") 会按 umask(022) 落成 0644 —— 数据根是 0775, 于是同机任何账号都能
+    读到计数表里的 key。而 OTP 的 key 就是手机号, 那不是"计数器"而是个人信息。
+    同理 key 本身在落盘前先做 sha256(见 _key), 即便权限将来被改错也不落明文。
+    """
     tmp = "%s.%d.%s.tmp" % (path, os.getpid(), uuid.uuid4().hex[:8])
     try:
-        with open(tmp, "w", encoding="utf-8") as fh:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, ensure_ascii=False, separators=(",", ":"))
         os.replace(tmp, path)
     except OSError:
@@ -134,7 +142,14 @@ def _prune(bucket: Dict[str, Any], window: float, now: float) -> None:
 
 
 def _key(key: Any) -> str:
-    return str(key or "")[:120]
+    """计数键 → 落盘键。
+
+    取 sha256 前 24 位而不是原文: OTP 的键是手机号, 而这张表会落盘。哈希之后
+    文件里没有任何个人信息, 也省掉了"哪天权限被改错"这种失手。计数是按 key 精确
+    聚合的, 哈希不影响语义(不需要可读性, snapshot() 只给条目数)。
+    """
+    raw = str(key or "").encode("utf-8", "replace")
+    return hashlib.sha256(raw).hexdigest()[:24]
 
 
 def hit(
