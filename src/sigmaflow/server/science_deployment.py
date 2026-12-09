@@ -329,20 +329,22 @@ class Deployment:
 
     # ---- 自助注册
     def self_register(self) -> bool:
-        """是否允许匿名自助注册(默认关闭)。
+        """是否允许匿名自助注册(默认**开启**)。
 
-        渗透测试里开放的 /api/auth/register 是整条提权链的入口: 任何人都能建号,
-        再借管理端的 cookie 旁路拿管理员。默认关: 账号由管理员在「管理后台 → 用户」
-        建, 或走已配置的 SSO/微信。确实需要开放注册的部署写
-        ``features.selfRegister: true``; 环境变量 ``SIGMAFLOW_SELF_REGISTER`` 可覆盖
-        (0/1), 便于临时开关与测试。
+        历史: 渗透测试(C3)期间这个开关默认关闭 —— 当时它确实是提权链入口
+        (开放注册 → 普通账号 → 管理端 cookie 旁路 → 管理员)。管理端旁路后来
+        单独收口了(建管理员/签 API key 均需管理员, 普通会话一律 403), 注册放开
+        后新人只是普通用户, 所以默认改回开启。
+
+        要关掉注册、只留登录的部署写 ``features.selfRegister: false``; 环境变量
+        ``SIGMAFLOW_SELF_REGISTER`` 可覆盖(0/1), 便于临时开关与测试。
         """
         env = str(os.environ.get("SIGMAFLOW_SELF_REGISTER") or "").strip().lower()
         if env in ("1", "true", "yes", "on"):
             return True
         if env in ("0", "false", "no", "off"):
             return False
-        return self.feature("selfRegister", False)
+        return self.feature("selfRegister", True)
 
     # ---- 会话 cookie 的 Secure 标志(L1)
     def secure_cookies(self) -> bool:
@@ -399,6 +401,9 @@ class Deployment:
                 "admin": self.admin_enabled(),
                 # 自助注册开关要下发给登录页: 关着的时候连注册页签都不显示
                 "selfRegister": self.self_register(),
+                # 账号密码登录: 短信验证码成为主登录方式后, 这条降为次要手段,
+                # 部署可随时用 features.passwordLogin: false 关掉(只剩验证码/SSO)
+                "passwordLogin": self.feature("passwordLogin", True),
                 # 输入框下方的硬件信息条(CPU/内存/磁盘/GPU/网速)。默认开;
                 # 不需要给使用者看主机资源的部署(如 PathoSeer)写
                 # ``features.hardwareBar: false`` 即可整条不渲染 —— 后端 /system

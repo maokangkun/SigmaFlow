@@ -106,21 +106,28 @@ def _admin_client(root: Path) -> TestClient:
 # ------------------------------------------------------------------ C3 注册
 
 
-def test_self_registration_is_off_unless_configured(monkeypatch, tmp_path):
-    _isolate(monkeypatch, tmp_path)
-    c = _auth_client()
-    r = c.post(
-        "/api/auth/register", json={"username": "eve", "password": "Str0ng!pass"}
-    )
-    assert r.status_code == 403, r.text
-    assert "eve" not in science_auth._user_names()
+def test_self_registration_defaults_on_and_can_be_closed(monkeypatch, tmp_path):
+    """注册默认开启; 只留登录的部署用 SIGMAFLOW_SELF_REGISTER=0 / 部署配置关掉。
 
-    monkeypatch.setenv("SIGMAFLOW_SELF_REGISTER", "1")
+    历史: C3 期间默认关闭 —— 当时开放注册确实是提权链入口。管理端旁路后来单独
+    收口(普通会话建管理员一律 403), 注册放开后新人只是普通用户, 故默认改回开启。
+    """
+    _isolate(monkeypatch, tmp_path)
+    monkeypatch.delenv("SIGMAFLOW_SELF_REGISTER", raising=False)
+    c = _auth_client()
     r = c.post(
         "/api/auth/register", json={"username": "eve", "password": "Str0ng!pass"}
     )
     assert r.status_code == 200, r.text
     assert "eve" in science_auth._user_names()
+
+    # 显式关闭后, 新号建不了(已存在的账号不受影响)
+    monkeypatch.setenv("SIGMAFLOW_SELF_REGISTER", "0")
+    r = c.post(
+        "/api/auth/register", json={"username": "mallory", "password": "Str0ng!pass"}
+    )
+    assert r.status_code == 403, r.text
+    assert "mallory" not in science_auth._user_names()
 
 
 def test_register_does_not_reveal_existing_usernames(monkeypatch, tmp_path):

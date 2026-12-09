@@ -204,32 +204,82 @@
   // 登录/注册页: 多用户模式未登录时展示完整页面(非浮层)
   // 登录/注册页: 多用户模式未登录时展示的完整页面(极简单卡设计)
   V.auth = () => {
-    // 自助注册由服务端开关决定(/auth/me 的 register.enabled): 关着时不显示注册页签,
-    // 直接提示"联系管理员创建账号" —— 渗透测试 C3 之后注册默认关闭。
-    const canRegister = !!(CS.state.me && CS.state.me.register && CS.state.me.register.enabled);
-    const tab = canRegister && CS.ui.authTab === 'register' ? 'register' : 'login';
+    // 登录方式全部由服务端下发(/auth/me), 前端只按开关取舍:
+    //   otp          手机验证码(主方式; 未注册的手机号验码后自动建号)
+    //   passwordLogin 账号密码(次要手段, 部署可关)
+    //   sso          统一认证(书生端砚)
+    //   register     自助注册(默认开, PathoSeer 由配置关掉, 只保留登录)
+    const me = CS.state.me || {};
+    const otpOn = !!(me.otp && me.otp.enabled);
+    const pwdOn = !(me.passwordLogin && me.passwordLogin.enabled === false);
+    const ssoOn = !!(me.sso && me.sso.enabled);
+    const canRegister = !!(me.register && me.register.enabled);
     const draft = CS.ui.authDraft || {};
+    // 没配短信通道的部署保持原样(密码为主), 以免登录页退化成不可用
+    const prefer = otpOn ? 'otp' : 'password';
+    let mode = CS.ui.authMode || prefer;
+    if (mode === 'otp' && !otpOn) mode = 'password';
+    if (mode === 'password' && !pwdOn) mode = otpOn ? 'otp' : 'password';
+    if (mode === 'register' && !canRegister) mode = prefer;
+    if (mode === 'register' && !pwdOn) mode = prefer;
+    const otp = CS.ui.otp || (CS.ui.otp = { phone: '', vid: '', until: 0 });
+    const remain = Math.max(0, Math.ceil(((otp.until || 0) - Date.now()) / 1000));
+    const title = mode === 'register' ? '创建你的工作空间' : (mode === 'otp' ? '手机号登录' : '欢迎回来');
+    const sub = mode === 'register'
+      ? '注册一个账号即可开始，会话与配置按账号隔离保存。'
+      : (mode === 'otp' ? '用手机号接收验证码即可登录，未注册的手机号会自动创建账号。' : '登录以访问本机上的科研工作空间。');
+    const tabBtn = (id, label) => {
+      const on = mode === id;
+      return `<button type="button" class="auth-tab${on ? ' active' : ''}" data-action="auth-mode" data-mode="${id}" role="tab" aria-selected="${on}">${label}</button>`;
+    };
+    // 只有一种登录方式时不摆切换条: 一个孤零零的页签比没有更让人困惑
+    const modes = [];
+    if (otpOn) modes.push(tabBtn('otp', '验证码登录'));
+    if (pwdOn) modes.push(tabBtn('password', '账号密码'));
+    if (canRegister && pwdOn) modes.push(tabBtn('register', '注册'));
+    const tabs = modes.length > 1 ? `<div class="auth-tabs" role="tablist">${modes.join('')}</div>` : '';
+    const hint = CS.ui.authHint ? `<p class="auth-hint tiny" id="auth-hint">${e(CS.ui.authHint)}</p>` : '';
+
+    const otpForm = `<form id="auth-form" data-form="auth-otp" autocomplete="on">
+      <div class="field"><label for="auth-phone">手机号</label>
+        <input id="auth-phone" name="phone" type="tel" inputmode="numeric" maxlength="11" required autofocus
+          autocomplete="tel" value="${e(draft.phone || otp.phone || '')}" placeholder="11 位手机号"></div>
+      <div class="field"><label for="auth-code">验证码</label>
+        <div class="auth-code-row">
+          <input id="auth-code" name="code" type="text" inputmode="numeric" maxlength="6" required autocomplete="one-time-code"
+            value="${e(draft.code || '')}" placeholder="6 位数字">
+          <button type="button" class="auth-code-btn" data-action="otp-send"${remain > 0 ? ' disabled' : ''}>${remain > 0 ? `重新获取 ${remain}s` : '获取验证码'}</button>
+        </div></div>
+      ${hint}
+      <button class="auth-submit" type="submit" form="auth-form">登录${i('arrowright', '', 15)}</button>
+    </form>`;
+
+    const pwdForm = `<form id="auth-form" data-form="auth" autocomplete="on">
+      <div class="field"><label for="auth-username">用户名</label>
+        <input id="auth-username" name="username" maxlength="32" required autofocus autocomplete="username" autocapitalize="off" spellcheck="false" value="${e(draft.username || '')}" placeholder="3-32 位字母、数字、- 或 _"></div>
+      <div class="field"><label for="auth-password">密码</label>
+        <input id="auth-password" name="password" type="password" minlength="${mode === 'register' ? '8' : '1'}" maxlength="128" required autocomplete="${mode === 'register' ? 'new-password' : 'current-password'}" value="${e(draft.password || '')}" placeholder="${mode === 'register' ? '至少 8 位，别用常见弱口令' : '输入密码'}"></div>
+      ${mode === 'register' ? `<div class="field"><label for="auth-confirm">确认密码</label><input id="auth-confirm" name="confirm" type="password" minlength="8" maxlength="128" required autocomplete="new-password" placeholder="再输入一次"></div>` : ''}
+      <button class="auth-submit" type="submit" form="auth-form">${mode === 'register' ? '创建账号并进入' : '登录'}${i('arrowright', '', 15)}</button>
+    </form>`;
+
+    const ssoBlock = ssoOn ? `<div class="auth-or">或</div><button type="button" class="auth-sso" data-action="sso-login">${i('shield', '', 17)}实验室统一认证登录</button>` : '';
+    const wechatBlock = CS.state.wechatLogin ? `<div class="auth-or">或</div><button type="button" class="auth-wechat" data-action="wechat-login">${i('wechat', '', 17)}微信扫码登录</button>` : '';
+    const note = canRegister
+      ? (mode === 'register' ? '登录凭据以 PBKDF2 存储，不可逆向还原。' : '登录会话在本机保留 7 天。')
+      : (otpOn ? '本部署只保留登录；用手机号验证码登录时，未注册的号码会自动创建账号。' : '本部署未开放自助注册，账号请联系管理员创建。');
+
     return `<div class="auth-page">
       <div class="auth-glow" aria-hidden="true"></div>
       <section class="auth-wrap">
         <div class="auth-brandmark">${i('dna')}</div>
-        <h1 class="auth-title">${tab === 'register' ? '创建你的工作空间' : '欢迎回来'}</h1>
-        <p class="auth-sub">${tab === 'register' ? '注册一个账号即可开始，会话与配置按账号隔离保存。' : '登录以访问本机上的科研工作空间。'}</p>
-        ${CS.state.me?.sso?.enabled ? `<button type="button" class="auth-sso" data-action="sso-login">${i('shield', '', 17)}实验室统一认证登录</button><div class="auth-or">或</div>` : ''}
-        ${canRegister ? `<div class="auth-tabs" role="tablist">
-          <button type="button" class="auth-tab${tab === 'login' ? ' active' : ''}" data-action="auth-tab" data-tab="login" role="tab" aria-selected="${tab === 'login'}">登录</button>
-          <button type="button" class="auth-tab${tab === 'register' ? ' active' : ''}" data-action="auth-tab" data-tab="register" role="tab" aria-selected="${tab === 'register'}">注册</button>
-        </div>` : ''}
-        <form id="auth-form" data-form="auth" autocomplete="on">
-          <div class="field"><label for="auth-username">用户名</label>
-            <input id="auth-username" name="username" maxlength="32" required autofocus autocomplete="username" autocapitalize="off" spellcheck="false" value="${e(draft.username || '')}" placeholder="3-32 位字母、数字、- 或 _"></div>
-          <div class="field"><label for="auth-password">密码</label>
-            <input id="auth-password" name="password" type="password" minlength="${tab === 'register' ? '8' : '1'}" maxlength="128" required autocomplete="${tab === 'register' ? 'new-password' : 'current-password'}" value="${e(draft.password || '')}" placeholder="${tab === 'register' ? '至少 8 位，别用常见弱口令' : '输入密码'}"></div>
-          ${tab === 'register' ? `<div class="field"><label for="auth-confirm">确认密码</label><input id="auth-confirm" name="confirm" type="password" minlength="8" maxlength="128" required autocomplete="new-password" placeholder="再输入一次"></div>` : ''}
-          <button class="auth-submit" type="submit" form="auth-form">${tab === 'register' ? '创建账号并进入' : '登录'}${i('arrowright', '', 15)}</button>
-        </form>
-        ${CS.state.wechatLogin ? `<div class="auth-or">或</div><button type="button" class="auth-wechat" data-action="wechat-login">${i('wechat', '', 17)}微信扫码登录</button>` : ''}
-        <p class="auth-note tiny muted">${canRegister ? (tab === 'register' ? '登录凭据以 PBKDF2 存储，不可逆向还原。' : '登录会话在本机保留 7 天。') : '本部署未开放自助注册，账号请联系管理员创建。'}</p>
+        <h1 class="auth-title">${title}</h1>
+        <p class="auth-sub">${sub}</p>
+        ${tabs}
+        ${mode === 'otp' ? otpForm : pwdForm}
+        ${ssoBlock}
+        ${wechatBlock}
+        <p class="auth-note tiny muted">${note}</p>
       </section>
       <p class="auth-foot tiny muted">${e(CS.brand)} · 多用户模式</p>
     </div>`;

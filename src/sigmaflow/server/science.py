@@ -2003,15 +2003,24 @@ class ScienceAPI:
             user = _cookie_user(request)
             # 登录页的可选登录方式随身份探测一起下发, 免得登录页先画一次再补按钮
             sso = {"enabled": _sso_enabled()}
-            # 自助注册默认关闭: 登录页据此决定是否显示"注册"页签与建号提示
+            # 登录页据此决定显示哪些登录方式与是否显示"注册"页签:
+            #   otp       手机验证码(主登录方式, 未注册自动注册)
+            #   password  账号密码(次要手段, 部署可关)
+            #   register  自助注册开关(默认开, PathoSeer 由配置关掉)
             from .science_deployment import current as _deploy
+            from .science_otp import otp_public
 
-            reg = {"enabled": _deploy().self_register()}
+            dep = _deploy()
+            reg = {"enabled": dep.self_register()}
+            otp = otp_public()
+            password_login = {"enabled": dep.feature("passwordLogin", True)}
             if not user:
                 return {
                     "mode": "multi",
                     "user": None,
                     "sso": sso,
+                    "otp": otp,
+                    "passwordLogin": password_login,
                     "register": reg,
                     "adminUrl": _post_auth_redirect(request),
                 }
@@ -2035,7 +2044,121 @@ class ScienceAPI:
                     "displayName": display_name,
                 },
                 "sso": sso,
+                "otp": otp,
+                "passwordLogin": password_login,
                 "register": reg,
+            }
+
+        # ---------------------------------------------------- 手机验证码登录
+        @auth_router.post("/otp/send")
+        async def auth_otp_send(payload: _OtpSend, request: Request):
+            """下发短信验证码。
+
+            统一回"验证码已发送", 不暴露该手机号是否已注册(指南第四节)。未注册
+            的手机号在验码那一步自动建号, 所以这里没有"请先注册"的分支。
+            """
+            _check_origin(request)
+            if not _multi_user():
+                raise HTTPException(status_code=400, detail="当前为单用户模式")
+            from .science_otp import (
+                _OtpError,
+                check_quota,
+                normalize_phone,
+                note_sent,
+                otp_enabled,
+                send_otp,
+            )
+
+            if not otp_enabled():
+                raise HTTPException(status_code=503, detail="本部署未启用短信登录")
+            phone = normalize_phone(getattr(payload, "phone", ""))
+            if not phone:
+                raise HTTPException(status_code=400, detail="请输入正确的 11 位手机号")
+            ip = _client_ip(request)
+            allowed, reason = check_quota(phone, ip)
+            if not allowed:
+                raise HTTPException(status_code=429, detail=reason)
+            try:
+                # 上游耗时 1.5s 左右(实测), 必须放线程里, 否则冻住事件循环
+                result = await asyncio.to_thread(send_otp, phone)
+            except _OtpError as exc:
+                raise HTTPException(status_code=502, detail=exc.message)
+            note_sent(phone, ip)
+            return {
+                "sent": True,
+                "verificationId": result["verification_id"],
+                "message": "验证码已发送，请查看短信",
+            }
+
+        @auth_router.post("/otp/verify")
+        async def auth_otp_verify(
+            payload: _OtpVerify, request: Request, response: Response
+        ):
+            """核验验证码并登录; 该手机号没有账号时自动创建。"""
+            _check_origin(request)
+            if not _multi_user():
+                raise HTTPException(status_code=400, detail="当前为单用户模式")
+            from .science_otp import (
+                _OtpError,
+                check_verify_attempt,
+                normalize_phone,
+                otp_enabled,
+                phone_account_name,
+                verify_otp,
+            )
+
+            if not otp_enabled():
+                raise HTTPException(status_code=503, detail="本部署未启用短信登录")
+            phone = normalize_phone(getattr(payload, "phone", ""))
+            if not phone:
+                raise HTTPException(status_code=400, detail="请输入正确的 11 位手机号")
+            verification_id = _clip(
+                str(getattr(payload, "verificationId", "") or ""), 200
+            )
+            code = _clip(str(getattr(payload, "code", "") or "").strip(), 12)
+            if not verification_id or not code:
+                raise HTTPException(status_code=400, detail="请先获取验证码")
+            if not check_verify_attempt(verification_id):
+                raise HTTPException(
+                    status_code=429, detail="验证码错误次数过多，请重新获取验证码"
+                )
+            try:
+                await asyncio.to_thread(verify_otp, phone, verification_id, code)
+            except _OtpError as exc:
+                status = 400 if exc.code == "invalid_code" else 502
+                raise HTTPException(status_code=status, detail=exc.message)
+
+            # 验码通过: 手机号即身份。老号直接登录, 新号自动建号。
+            name = phone_account_name(phone)
+            created = False
+            with _users_registry_guard():
+                if name not in _user_names():
+                    salt = secrets.token_bytes(16)
+                    # 手机号账号不设密码(salt/hash 留空): 它的登录凭据是短信验证码。
+                    # 后台给这类账号设密码即可切换成"验证码 + 密码"双通道。
+                    append_user_record(
+                        name,
+                        {
+                            "salt": "",
+                            "hash": "",
+                            "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                            "phone": phone,
+                            "phoneLinkedAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                        },
+                    )
+                    created = True
+            if created:
+                _ensure_user_data(name)
+            _refresh_session_cookie(response, name)
+            return {
+                "mode": "multi",
+                "user": {
+                    "name": name,
+                    "hasPassword": False,
+                    "displayName": phone[:3] + "****" + phone[-4:],
+                },
+                "created": created,
+                "otp": {"enabled": True},
             }
 
         @auth_router.post("/register")
@@ -2063,6 +2186,15 @@ class ScienceAPI:
                 raise HTTPException(
                     status_code=400,
                     detail="用户名需 3-32 位字母、数字、- 或 _ 开头字母",
+                )
+            # 手机号账号占 ph+11 位号码 这个命名空间: 允许抢注的话, 攻击者可以先用
+            # 受害者的号码注册一个普通账号(密码握在自己手里), 等真人用验证码登录
+            # 时被绑到那个已有账号上。注册侧与管理员建号侧都要拒。
+            from .science_otp import is_phone_account_name as _is_phone_name
+
+            if _is_phone_name(name):
+                raise HTTPException(
+                    status_code=400, detail="该用户名格式保留给手机号账号，请换一个"
                 )
             password = str(payload.password or "")
             weak = _weak_password_error(password)
@@ -2115,6 +2247,15 @@ class ScienceAPI:
             _check_origin(request)
             if not _multi_user():
                 raise HTTPException(status_code=400, detail="当前为单用户模式")
+            from .science_deployment import current as _deploy
+
+            # 账号密码登录是可关闭的次要手段(短信验证码为主)。开着的时候行为不变;
+            # 关掉后连接口一起拒 —— 只藏按钮不算关。
+            if not _deploy().feature("passwordLogin", True):
+                raise HTTPException(
+                    status_code=403,
+                    detail="本部署已关闭账号密码登录，请使用短信验证码或统一认证登录",
+                )
             name = _clip(str(payload.username or "").strip(), 64)
             password = str(payload.password or "")
             ip = _client_ip(request)
@@ -5949,6 +6090,16 @@ class ChatIn(BaseModel):
     runId: Optional[str] = None
     messages: list = []
     planMode: Optional[bool] = None
+
+
+class _OtpSend(BaseModel):
+    phone: str = ""
+
+
+class _OtpVerify(BaseModel):
+    phone: str = ""
+    verificationId: str = ""
+    code: str = ""
 
 
 class _AuthCredentials(BaseModel):

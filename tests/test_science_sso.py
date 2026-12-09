@@ -226,9 +226,14 @@ def test_sso_stays_hidden_without_config(env, monkeypatch):
         "mode": "multi",
         "user": None,
         "sso": {"enabled": False},
-        # 自助注册默认关闭, 登录页据此隐藏注册页签(安全审计 C3)
-        "register": {"enabled": False},
-        "adminUrl": "/admin",
+        # 未配置短信通道时验证码入口隐藏(客户端按 otp.enabled 决定是否显示)
+        "otp": {"enabled": False},
+        # 账号密码是可关闭的次要手段, 默认开着
+        "passwordLogin": {"enabled": True},
+        # 自助注册默认开启(见 test_self_registration_defaults_on_and_can_be_closed);
+        # 注册开着时不再提示"去后台建号", 所以 adminUrl 为 None
+        "register": {"enabled": True},
+        "adminUrl": None,
     }
     assert env.client.get("/api/auth/sso/start").status_code == 503
     assert env.client.post("/api/auth/sso/exchange", json={}).status_code == 503

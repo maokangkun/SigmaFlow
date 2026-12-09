@@ -311,6 +311,20 @@
     if (CS.ui.modal) { app.inert = true; app.setAttribute('aria-hidden', 'true'); }
     syncFavicon();
   };
+  // 验证码按钮倒计时: 只改那一个按钮的文案, 不触发整页重绘
+  // (重绘会把用户正在输入的手机号/验证码框重建, 光标与输入法状态都会丢)
+  let _otpTicker = null;
+  const startOtpTicker = () => {
+    if (_otpTicker) return;
+    _otpTicker = setInterval(() => {
+      const btn = document.querySelector('[data-action="otp-send"]');
+      if (!btn) { clearInterval(_otpTicker); _otpTicker = null; return; }
+      const otp = CS.ui.otp || {};
+      const remain = Math.max(0, Math.ceil(((otp.until || 0) - Date.now()) / 1000));
+      if (remain > 0) { btn.disabled = true; btn.textContent = `重新获取 ${remain}s`; }
+      else { btn.disabled = false; btn.textContent = '获取验证码'; clearInterval(_otpTicker); _otpTicker = null; }
+    }, 1000);
+  };
   CS.bus.addEventListener('render', () => CS.render());
 
   // 服务器状态栏(输入框下方): 轮询 /system, 直接改 DOM 不触发重渲染
@@ -2927,12 +2941,45 @@ CS.liveBlocks = {
       startChat(`【虚拟细胞 · ${m.name}】我正在观察${m.name}的三维结构模型(结构要点: ${m.tags.join('、')})。请回答: ${q}`);
     },
     'toggle-user-menu': () => { CS.ui.userMenu = !CS.ui.userMenu; CS.render(); },
-    'auth-tab': (id, target) => {
-      // 切换登录/注册会重绘表单; 先把已输入的内容存为草稿, 渲染后回填
-      CS.ui.authDraft = { username: document.getElementById('auth-username')?.value || '', password: document.getElementById('auth-password')?.value || '' };
-      CS.ui.authTab = target.dataset.tab === 'register' ? 'register' : 'login';
+    'auth-mode': (id, target) => {
+      // 切换登录方式(验证码/密码/注册)会重绘表单; 先把已输入的内容存为草稿再回填
+      CS.ui.authDraft = {
+        username: document.getElementById('auth-username')?.value || '',
+        password: document.getElementById('auth-password')?.value || '',
+        phone: document.getElementById('auth-phone')?.value || '',
+        code: document.getElementById('auth-code')?.value || '',
+      };
+      const mode = target.dataset.mode;
+      CS.ui.authMode = ['otp', 'password', 'register'].includes(mode) ? mode : 'password';
+      // 兼容旧字段(注册页签曾在 authTab 上)
+      CS.ui.authTab = CS.ui.authMode === 'register' ? 'register' : 'login';
       CS.render();
-      setTimeout(() => document.getElementById('auth-username')?.focus(), 30);
+      const next = CS.ui.authMode === 'otp' ? 'auth-phone' : 'auth-username';
+      setTimeout(() => document.getElementById(next)?.focus(), 30);
+    },
+    'otp-send': async () => {
+      // 前端先校验格式(指南要求): 不合法不发请求, 只在输入框下方提示
+      const phoneEl = document.getElementById('auth-phone');
+      const phone = (phoneEl?.value || '').trim();
+      const hint = msg => { CS.ui.authHint = msg || ''; CS.render(); };
+      if (!/^1\d{10}$/.test(phone)) return hint('请输入正确的 11 位手机号');
+      hint('');
+      const btn = document.querySelector('[data-action="otp-send"]');
+      if (btn) btn.disabled = true;
+      try {
+        const out = await CS.api.request('/auth/otp/send', { method: 'POST', body: JSON.stringify({ phone }) });
+        const otp = CS.ui.otp || (CS.ui.otp = {});
+        otp.phone = phone;
+        otp.vid = out.verificationId || '';
+        otp.until = Date.now() + 60000;   // 与服务端同号冷却一致
+        CS.ui.authHint = '';
+        CS.toast('验证码已发送，请查看短信');
+        CS.render();
+        setTimeout(() => document.getElementById('auth-code')?.focus(), 30);
+        startOtpTicker();
+      } catch (error) {
+        hint((error && error.message) || '验证码发送失败，请稍后再试');
+      }
     },
     'toggle-model-menu': () => { CS.ui.modelMenu = !CS.ui.modelMenu; CS.render(); },
     'toggle-context-menu': () => { CS.ui.contextMenu = !CS.ui.contextMenu; CS.ui.modelMenu = false; CS.render(); },
@@ -4469,6 +4516,26 @@ CS.liveBlocks = {
   });
   document.addEventListener('submit', event => {
     const form=event.target; const type=form.dataset.form; if(!type) return; event.preventDefault();
+    if(type==='auth-otp') {
+      const phone=(document.getElementById('auth-phone')?.value||'').trim();
+      const code=(document.getElementById('auth-code')?.value||'').trim();
+      if(!/^1\d{10}$/.test(phone)){CS.toast('请输入正确的 11 位手机号','error');return;}
+      if(!/^\d{6}$/.test(code)){CS.toast('请输入 6 位验证码','error');return;}
+      const otp=CS.ui.otp||{};
+      // verificationId 以服务端下发为准; 页面刷新后拿不到就要求重新获取
+      if(!otp.vid){CS.toast('请先获取验证码','error');return;}
+      (async () => {
+        try {
+          const out=await CS.api.request('/auth/otp/verify',{method:'POST',body:JSON.stringify({phone,code,verificationId:otp.vid})});
+          CS.ui.otp={phone:'',vid:'',until:0}; CS.ui.authHint=''; CS.ui.authDraft=null; CS.ui.authMode=null;
+          CS.enterAccount(out, out.created ? '账号已创建，欢迎使用。' : '登录成功。');
+          CS.agent.loadModels();
+          CS.agent.loadProjects().then(() => CS.agent.loadConversations());
+          CS.render();
+        } catch(error){ CS.toast((error && error.message) || '登录失败。','error'); }
+      })();
+      return;
+    }
     if(type==='auth') {
       const username=document.getElementById('auth-username').value.trim();
       const password=document.getElementById('auth-password').value;

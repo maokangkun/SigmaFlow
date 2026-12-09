@@ -31,8 +31,11 @@ def test_defaults_when_no_config(monkeypatch):
         "terminal": True,
         "fileUpload": True,
         "admin": True,
-        # 自助注册默认关闭(安全审计 C3)
-        "selfRegister": False,
+        # 自助注册默认开启(管理端旁路已单独收口, 注册放开后新人只是普通用户);
+        # 要"只留登录"的部署用 features.selfRegister: false
+        "selfRegister": True,
+        # 账号密码登录默认开启, 可关(短信验证码为主登录方式)
+        "passwordLogin": True,
         # 硬件信息条默认开启; 不需要展示主机资源的部署可关掉
         "hardwareBar": True,
     }
@@ -63,6 +66,8 @@ def test_full_config(tmp_path, monkeypatch):
     assert d.feature("terminal") is False and d.feature("fileUpload") is True
     # 未显式配置时硬件信息条仍按默认开启下发, 显式 false 才关
     assert d.feature("hardwareBar") is True
+    assert d.feature("passwordLogin") is True
+    assert d.feature("selfRegister") is True
     assert d.admin_enabled() is False
     assert d.system_first_line() == "You are a pathogen expert."
 
@@ -409,3 +414,17 @@ def test_hardware_bar_flag(tmp_path, monkeypatch):
     d = dep.load(_cfg(tmp_path, {"features": {"hardwareBar": False}}))
     assert d.feature("hardwareBar", True) is False
     assert d.public()["features"]["hardwareBar"] is False
+
+
+def test_login_method_switches(tmp_path, monkeypatch):
+    """只保留登录的部署: 关注册 + 关密码登录, 短信/SSO 不受影响。"""
+    monkeypatch.delenv("SIGMAFLOW_DEPLOYMENT", raising=False)
+    d = dep.load(
+        _cfg(tmp_path, {"features": {"selfRegister": False, "passwordLogin": False}})
+    )
+    public = d.public()["features"]
+    assert public["selfRegister"] is False
+    assert public["passwordLogin"] is False
+    # 硬件条等其它开关不受牵连(默认值仍在)
+    assert public["hardwareBar"] is True
+    assert public["fileUpload"] is True
