@@ -46,9 +46,13 @@ _LOGOUT_PATH = "/gw/uaa-be/api/v1/logout/all"
 _LOGIN_PAGE_PATH = "/authentication"
 
 # SSO 回跳是在 redirect 后直接拼 "?code="/"&code=", 不另发 state 参数; 所以
-# 防登录 CSRF 的一次性 state 只能放进 redirect 自身的查询串里随 code 一起回来
+# 防登录 CSRF 的一次性 state 只能放进 redirect 自身的查询串里随 code 一起回来。
+# 服务端的 state 只能防重放; 真正防"把别人引到带 code 的链接上"靠的是把它绑到
+# 发起登录的浏览器(science_auth._bind_oauth_state / _oauth_state_bound, cookie
+# 名后缀 _SSO_STATE_KIND)。
 _STATE_PARAM = "sso_state"
-_STATE_TTL = 600.0
+_SSO_STATE_KIND = "sso"
+_SSO_STATE_TTL = 600.0
 _STATE_LOCK = threading.Lock()
 _STATES: Dict[str, float] = {}
 
@@ -151,7 +155,7 @@ def _sso_issue_state() -> str:
     with _STATE_LOCK:
         for key in [k for k, exp in _STATES.items() if exp < now]:
             _STATES.pop(key, None)
-        _STATES[state] = now + _STATE_TTL
+        _STATES[state] = now + _SSO_STATE_TTL
     return state
 
 
@@ -162,18 +166,23 @@ def _sso_consume_state(state: str) -> bool:
     return bool(expiry and expiry >= time.time())
 
 
-def _sso_login_url(request: Any, settings: dict) -> str:
-    """SSO 登录页地址; 回跳地址里带一次性 state, 换会话时校验。"""
+def _sso_login_url(request: Any, settings: dict) -> Tuple[str, str]:
+    """SSO 登录页地址; 回跳地址里带一次性 state, 换会话时校验.
+
+    返回 (url, state): 调用方把 state 绑到发起浏览器的 cookie 上.
+    """
+    state = _sso_issue_state()
     redirect = (
         _sso_redirect_uri(request, settings)
         + "?"
-        + urllib.parse.urlencode({_STATE_PARAM: _sso_issue_state()})
+        + urllib.parse.urlencode({_STATE_PARAM: state})
     )
     # redirect 原样拼接、不做整体编码: 与官方前端一致(SSO 两种解析方式都兼容)
     client = urllib.parse.quote(settings["client_id"], safe="")
-    return (
+    url = (
         f"{settings['address']}{_LOGIN_PAGE_PATH}?redirect={redirect}&clientId={client}"
     )
+    return url, state
 
 
 # ------------------------------------------------------------ 上游调用
