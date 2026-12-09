@@ -8108,11 +8108,28 @@ def _bind_sandbox_user(user: str) -> None:
     单用户部署(无多用户)不绑: 那时服务进程就是用户自己, 行为与从前一致。
     """
     try:
-        from .science_sandbox import enabled, set_sandbox_user
+        from .science_sandbox import enabled, ensure_account, set_sandbox_user
 
         if not enabled():
             return
-        set_sandbox_user(_sandbox_account_name(user) if _multi_user() else _os_user())
+        if not _multi_user():
+            set_sandbox_user(_os_user())
+            return
+        account = _sandbox_account_name(user)
+        set_sandbox_user(account)
+        # 自助注册的用户第一次进工作空间时系统里还没有 <名>-sf: 现建一个, 否则这条
+        # 请求的每条命令都会退回原生 bash(无隔离)。建不出来只告警(见 ensure_account),
+        # 不影响请求本身。
+        home = ""
+        try:
+            from .science_deployment import current as _deploy
+
+            public = _deploy().public_home()
+            if public:
+                home = os.path.join(public, account[: -len("-sf")])
+        except Exception:  # noqa: BLE001
+            home = ""
+        ensure_account(account, home)
     except Exception:  # noqa: BLE001 —— 沙箱绑定失败不该让整个请求 500
         return
 
@@ -8471,11 +8488,28 @@ def _prime_sandbox_account() -> None:
     多用户部署下服务账号(sigmaflow)自己没有沙箱账号 —— 启动器明确拒绝把服务账号
     当目标, 所以这里只种**单用户**部署的那一份。多用户下每个请求都会
     :func:`_bind_sandbox_user`, 记录随之更新; 进程级兜底留给后台任务线程。
+    多用户部署还要确认 ``sf-account`` 在位: 注册是自助的, 新用户的沙箱身份靠它现建。
     """
     try:
-        from .science_sandbox import enabled, install_for_os_user
+        from .science_sandbox import (
+            account_helper_path,
+            enabled,
+            install_for_os_user,
+        )
 
-        if not enabled() or _multi_user():
+        if not enabled():
+            return
+        if _multi_user():
+            # 自助注册意味着账号随时会多出来 —— 沙箱身份(<名>-sf)得现建。建号脚本
+            # 缺失时每个新用户都会退化成"没有隔离的 shell", 所以在启动时点名。
+            helper = account_helper_path()
+            if not os.path.exists(helper):
+                print(
+                    "[sandbox] 严重: 找不到 %s —— 新注册用户的沙箱身份无法创建, "
+                    "他们的命令会以服务进程身份直接执行(未经隔离)。"
+                    "修法: sudo scripts/sandbox/setup-sandbox.sh" % helper,
+                    flush=True,
+                )
             return
         install_for_os_user()
     except Exception:  # noqa: BLE001 —— 自检永不阻断启动

@@ -102,6 +102,19 @@ sudo -u sigmaflow sudo -n -l | grep -c sf-sandbox     # 应为 2
 `[sandbox] 严重: 沙箱链路自检失败 (rc=…, user=…): …` 写进日志；多用户部署的账号
 按请求绑定，启动阶段不探（日志里会说明跳过原因）。
 
+## 新注册用户的沙箱身份（自动建号）
+
+注册是自助的，新账号第一次进工作空间时系统里并没有 `<名>-sf`。没有它就只能退回
+原生 bash —— 新用户拿到一条**无隔离**的 shell，比"命令失败"更糟。所以：
+
+- `_bind_sandbox_user()` 绑定时调 `ensure_account()`：账号已在系统里就只记缓存；
+  缺了就用 sudoers 里那条 `sf-account` 窄规则现建一个（`--home <publicHome>/<账号>`，
+  2770 属主是它自己），每个进程只试一次，失败只告警、不让请求 500。
+- 多用户部署启动时检查 `sf-account` 在位（不在就打印 `[sandbox] 严重: …` 并给出
+  修法 `sudo scripts/sandbox/setup-sandbox.sh`），因为自助注册随时会让账号变多。
+- 建不出来时命令仍以服务进程身份执行（有 `[sandbox] 严重: …未经隔离` 告警）——
+  这是"可用"与"隔离"之间刻意的取舍，日志里能查到。
+
 ## 应急开关
 
 - `SIGMAFLOW_SANDBOX=0`：三处入口退回原生 bash（行为与改造前完全一致）。

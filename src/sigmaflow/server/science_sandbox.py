@@ -230,6 +230,71 @@ def install_for_os_user() -> str:
     return account
 
 
+_known_accounts: set = set()
+_account_lock = threading.Lock()
+
+#: 准备沙箱身份的 root 侧脚本(sudoers 里与 sf-sandbox 并列的那一条窄规则)。
+ACCOUNT_HELPER = "/usr/local/sbin/sf-account"
+
+
+def account_helper_path() -> str:
+    """``sf-account`` 的路径(``SIGMAFLOW_SANDBOX_ACCOUNT_HELPER`` 可覆盖)。"""
+    return (
+        str(os.environ.get("SIGMAFLOW_SANDBOX_ACCOUNT_HELPER") or "").strip()
+        or ACCOUNT_HELPER
+    )
+
+
+def ensure_account(account: str, home: str = "") -> bool:
+    """确保沙箱账号存在; 缺了就用 sudo 的窄规则建一个(幂等, 每进程只试一次)。
+
+    为什么要自动建: 注册是自助的, 新账号第一次登录时系统里并没有 ``<名>-sf``。
+    没有它, :func:`sandbox_argv` 只能退回原生 bash —— 新用户拿到的是一条**没有隔离**
+    的 shell, 比"命令失败"更糟。``sf-account`` 是部署时装的 root 侧脚本, 只认
+    ``<名>-sf`` 形态并把家目录指到公共根下, 这里直接复用, 不碰系统账号表的其它部分。
+
+    失败(脚本缺失/无 sudo 权限/名字不合法)返回 False, 由调用方决定是否告警 ——
+    绑定本身不能因此让整个请求 500。
+    """
+    if not account:
+        return False
+    if account in _known_accounts:
+        return True
+    exists = False
+    try:
+        import pwd
+
+        pwd.getpwnam(account)
+        exists = True
+    except KeyError:
+        exists = False
+    except Exception:  # noqa: BLE001 —— 查不了就按"需要建"处理
+        exists = False
+    if not exists:
+        helper = account_helper_path()
+        if not os.path.exists(helper):
+            return False
+        sudo = shutil.which("sudo") or "/usr/bin/sudo"
+        argv = [sudo, "-n", helper, "--user", account]
+        if home:
+            argv += ["--home", home]
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+        except Exception as err:  # noqa: BLE001
+            print(f"[sandbox] 建沙箱账号失败({account}): {err}", flush=True)
+            return False
+        if proc.returncode != 0:
+            print(
+                "[sandbox] 建沙箱账号失败(%s): %s"
+                % (account, ((proc.stderr or "") + (proc.stdout or "")).strip()[:200]),
+                flush=True,
+            )
+            return False
+    with _account_lock:
+        _known_accounts.add(account)
+    return True
+
+
 def sandbox_argv(
     command: str,
     *,

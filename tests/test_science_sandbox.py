@@ -23,6 +23,7 @@ def _fresh(monkeypatch):
     monkeypatch.delenv("SIGMAFLOW_SANDBOX", raising=False)
     monkeypatch.delenv("SIGMAFLOW_SANDBOX_RO", raising=False)
     monkeypatch.setattr(sb, "_LAST_BOUND", "")
+    monkeypatch.setattr(sb, "_known_accounts", set())
     sb._SANDBOX_USER.set("")  # 上下文变量不会随 monkeypatch 复位, 每条用例自己清
     sb.reset_cache()
     yield
@@ -179,6 +180,63 @@ def test_last_bound_is_not_cleared_by_reset_token(monkeypatch, tmp_path):
     sb._SANDBOX_USER.reset(token)
     assert sb.sandbox_user() == ""
     assert sb.current_account() == "bob-sf"
+
+
+def test_ensure_account_gives_up_without_helper(monkeypatch, tmp_path):
+    """没有 sf-account 时返回 False(调用方据此告警), 不抛异常。"""
+    monkeypatch.setattr(sb, "account_helper_path", lambda: str(tmp_path / "missing"))
+    import pwd
+
+    def _missing(_name):
+        raise KeyError(_name)
+
+    monkeypatch.setattr(pwd, "getpwnam", _missing)
+    assert sb.ensure_account("newbie-sf", str(tmp_path)) is False
+
+
+def test_ensure_account_creates_once_and_remembers(monkeypatch, tmp_path):
+    """缺账号时调一次 sf-account; 成功后本进程不再重复调(每请求都会走这里)。"""
+    import pwd
+
+    def _missing(_name):
+        raise KeyError(_name)
+
+    monkeypatch.setattr(pwd, "getpwnam", _missing)
+    helper = tmp_path / "sf-account"
+    helper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    monkeypatch.setattr(sb, "account_helper_path", lambda: str(helper))
+
+    calls = []
+
+    class _Proc:
+        returncode = 0
+        stdout = "newbie-sf created"
+        stderr = ""
+
+    def _fake_run(argv, **kwargs):
+        calls.append(argv)
+        return _Proc()
+
+    monkeypatch.setattr(sb.subprocess, "run", _fake_run)
+    assert sb.ensure_account("newbie-sf", str(tmp_path / "home")) is True
+    assert sb.ensure_account("newbie-sf", str(tmp_path / "home")) is True
+    assert len(calls) == 1
+    # 家目录随 --home 传给建号脚本(沙箱账号的家在公共根下)
+    assert calls[0][-2:] == ["--home", str(tmp_path / "home")]
+
+
+def test_ensure_account_skips_when_account_exists(monkeypatch):
+    """账号已在系统里时不调脚本(避免每个请求一次 sudo)。"""
+    import pwd
+
+    class _Entry:
+        pw_name = "old-sf"
+
+    monkeypatch.setattr(pwd, "getpwnam", lambda _n: _Entry())
+    called = []
+    monkeypatch.setattr(sb.subprocess, "run", lambda *a, **k: called.append(a))
+    assert sb.ensure_account("old-sf") is True
+    assert called == []
 
 
 def test_sandbox_user_contextvar_round_trip():
