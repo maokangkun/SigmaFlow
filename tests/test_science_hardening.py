@@ -573,3 +573,35 @@ def test_server_logs_are_admin_only(monkeypatch, tmp_path):
     body = c.get("/api/logs?tail=10").json()
     assert body["lines"] == [] and body["hint"], body
     assert "alice" not in str(body), body
+
+
+def test_own_upload_is_previewable_but_others_secrets_are_not(monkeypatch, tmp_path):
+    """自己的上传暂存目录要能预览; 数据根里的密钥/账号表仍然 403。
+
+    数据根本身通常在 ~/.sigmaflow 下, 所以"家目录点文件一律拒绝"这条规则必须给
+    已放行的暂存目录留豁免 —— 否则刚上传的附件自己都打不开(实测 403)。
+    """
+    _isolate(monkeypatch, tmp_path)
+    from sigmaflow.server import science_fs as fs_mod
+
+    root = tmp_path / "science"
+    up = root / "users" / "alice" / "uploads"
+    up.mkdir(parents=True)
+    mine = up / "note.txt"
+    mine.write_text("hello\n", encoding="utf-8")
+    (root / "session_secret").write_text("topsecret\n", encoding="utf-8")
+
+    resolved = fs_mod._fs_resolve_abs(str(mine), "alice")
+    assert resolved.endswith("note.txt")
+
+    with pytest.raises(HTTPException) as err:
+        fs_mod._fs_resolve_abs(str(root / "session_secret"), "alice")
+    assert err.value.status_code == 403
+
+    # 别人的暂存目录也不行
+    other = root / "users" / "bob" / "uploads"
+    other.mkdir(parents=True)
+    (other / "x.txt").write_text("bob\n", encoding="utf-8")
+    with pytest.raises(HTTPException) as err:
+        fs_mod._fs_resolve_abs(str(other / "x.txt"), "alice")
+    assert err.value.status_code == 403

@@ -1225,7 +1225,7 @@ def user_relative_roots(user: str) -> list:
     return [os.path.realpath(_resolve_user_dir(home_root, user))]
 
 
-def _check_science_data_root(target: str, user: str) -> None:
+def _check_science_data_root(target: str, user: str) -> bool:
     """把落在服务数据根里的路径挡掉(仅多用户模式), 放行例外只有自己的上传暂存目录。
 
     为什么需要它: ``/fs/file`` 有两条路 —— 绝对路径(走 _fs_resolve_abs, 早就有这道
@@ -1237,10 +1237,10 @@ def _check_science_data_root(target: str, user: str) -> None:
     from .science_common import _multi_user, _science_data_root
 
     if not _multi_user():
-        return
+        return False
     root = os.path.realpath(_science_data_root())
     if not (target == root or target.startswith(root + os.sep)):
-        return
+        return False
     try:
         allowed = os.path.realpath(_fs_upload_staging_dir(user, create=False))
     except HTTPException:
@@ -1249,7 +1249,7 @@ def _check_science_data_root(target: str, user: str) -> None:
     if (allowed and target.startswith(allowed + os.sep)) or (
         legacy and target.startswith(legacy + os.sep)
     ):
-        return
+        return True  # 自己的上传暂存目录/旧共享 uploads: 放行
     raise HTTPException(status_code=403, detail="受保护的系统路径")
 
 
@@ -1343,11 +1343,13 @@ def _fs_resolve_abs(rel: str, user: str = "") -> str:
         return target
     # 服务数据根里的凭据与配置对预览通道不可见; 只放行自己的上传暂存目录,
     # 以及改造前共享的 <data_root>/uploads(历史会话里的附件引用仍可预览, 只读旧数据)
-    _check_science_data_root(target, owner)
-    if _is_home_secret(target):
+    staging_ok = _check_science_data_root(target, owner)
+    if not staging_ok and _is_home_secret(target):
         # 家目录里的点文件/点目录(.bash_history、.tailscale、.config/... 里的凭据):
         # 黑名单只列了 .ssh/.aws 等几个, 但渗透测试正是从 .bash_history 里拿到了
         # 明文 Tailscale 认证密钥。规则改为按形态判: 家目录下的隐藏项一律不走预览。
+        # 例外: 上面已判为"自己的上传暂存目录"的路径 —— 数据根本身通常就在
+        # ~/.sigmaflow 下, 否则刚上传的附件自己都预览不了(实测会 403)。
         raise HTTPException(status_code=403, detail="受保护的系统路径")
     return target
 
