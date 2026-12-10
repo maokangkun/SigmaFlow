@@ -20,6 +20,15 @@ os.environ["SIGMAFLOW_MAGPIE_AUTO"] = "0"
 os.environ.setdefault(
     "MAGPIE_HOME", os.path.join(tempfile.gettempdir(), "no-magpie-home-tests")
 )
+# 回环出站按端口放行(science_admin._LOOPBACK_PORTS), 测试里用的 127.0.0.1:1
+# (语义: "肯定连不上的端口", 断言失败路径的 ok=False)必须显式加白 —— 否则保存
+# provider 时就被 400 挡掉, 到不了"尝试连接"那一步。经 files.loopbackPorts 加白
+# 同时也覆盖了该配置项的解析路径。
+os.environ["SIGMAFLOW_DEPLOYMENT"] = os.path.join(
+    os.environ["SIGMAFLOW_SCIENCE_DIR"], "deploy-test.json"
+)
+with open(os.environ["SIGMAFLOW_DEPLOYMENT"], "w", encoding="utf-8") as _fh:
+    _fh.write('{"files": {"loopbackPorts": [1]}}')
 try:
     import sigmaflow.server.science as science_backend
     from sigmaflow.server import science_magpie as _mg
@@ -241,7 +250,7 @@ assert (
         "/api/providers",
         json={
             "name": "vLLM",
-            "baseUrl": "http://127.0.0.1:8001/v1",
+            "baseUrl": "http://127.0.0.1:3425/v1",
             "apiKey": "sk-abc123456789",
         },
     ).json()["provider"]["keyHint"]
