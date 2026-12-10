@@ -1,0 +1,21 @@
+[Unit]
+Description=SigmaFlow restricted egress proxy (SSO only, port 443)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/sf-egress-proxy --bind 127.0.0.1 --port 18743
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+StandardOutput=append:/var/log/sigmaflow/egress-proxy.log
+StandardError=append:/var/log/sigmaflow/egress-proxy.log
+
+[Install]
+WantedBy=multi-user.target

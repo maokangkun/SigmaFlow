@@ -41,6 +41,7 @@ start_ingress() {
 }
 
 start_egress 3425
+start_egress 18743   # SSO 换票: 宿主侧的 sf-egress-proxy 只放行 sso*.openxlab.org.cn:443
 start_ingress 4199 4199
 
 # --network none 下没有 DNS, sudo 每次都会尝试解析自己的主机名并告警

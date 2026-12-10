@@ -21,6 +21,14 @@ WORKDIR /app
 
 COPY pyproject.toml README.md /app/
 ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# 依赖装在 COPY src/ **之前**, 这样改源码不会让这一层失效(每次重建省几分钟)。
+# cryptography: SSO 换票要用 RSA(PKCS#1 v1.5)加密 clientId||secret||时间戳。
+# 它属于 pyproject 的 mods-sign extra, 默认不装 —— 少了它 SSO 登录会在点击时报
+# "服务端缺少 cryptography 库"。
+# 用国内镜像源: 官方 PyPI 在这台机器上只有 ~80KB/s, 装一次要十几分钟(实测超时)。
+ARG PIP_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
+RUN python -m pip install --no-cache-dir -i "$PIP_INDEX" cryptography
 COPY src/ /app/src/
 
 # 服务账号: uid/gid 与宿主一致; 附加组 sf-runner(984) 让服务能读写用户目录

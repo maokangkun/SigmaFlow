@@ -37,6 +37,9 @@ SRC=${SRC:-/data/mkk/github/SigmaFlow/src}
 
 docker rm -f "$NAME" >/dev/null 2>&1 || true
 
+# SSO 换票要访问 sso*.openxlab.org.cn:443: 容器没有网络栈, 唯一通道是容器内
+# 127.0.0.1:18743 -- 由 sf-gw-bridge 桥到宿主 sf-egress-proxy(只放行那两个域名)。
+# no_proxy 覆盖回环, 让模型网关等其它通道照旧直连自己的 unix socket 桥。
 docker run -d --name "$NAME" \
   --network none \
   --restart unless-stopped \
@@ -55,6 +58,10 @@ docker run -d --name "$NAME" \
   -e SIGMAFLOW_MULTI_USER=1 \
   -e SIGMAFLOW_DEPLOYMENT=/data/config.json \
   -e PYTHONPATH=/mnt/src \
+  -e https_proxy=http://127.0.0.1:18743 \
+  -e HTTPS_PROXY=http://127.0.0.1:18743 \
+  -e no_proxy=127.0.0.1,localhost,::1 \
+  -e NO_PROXY=127.0.0.1,localhost,::1 \
   "$IMAGE" --port "$PORT" --config /data/config.json --workers "$WORKERS"
 
 echo "started $NAME (network=none, port $PORT, gpus=all)"
