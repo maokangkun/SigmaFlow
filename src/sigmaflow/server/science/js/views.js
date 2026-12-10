@@ -265,9 +265,6 @@
 
     const ssoBlock = ssoOn ? `<div class="auth-or">或</div><button type="button" class="auth-sso" data-action="sso-login">${i('shield', '', 17)}实验室统一认证登录</button>` : '';
     const wechatBlock = CS.state.wechatLogin ? `<div class="auth-or">或</div><button type="button" class="auth-wechat" data-action="wechat-login">${i('wechat', '', 17)}微信扫码登录</button>` : '';
-    const note = canRegister
-      ? (mode === 'register' ? '登录凭据以 PBKDF2 存储，不可逆向还原。' : '登录会话在本机保留 7 天。')
-      : (otpOn ? '本部署只保留登录；用手机号验证码登录时，未注册的号码会自动创建账号。' : '本部署未开放自助注册，账号请联系管理员创建。');
 
     return `<div class="auth-page">
       <div class="auth-glow" aria-hidden="true"></div>
@@ -279,9 +276,7 @@
         ${mode === 'otp' ? otpForm : pwdForm}
         ${ssoBlock}
         ${wechatBlock}
-        <p class="auth-note tiny muted">${note}</p>
       </section>
-      <p class="auth-foot tiny muted">${e(CS.brand)} · 多用户模式</p>
     </div>`;
   };
 
