@@ -30,6 +30,10 @@ MEM=${MEM:-64g}
 # 与容器化前的线上一致(原 unit 里就是 --workers 16): 分片代理按会话 cookie 把同一
 # 用户钉在一个 worker, 进程内状态(在飞 chat/journal/store 缓存)因此不会被并发写坏。
 WORKERS=${WORKERS:-16}
+# 源码挂载: 镜像里装的是构建那一刻的源码快照, 改代码就得重建镜像(约 5 分钟)。
+# 这里把仓库 src 只读挂进来, 用 PYTHONPATH 盖掉已安装的旧副本 —— 于是"改代码"只需
+# 重启容器(秒级)。依赖/系统包变了才需要重建镜像。
+SRC=${SRC:-/data/mkk/github/SigmaFlow/src}
 
 docker rm -f "$NAME" >/dev/null 2>&1 || true
 
@@ -46,9 +50,11 @@ docker run -d --name "$NAME" \
   -v "$HOME_ROOT:/home/u:rw" \
   -v "$CONFIG:/data/config.json:ro" \
   -v /var/run/sf-bridge:/run/sf-bridge:rw \
+  -v "$SRC:/mnt/src:ro" \
   -e SIGMAFLOW_SCIENCE_DIR=/data/sci \
   -e SIGMAFLOW_MULTI_USER=1 \
   -e SIGMAFLOW_DEPLOYMENT=/data/config.json \
+  -e PYTHONPATH=/mnt/src \
   "$IMAGE" --port "$PORT" --config /data/config.json --workers "$WORKERS"
 
 echo "started $NAME (network=none, port $PORT, gpus=all)"

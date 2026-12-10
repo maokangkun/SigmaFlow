@@ -135,7 +135,13 @@ await fs.cp(path.join(root, 'assets/cell'), path.join(dist, 'cell'), { recursive
 // 虚拟患者素材: PNG/音效 wav 与 Draco 压缩全身器官 GLB(16MB, 页面按需 fetch)
 await fs.cp(path.join(root, 'assets/patient'), path.join(dist, 'patient'), { recursive: true });
 // 站点 logo(/logo.svg, 根部署; /science/logo.svg 由同一 dist 的 StaticFiles 伺服)
-await fs.copyFile(path.join(root, 'assets/logo.svg'), path.join(dist, 'logo.svg'));
+const logoSrc = path.join(root, 'assets/logo.svg');
+const logoDst = path.join(dist, 'logo.svg');
+await fs.copyFile(logoSrc, logoDst);
+// copyFile 会**照抄源文件权限**: 开发机 umask 0007 时源文件是 660, 拷出来的
+// dist/logo.svg 也跟着 660 —— 服务账号(非属主)读不到, 该路由在运行时会挂住
+// (实测: 请求 30s 无响应, 而 /api/health 正常)。dist 是给服务读的, 统一 644。
+await fs.chmod(logoDst, 0o644);
 
 // ---- 构建烙印: 前端展示构建号, 便于确认浏览器跑的是新包 ----
 const buildId = hash8(
