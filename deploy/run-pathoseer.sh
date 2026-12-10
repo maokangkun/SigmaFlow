@@ -27,6 +27,9 @@ CONFIG=${CONFIG:-/home/maokangkun/pathoseer/pathoseer.json}
 PORT=${PORT:-4199}
 CPUS=${CPUS:-16}
 MEM=${MEM:-64g}
+# 与容器化前的线上一致(原 unit 里就是 --workers 16): 分片代理按会话 cookie 把同一
+# 用户钉在一个 worker, 进程内状态(在飞 chat/journal/store 缓存)因此不会被并发写坏。
+WORKERS=${WORKERS:-16}
 
 docker rm -f "$NAME" >/dev/null 2>&1 || true
 
@@ -46,6 +49,6 @@ docker run -d --name "$NAME" \
   -e SIGMAFLOW_SCIENCE_DIR=/data/sci \
   -e SIGMAFLOW_MULTI_USER=1 \
   -e SIGMAFLOW_DEPLOYMENT=/data/config.json \
-  "$IMAGE" --port "$PORT" --config /data/config.json
+  "$IMAGE" --port "$PORT" --config /data/config.json --workers "$WORKERS"
 
 echo "started $NAME (network=none, port $PORT, gpus=all)"

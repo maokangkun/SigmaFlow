@@ -1,0 +1,28 @@
+# PathoSeer Web —— 服务跑在容器里(--network none, 见 deploy/run-pathoseer.sh),
+# 本单元只把对外端口 4121 转发到容器入口桥(宿主 127.0.0.1:4199)。
+#
+# 为什么保留 4121: 用户级 prefix 代理(pathoseer-proxy, 4122)与容器内 nginx(8888)
+# 的上游都指向 4121。把服务搬进容器后仍占同一个对外端口, 上游配置就一行都不用改。
+[Unit]
+Description=PathoSeer Web (port 4121 -> container 4199)
+After=network.target docker.service sf-svc-bridge@4199.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=sigmaflow
+Group=sigmaflow
+LimitNOFILE=1048576
+# 容器由 docker 托管(--restart unless-stopped); 这里先把容器拉起来再开转发,
+# 容器没起来时 socat 会立刻退出, 由 Restart 反复重试。
+ExecStartPre=-/usr/bin/docker start pathoseer
+ExecStart=/usr/bin/socat TCP-LISTEN:4121,bind=127.0.0.1,reuseaddr,fork TCP:127.0.0.1:4199
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+StandardOutput=append:/var/log/sigmaflow/pathoseer-web.log
+StandardError=append:/var/log/sigmaflow/pathoseer-web.log
+
+[Install]
+WantedBy=multi-user.target

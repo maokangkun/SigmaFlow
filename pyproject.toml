@@ -83,6 +83,9 @@ version = {attr = "sigmaflow.version.__version__"}
     "object_info.json",
     "models.json",
     "sigmaflow.json",
+    # 分片模式的会话粘性代理: 由 science_workers.py 用 `node <本文件>` 拉起, 缺了它
+    # 就起不来(容器化部署实测 "Cannot find module .../science_shard_proxy.js")。
+    "science_shard_proxy.js",
 ]
 "sigmaflow.server.comfyui" = [
     "dist/*",

@@ -9,9 +9,11 @@
 # 逐用户隔离丢掉。所以两层: 容器 = 系统边界, sf-sandbox = 用户边界。
 FROM docker.m.daocloud.io/library/python:3.12-slim
 
+# nodejs: 分片模式的会话粘性代理(science_shard_proxy.js)是一个 node 脚本, 线上
+# 就是 `--workers 16` 跑它; 没有 node 时只能退化成单进程, 与线上行为不一致。
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      procps iproute2 ca-certificates tzdata sudo \
+      procps iproute2 ca-certificates tzdata sudo nodejs \
       build-essential util-linux \
  && rm -rf /var/lib/apt/lists/*
 
