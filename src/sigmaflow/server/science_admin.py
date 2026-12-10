@@ -107,8 +107,12 @@ def _check_outbound_url(
             status_code=400, detail=f"{label}不允许指向元数据或链路本地地址"
         )
     # 字面量 IP / localhost 直接判; 写在这儿是为了让表单保存前就拒绝, 不必等一次连接
+    try:
+        _probe_port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    except ValueError:
+        _probe_port = None
     if _host_is_literal(parsed.hostname) and not _egress_allowed(
-        parsed.hostname, parsed.hostname
+        parsed.hostname, parsed.hostname, _probe_port
     ):
         raise HTTPException(
             status_code=400,
@@ -155,8 +159,40 @@ def _ip_is_internal(ip) -> bool:
 #: 允许当作"本机服务"的回环写法(部署里真实使用的形态)。
 _LOOPBACK_FORMS = frozenset({"127.0.0.1", "::1", "0:0:0:0:0:0:0:1", "localhost"})
 
+#: 回环默认放行的端口 —— 只放开部署里真实存在的本机服务, 不给"任意本机端口"。
+#:
+#: 为什么必须按端口: 原来回环一律放行, 于是 `http://127.0.0.1:22` 能探到 SSH banner
+#: (渗透测试 H4 的原始形态), 而 requests 会把 `%31%32%37.0.0.1` 与
+#: `127.0.0.1\@evil.com` 都规范化成 127.0.0.1 —— 编码绕过在这里其实无关紧要,
+#: **回环全放行**才是洞。
+#:
+#:  3425  magpie LLM 网关(模型服务)
+#:  4110  自托管 MCP 入口(patenhv/patenv, 服务自己的端口; 容器里通常等于自身端口)
+#: 80/443 本机反代/静态服务(部署里用 localhost 访问自己的场景)
+_LOOPBACK_PORTS = frozenset({80, 443, 3425, 4110})
 
-def _egress_allowed(host: str, ip_text: str) -> bool:
+
+def _loopback_any_port() -> bool:
+    """部署是否显式允许连本机任意端口(files.loopbackAnyPort), 默认 False。"""
+    try:
+        from .science_deployment import current as _deploy
+
+        return bool(_deploy().loopback_any_port())
+    except Exception:  # noqa: BLE001 —— 配置读不到按"不放开"处理
+        return False
+
+
+def _loopback_extra_ports() -> list:
+    """部署额外放行的本机端口(files.loopbackPorts), 读不到时为空。"""
+    try:
+        from .science_deployment import current as _deploy
+
+        return list(_deploy().loopsback_extra_ports())
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _egress_allowed(host: str, ip_text: str, port: Optional[int] = None) -> bool:
     """出站目标是否放行: 公网 IP 放行; 内网/回环只有显式白名单(或本机服务)放行。
 
     白名单条目可以是 CIDR(按 IP 比)、主机名(按域名比)或 ``:port`` 后缀(按端口限定)。
@@ -174,7 +210,14 @@ def _egress_allowed(host: str, ip_text: str) -> bool:
     # 编码写法一律不享受这条 —— 2130706433 / 0177.0.0.1 / 0x7f.0.0.1 / 127.1 /
     # ::ffff:127.0.0.1 这些没有任何正当部署会用, 唯一用途就是绕过滤器。
     if ip.is_loopback and name in _LOOPBACK_FORMS:
-        return True
+        # 端口粒度: 默认只放本机服务实际监听的端口。没传端口时按"不允许"处理 ——
+        # 调用方必须明确说明要连哪个端口, 免得漏判(默认拒绝比默认放行安全)。
+        if port is None:
+            return False
+        if int(port) in _LOOPBACK_PORTS or int(port) in _loopback_extra_ports():
+            return True
+        # 部署若显式声明"本机任意端口"(files.loopbackAnyPort: true)才整体放开
+        return _loopback_any_port()
     if _is_metadata_host(raw_ip):
         # 云元数据/链路本地: 白名单也不能开 —— 那是凭据通道, 不是内网服务
         return False
@@ -184,13 +227,22 @@ def _egress_allowed(host: str, ip_text: str) -> bool:
         cand = str(entry or "").strip().lower().rstrip(".")
         if not cand:
             continue
-        if "/" in cand:
+        # 条目可带端口限定: "10.20.30.40:8080" / "10.20.0.0/16:443" / "llm.corp:8000"
+        want_port = None
+        entry_host = cand
+        if ":" in cand and not cand.count(":") > 1:  # 排除裸 IPv6
+            head, _, tail = cand.rpartition(":")
+            if tail.isdigit():
+                entry_host, want_port = head, int(tail)
+        if want_port is not None and (port is None or int(port) != int(want_port)):
+            continue
+        if "/" in entry_host:
             try:
-                if ip in ipaddress.ip_network(cand, strict=False):
+                if ip in ipaddress.ip_network(entry_host, strict=False):
                     return True
             except ValueError:
                 continue
-        elif cand == name or (name and cand == name.split(":", 1)[0]):
+        elif entry_host == name or (name and entry_host == name.split(":", 1)[0]):
             return True
     return False
 
@@ -210,6 +262,10 @@ class _GuardedAdapter:
         url = str(getattr(request, "url", "") or "")
         parsed = urllib.parse.urlsplit(url)
         host = str(parsed.hostname or "")
+        try:
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        except ValueError:
+            raise OSError("出站目标端口不合法")
         form, literal_addrs = ssf_netaddr.classify(host)
         if form != "name":
             # 字面量/数字形态: 按解析出的真实 IP 判, 不再走域名白名单。
@@ -217,7 +273,7 @@ class _GuardedAdapter:
             # 而 else 分支对回环无条件放行 → 内网直连。
             if not literal_addrs:
                 raise OSError(f"出站目标无法解析: {host}")
-            if any(not _egress_allowed(host, str(a)) for a in literal_addrs):
+            if any(not _egress_allowed(host, str(a), port) for a in literal_addrs):
                 raise OSError("出站目标不在允许范围内(内网/回环/元数据地址)")
         else:
             try:
@@ -226,7 +282,7 @@ class _GuardedAdapter:
                 raise OSError(f"出站目标无法解析: {host}") from err
             # 任一解析结果落在内网就拒绝(比"任一放行即可"更保守, 挡多 A 记录混投)
             if not resolved or any(
-                not _egress_allowed(host, addr) for addr in resolved
+                not _egress_allowed(host, addr, port) for addr in resolved
             ):
                 raise OSError("出站目标不在允许范围内(解析到内网/回环地址)")
         return self._inner.send(request, **kwargs)

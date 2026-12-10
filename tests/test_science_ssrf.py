@@ -54,9 +54,50 @@ def test_encoded_hosts_are_rejected(host):
 
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])
-def test_canonical_local_service_still_allowed(host):
-    """部署里真实使用的本机写法必须继续放行(内置 MCP / magpie / vLLM 都指向本机)。"""
-    assert A._egress_allowed(host, host) is True
+def test_canonical_local_service_allowed_only_on_known_ports(host):
+    """本机服务按**端口**放行: 部署里真实存在的服务端口可以, 其余一律拒。
+
+    原来回环无条件放行, 于是 http://127.0.0.1:22 能探到 SSH banner; 而 requests
+    会把 %31%32%37.0.0.1 之类规范化成 127.0.0.1 —— 回环全放行本身才是洞。
+    """
+    for port in (80, 443, 3425, 4110):
+        assert A._egress_allowed(host, host, port) is True, (host, port)
+    for port in (22, 6379, 11211, 19099, 8080):
+        assert A._egress_allowed(host, host, port) is False, (host, port)
+    # 不传端口 = 不知道要连哪个服务 = 拒绝(默认拒绝比默认放行安全)
+    assert A._egress_allowed(host, host) is False
+
+
+def test_percent_encoded_loopback_is_blocked_at_runtime():
+    """requests 会把 %31%32%37.0.0.1 规范化成 127.0.0.1（实测打到内网）。
+
+    这类编码在 URL 层看不出来, 靠的是运行时按**规范化后的主机+端口**判定。
+    """
+    import requests
+
+    sess = A._guarded_session(requests.Session())
+    adapter = sess.get_adapter("http://127.0.0.1/")
+    req = requests.Request("GET", "http://%31%32%37.0.0.1:19099/").prepare()
+    with pytest.raises(OSError):
+        adapter.send(req)
+
+
+def test_backslash_userinfo_is_blocked_at_runtime():
+    """`127.0.0.1\@evil.com`: urllib 把主机当 evil.com, requests 却连 127.0.0.1。"""
+    import requests
+
+    sess = A._guarded_session(requests.Session())
+    adapter = sess.get_adapter("http://127.0.0.1/")
+    req = requests.Request("GET", "http://127.0.0.1\\@evil.com:19099/").prepare()
+    with pytest.raises(OSError):
+        adapter.send(req)
+
+
+def test_allowlist_entries_can_pin_a_port(monkeypatch):
+    """ "10.20.30.40:8080" 只放该端口; 裸条目不限端口。"""
+    monkeypatch.setattr(A, "_deploy_egress_allow", lambda: ["10.20.30.40:8080"])
+    assert A._egress_allowed("10.20.30.40", "10.20.30.40", 8080) is True
+    assert A._egress_allowed("10.20.30.40", "10.20.30.40", 8081) is False
 
 
 @pytest.mark.parametrize("host", ["example.com", "pypi.org", "sso.openxlab.org.cn"])

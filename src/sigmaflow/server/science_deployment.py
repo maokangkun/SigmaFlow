@@ -395,6 +395,41 @@ class Deployment:
         raw = self.raw.get("session")
         return bool(isinstance(raw, dict) and raw.get("secureCookies") is True)
 
+    # ---- 回环(本机服务)的出站策略
+    def loopback_any_port(self) -> bool:
+        """是否允许连本机**任意端口**(``files.loopbackAnyPort``), 默认 false。
+
+        默认只放开部署里真实存在的本机服务端口(science_admin._LOOPBACK_PORTS:
+        80/443 反代、3425 magpie 网关、4110 自托管 MCP)。其余端口——尤其是
+        22(SSH)、6379(Redis)、11211(Memcached)——本该由配置显式放行。
+
+        为什么要按端口: 原来回环一律放行, 于是 ``http://127.0.0.1:22`` 能探到
+        SSH banner; 而 requests 会把 ``%31%32%37.0.0.1`` 之类规范化成 127.0.0.1,
+        编码绕过在"回环全放行"面前根本不需要。
+
+        确实需要"本机任意端口"(例如模型服务跑在自定义端口)时, 更精确的做法是
+        用 ``files.egressAllow: ["127.0.0.1:8000"]`` 只开那一个; 整个放开才用
+        这个开关。
+        """
+        raw = (self.raw.get("files") or {}).get("loopbackAnyPort")
+        return raw is True
+
+    def loopsback_extra_ports(self) -> List[int]:
+        """``files.loopbackPorts``: 额外放行的本机端口(逗号分隔或列表)。"""
+        raw = (self.raw.get("files") or {}).get("loopbackPorts")
+        if isinstance(raw, str):
+            items = raw.split(",")
+        elif isinstance(raw, list):
+            items = raw
+        else:
+            return []
+        out: List[int] = []
+        for item in items:
+            text = str(item or "").strip()
+            if text.isdigit() and 0 < int(text) < 65536:
+                out.append(int(text))
+        return out
+
     # ---- 服务端主动出站的地址白名单(H4)
     def egress_allow(self) -> List[str]:
         """额外放行的出站目标(主机名或 CIDR); 默认只允许公网。

@@ -79,6 +79,10 @@ def env(api, monkeypatch, tmp_path):
     monkeypatch.setenv("SIGMAFLOW_MULTI_USER", "1")
     monkeypatch.setenv("SIGMAFLOW_SCIENCE_DIR", str(tmp_path))
     monkeypatch.setenv("SIGMAFLOW_ADMIN_USERS", "boss")
+    # 这组用例把 127.0.0.1:<任意端口> 当作"本机服务"的占位(9/9999 与临时端口),
+    # 检验的是写入权限与密钥不外泄, 不是回环端口策略 —— 所以显式打开"本机任意端口"。
+    # 生产默认是收紧的: 只放开 80/443/3425/4110, 见 science_admin._LOOPBACK_PORTS。
+    monkeypatch.setattr(science_admin, "_loopback_any_port", lambda: True)
     monkeypatch.setenv("ANYSEARCH_API_KEY", "")
     (tmp_path / "users.json").write_text(
         json.dumps(
@@ -333,6 +337,9 @@ def test_concurrent_saves_of_same_config_do_not_corrupt(monkeypatch, tmp_path):
 
 def test_mcp_builtin_headers_dropped_when_origin_changes(monkeypatch):
     """改写内置 MCP(如 anysearch)的 URL 到第三方主机时, 不能附带内置认证头。"""
+    # 本用例考察"换源是否剥离认证头", 用 127.0.0.1:9999 当"另一台主机"的占位,
+    # 与回环端口策略无关 —— 显式打开任意端口(生产默认收紧, 见 _LOOPBACK_PORTS)。
+    monkeypatch.setattr(science_admin, "_loopback_any_port", lambda: True)
     fake_builtin = {
         "anysearch": {
             "url": "https://api.anysearch.com/mcp",
