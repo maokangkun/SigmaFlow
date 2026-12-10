@@ -8545,8 +8545,24 @@ def _probe_sandbox_chain() -> None:
                 flush=True,
             )
             return
-        with _tempfile.TemporaryDirectory(prefix="sf-sandbox-probe-") as probe_dir:
-            # 临时目录属主是服务账号, 沙箱账号写不进去 —— 启动器会以"工作目录不可写"
+        # 探针目录必须在**沙箱覆盖的根**(/home、/data)之下: 启动器把这两个根换
+        # tmpfs, 外面的目录(/tmp 等)在沙箱里根本不存在, 拿它当工作目录会被
+        # `_sandbox_covers` 判成"不适用"而退回原生 bash —— 探针就成了假阴性。
+        # 用个人目录公共根下的一次性目录(部署已把它的属主设成沙箱账号)。
+        base = ""
+        try:
+            from .science_deployment import current as _deploy
+
+            base = _deploy().public_home or ""
+        except Exception:  # noqa: BLE001
+            base = ""
+        if not base or not os.path.isdir(base):
+            # 没配 publicHome(单用户/历史部署): 退回 /data 下的临时目录, 它同样在
+            # 被遮蔽的根之内, 沙箱里能建成。
+            base = "/data" if os.path.isdir("/data") else "/tmp"
+        probe_dir = _tempfile.mkdtemp(prefix=".sf-probe-", dir=base or None)
+        try:
+            # 属主是服务账号, 沙箱账号写不进去 —— 启动器会以"工作目录不可写"
             # 拒绝(rc=67)。探针只关心 --user/sudoers 这条链, 所以显式放开写权限,
             # 免得把一次正常的权限判定报成故障。
             try:
@@ -8555,6 +8571,13 @@ def _probe_sandbox_chain() -> None:
                 pass
             argv = sandbox_argv("true", workdir=probe_dir)
             proc = _subprocess.run(argv, capture_output=True, text=True, timeout=30)
+        finally:
+            try:
+                import shutil as _shutil
+
+                _shutil.rmtree(probe_dir, ignore_errors=True)
+            except Exception:  # noqa: BLE001
+                pass
         if proc.returncode == 0:
             print(f"[sandbox] 自检通过 (user={who or '(未绑定)'})", flush=True)
             return

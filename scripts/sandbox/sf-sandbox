@@ -118,6 +118,8 @@ export SF_CMD="$*"
 export SF_UID="$TARGET_UID"
 export SF_GID="$TARGET_GID"
 export SF_STAGE="$STAGE"
+export SF_TARGET_USER="$TARGET_USER"
+export SF_TARGET_GROUP="$(id -gn -- "$TARGET_USER" 2>/dev/null || echo "$TARGET_USER")"
 export SF_LIB="$LIB_DIR"
 export SF_VENV="$VENV_DIR"
 export SF_HAS_NFT=0
@@ -179,6 +181,43 @@ for d in $SF_RO_LIST; do
   mount -o remount,ro,bind "$d" 2>/dev/null
 done
 
+# ---- 3a) 登录记录与用户表: 宿主的"谁登录过""有哪些账号"不该出现在沙箱里
+#
+# 实测(改造前): `last -n 3` 吐出别人的登录名与来源 IP, `getent passwd` 列出宿主全部
+# 84 个账号, `/var/log/lastlog` 还是 233GB 的稀疏文件。它们落在放行的只读工具链
+# /var 里, 所以逐个用 /dev/null 覆盖 —— **只改本命名空间的视图, 不碰宿主文件**
+# (这正是当初拒绝 `: > logfile` 的原因: 那会清空宿主的审计日志)。
+#
+# 放在所有 bind 之后: /var 在这一步才是"最终视图", 提前遮蔽会被后续 bind 盖掉。
+for f in /var/log/lastlog /var/log/wtmp /var/log/btmp /var/run/utmp; do
+  [ -e "$f" ] && mount --bind /dev/null "$f" 2>/dev/null
+done
+
+# 用户表: 只留沙箱账号自己与必需的系统条目(uid < 100)。同样只在命名空间内生效。
+if [ -r /etc/passwd ]; then
+  awk -F: -v keep="$SF_TARGET_USER" \
+      '$1 == keep || $1 == "root" || $1 == "nobody" || $3 < 100' \
+      /etc/passwd > /tmp/.sf-passwd 2>/dev/null
+  if [ -s /tmp/.sf-passwd ]; then
+    mount --bind /tmp/.sf-passwd /etc/passwd 2>/dev/null
+  fi
+fi
+if [ -r /etc/group ]; then
+  awk -F: -v keep="$SF_TARGET_GROUP" \
+      '$1 == keep || $1 == "root" || $3 < 100' /etc/group > /tmp/.sf-group 2>/dev/null
+  if [ -s /tmp/.sf-group ]; then
+    mount --bind /tmp/.sf-group /etc/group 2>/dev/null
+  fi
+fi
+
+# ---- 3b) 网卡视图: /sys 没跟着进新网络命名空间, 但容器/沙箱里不该看到宿主 46 张卡
+# (/sys 是 sysfs, 不能 bind 单个文件; 用 tmpfs 遮蔽后只留 lo —— 沙箱本来就只有 lo)
+mount -t tmpfs -o mode=755 tmpfs /sys/class/net 2>/dev/null \
+  && mkdir -p /sys/class/net/lo 2>/dev/null
+
+# ---- 4a) 主机名: 用中性名, 不泄露宿主名(它含内网 IP)
+hostname "sf-sandbox" 2>/dev/null || true
+
 # ---- 5) 降权 + 禁止再提权, 工作目录设为用户目录
 cd "$SF_USER_DIR" || exit 76
 exec /usr/bin/setpriv --no-new-privs --clear-groups \
@@ -192,5 +231,10 @@ PREP_EOF
 # 网络策略不在这里做: 沙箱进程以独立 uid 运行, setup-sandbox.sh 已按 uid 装了
 # nft 规则(丢内网/链路本地/回环, 放公网)。放在宿主侧做有三个好处: 公网仍可用
 # (pip/conda/下载数据不受影响)、规则集中一处、沙箱里看不到也改不了。
-exec /usr/bin/unshare -m -p --fork --mount-proc --propagation private --kill-child \
+# 网络与主机名也各自开命名空间:
+#   -n: 没有接口 => 路由表与 /proc/net/* 为空, `ip route` 再也看不到宿主的
+#       bond0/flannel/calico 拓扑; 沙箱因此**没有出网**(依赖请在宿主侧装好)。
+#   -u: 主机名不复用宿主的(它把内网 IP 编进了名字: HOST-10-140-177-74)。
+#   -m -p: 原有的一次性挂载与进程视图。
+exec /usr/bin/unshare -m -p -n -u --fork --mount-proc --propagation private --kill-child \
   /bin/bash -c "$PREP"
