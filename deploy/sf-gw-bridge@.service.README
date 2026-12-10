@@ -1,0 +1,8 @@
+host 侧桥: 容器内 127.0.0.1:<port> 通过挂进来的 unix socket 打到这里, 再拨宿主
+127.0.0.1:<port>。容器 --network none, 所以这是它唯一能到宿主服务的通道, 且只
+连通那一个端口。
+
+安装(每个要放行的端口一条):
+  sudo install -m 644 sf-gw-bridge@.service /etc/systemd/system/
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now sf-gw-bridge@3425.service

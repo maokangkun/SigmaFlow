@@ -1,0 +1,8 @@
+.venv
+node_modules
+tests
+docs
+.git
+**/__pycache__
+*.pyc
+.local-e2e

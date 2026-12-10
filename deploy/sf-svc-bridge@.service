@@ -1,0 +1,22 @@
+[Unit]
+Description=SigmaFlow 服务入口桥: 宿主 127.0.0.1:%i -> 容器 /run/sf-bridge/svc-%i.sock
+Documentation=file:///app/docs/SANDBOX_CONTAINER.md
+After=network.target
+# socket 由容器侧创建, 因此不要求它先存在; 连不上时本次转发失败, 下次请求重试
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=sigmaflow
+Group=sf-runner
+ExecStart=/usr/local/sbin/sf-gw-bridge --mode container --port %i --socket /var/run/sf-bridge/svc-%i.sock
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/run/sf-bridge
+
+[Install]
+WantedBy=multi-user.target

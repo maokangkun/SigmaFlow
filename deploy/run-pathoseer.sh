@@ -1,0 +1,51 @@
+#!/bin/bash
+# 启动 PathoSeer 容器(--network none), 并接入两条 unix socket 桥。
+#
+# 隔离分两层:
+#   容器: 独立 mount/pid/uts/net 命名空间 + **无网络栈** —— 容器里 who/last/ip route/
+#         getent passwd/hostname 都只反映容器自己(实测: 路由表为空、只有 lo、
+#         宿主 84 个账号变 19 个系统账号、主机名是容器名)。
+#   sf-sandbox: 容器内仍有逐用户边界 —— 命令以 <名>-sf 身份在一次性命名空间里跑,
+#        看不到服务自己的文件, 也碰不到彼此。
+# 因此容器需要 5 个 capability: SYS_ADMIN/SYS_CHROOT(建 mount+pid+net 命名空间)、
+# SETUID/SETGID(切到 <名>-sf)、DAC_OVERRIDE(启动器准备挂载点)。容器内 root 只多一条
+# 窄 sudo 规则通往 sf-sandbox/sf-account, 与宿主同口径。
+#
+# apparmor=unconfined: 实测 docker-default 的 AppArmor 策略**禁止 mount**, 即使有
+# SYS_ADMIN 也会 "mount: none already mounted or mount point busy"(实测 rc=32)。
+# 容器内做命名空间隔离必须能 mount, 所以只能放开。代价与收益:
+#   放开的是"容器内 root 能挂载" —— 它只能在**自己的 mount 命名空间**里挂, 容器没有
+#   网络、没有 docker socket、也不持有宿主 CAP_SYS_ADMIN; 越不出容器。
+#   换来的是逐用户隔离(<名>-sf 各自的一次性命名空间)在容器内继续成立。
+set -euo pipefail
+
+NAME=pathoseer
+IMAGE=${IMAGE:-pathoseer:latest}
+SCI=${SCI:-/home/maokangkun/.sigmaflow/pathoseer}
+HOME_ROOT=${HOME_ROOT:-/home/maokangkun/pathoseer-home}
+CONFIG=${CONFIG:-/home/maokangkun/pathoseer/pathoseer.json}
+PORT=${PORT:-4199}
+CPUS=${CPUS:-16}
+MEM=${MEM:-64g}
+
+docker rm -f "$NAME" >/dev/null 2>&1 || true
+
+docker run -d --name "$NAME" \
+  --network none \
+  --restart unless-stopped \
+  --stop-timeout 30 \
+  --cap-add SYS_ADMIN --cap-add SYS_CHROOT \
+  --cap-add SETUID --cap-add SETGID --cap-add DAC_OVERRIDE \
+  --security-opt apparmor=unconfined \
+  --cpus "$CPUS" --memory "$MEM" \
+  --gpus all \
+  -v "$SCI:/data/sci:rw" \
+  -v "$HOME_ROOT:/home/u:rw" \
+  -v "$CONFIG:/data/config.json:ro" \
+  -v /var/run/sf-bridge:/run/sf-bridge:rw \
+  -e SIGMAFLOW_SCIENCE_DIR=/data/sci \
+  -e SIGMAFLOW_MULTI_USER=1 \
+  -e SIGMAFLOW_DEPLOYMENT=/data/config.json \
+  "$IMAGE" --port "$PORT" --config /data/config.json
+
+echo "started $NAME (network=none, port $PORT, gpus=all)"

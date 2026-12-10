@@ -1,0 +1,23 @@
+[Unit]
+Description=SigmaFlow 网关桥(Unix socket) 端口 %i -> 宿主 127.0.0.1:%i
+Documentation=file:///app/docs/SANDBOX_CONTAINER.md
+After=network.target
+
+[Service]
+Type=simple
+User=sigmaflow
+Group=sf-runner
+ExecStart=/usr/local/sbin/sf-gw-bridge --mode host --port %i --socket /var/run/sf-bridge/gw-%i.sock
+Restart=always
+RestartSec=2
+# 只写 socket 目录, 进程本身不需要任何特权
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/run/sf-bridge
+RuntimeDirectory=sf-bridge
+RuntimeDirectoryMode=0750
+
+[Install]
+WantedBy=multi-user.target
