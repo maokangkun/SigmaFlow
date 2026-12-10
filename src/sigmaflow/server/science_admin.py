@@ -6,7 +6,6 @@ import ipaddress
 import json
 import os
 import logging
-import socket
 import threading
 import urllib.parse
 import uuid
@@ -30,6 +29,8 @@ from .science_auth import (
     _internal_token,
     _user_science_root,
 )
+
+from . import ssf_netaddr
 
 
 _BLOCKED_METADATA_HOSTS = frozenset(
@@ -71,14 +72,12 @@ def _is_metadata_host(host: str) -> bool:
         return True
     if h in _BLOCKED_METADATA_HOSTS or h.endswith(".metadata.google.internal"):
         return True
-    raw_ip = h.split("%", 1)[0]
-    try:
-        ip = ipaddress.ip_address(raw_ip)
-    except ValueError:
-        return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    return ip.is_link_local or ip.is_unspecified or str(ip) in _BLOCKED_METADATA_IPS
+    # 用统一解析: 2852039166 / 0xa9fea9fe 这类写法同样是 169.254.169.254
+    for ip in ssf_netaddr.resolve(h):
+        ip = ssf_netaddr.unmap(ip)
+        if ip.is_link_local or ip.is_unspecified or str(ip) in _BLOCKED_METADATA_IPS:
+            return True
+    return False
 
 
 def _check_outbound_url(
@@ -119,12 +118,14 @@ def _check_outbound_url(
 
 
 def _host_is_literal(host: str) -> bool:
-    """True 当主机名本身就是 IP 字面量(含 IPv4-mapped IPv6 与 IPv6 zone)。"""
-    try:
-        ipaddress.ip_address(str(host or "").strip().split("%", 1)[0])
-        return True
-    except ValueError:
-        return False
+    """True 当主机名是**数字形态**(标准写法 + 十进制/八进制/十六进制/省略写法)。
+
+    以前只认 ``ipaddress`` 能解析的标准写法, 于是 ``2130706433`` / ``0177.0.0.1`` /
+    ``0x7f.0.0.1`` / ``127.1`` 都被当成"域名": 表单校验跳过, 运行时走"先解析再判"
+    那条分支, 而那条分支对回环无条件放行 —— 直接把内网访问放了过去。数字形态必须
+    按 IP 严格判定, 见 :func:`ssf_netaddr.is_numeric_host`。
+    """
+    return ssf_netaddr.is_numeric_host(host)
 
 
 def _deploy_egress_allow() -> list:
@@ -151,6 +152,10 @@ def _ip_is_internal(ip) -> bool:
     )
 
 
+#: 允许当作"本机服务"的回环写法(部署里真实使用的形态)。
+_LOOPBACK_FORMS = frozenset({"127.0.0.1", "::1", "0:0:0:0:0:0:0:1", "localhost"})
+
+
 def _egress_allowed(host: str, ip_text: str) -> bool:
     """出站目标是否放行: 公网 IP 放行; 内网/回环只有显式白名单(或本机服务)放行。
 
@@ -160,13 +165,15 @@ def _egress_allowed(host: str, ip_text: str) -> bool:
     """
     name = (host or "").strip().lower().rstrip(".")
     raw_ip = str(ip_text or "").strip().split("%", 1)[0]
-    try:
-        ip = ipaddress.ip_address(raw_ip)
-    except ValueError:
+    addrs = ssf_netaddr.resolve(raw_ip)
+    if not addrs:
         return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    if ip.is_loopback:
+    ip = ssf_netaddr.unmap(addrs[0])
+    # 回环放行**只认规范写法**(见 _LOOPBACK_FORMS): 内置 MCP 入口、magpie/vLLM
+    # 网关在部署里写的就是 127.0.0.1 / localhost。
+    # 编码写法一律不享受这条 —— 2130706433 / 0177.0.0.1 / 0x7f.0.0.1 / 127.1 /
+    # ::ffff:127.0.0.1 这些没有任何正当部署会用, 唯一用途就是绕过滤器。
+    if ip.is_loopback and name in _LOOPBACK_FORMS:
         return True
     if _is_metadata_host(raw_ip):
         # 云元数据/链路本地: 白名单也不能开 —— 那是凭据通道, 不是内网服务
@@ -203,14 +210,18 @@ class _GuardedAdapter:
         url = str(getattr(request, "url", "") or "")
         parsed = urllib.parse.urlsplit(url)
         host = str(parsed.hostname or "")
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        if _host_is_literal(host):
-            if not _egress_allowed(host, host):
+        form, literal_addrs = ssf_netaddr.classify(host)
+        if form != "name":
+            # 字面量/数字形态: 按解析出的真实 IP 判, 不再走域名白名单。
+            # 2130706433 / 0177.0.0.1 / 0x7f.0.0.1 / 127.1 以前落到 else 分支,
+            # 而 else 分支对回环无条件放行 → 内网直连。
+            if not literal_addrs:
+                raise OSError(f"出站目标无法解析: {host}")
+            if any(not _egress_allowed(host, str(a)) for a in literal_addrs):
                 raise OSError("出站目标不在允许范围内(内网/回环/元数据地址)")
         else:
             try:
-                infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
-                resolved = sorted({i[4][0] for i in infos if i and i[4]})
+                resolved = [str(a) for a in ssf_netaddr.resolve(host)]
             except OSError as err:
                 raise OSError(f"出站目标无法解析: {host}") from err
             # 任一解析结果落在内网就拒绝(比"任一放行即可"更保守, 挡多 A 记录混投)

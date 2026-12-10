@@ -33,7 +33,22 @@ import sys
 
 DEFAULT_ALLOW = "sso.openxlab.org.cn:443,sso.staging.openxlab.org.cn:443"
 
-_CONNECT_RE = re.compile(r"^CONNECT\s+([A-Za-z0-9._-]+):(\d+)\s+HTTP/1\.[01]$")
+_CONNECT_RE = re.compile(r"^CONNECT\s+([A-Za-z0-9._:-]+):(\d+)\s+HTTP/1\.[01]$")
+
+# 与 ssf_netaddr 同一套规则(此脚本独立部署在 /usr/local/sbin, 不 import 应用包):
+# inet_aton 认识的 1~4 段数字写法, 每段可为十进制 / 0x 十六进制 / 0 开头八进制。
+_NUM_PART = r"(?:0[xX][0-9a-fA-F]+|0[0-7]*|[0-9]+)"
+_NUMERIC_RE = re.compile(r"^%s(?:\.%s){0,3}\.?$" % (_NUM_PART, _NUM_PART))
+
+
+def _is_numeric_host(host: str) -> bool:
+    """数字形态(含各种进制与省略写法)一律按 IP 判 —— 不允许用名字规则放行。
+
+    CONNECT 目标本来就必须是白名单里的域名, 但如果不认这些写法, 一个
+    `CONNECT 2130706433:443` 会走到"名字不在白名单 → 403", 看似安全; 真正的问题是
+    某些部署会把白名单放宽成 CIDR。这里显式判出来, 让数字形态永远走 IP 分支。
+    """
+    return bool(_NUMERIC_RE.match(str(host or "").strip()))
 
 
 def _pump(a, b):
@@ -84,6 +99,10 @@ class Handler(socketserver.BaseRequestHandler):
             sys.stderr.write("[sf-egress] 拒绝非 CONNECT 请求: %s\n" % line[:80])
             return
         host, port = m.group(1).lower(), int(m.group(2))
+        if _is_numeric_host(host):
+            sock.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+            sys.stderr.write("[sf-egress] 拒绝数字形态目标 %s:%d\n" % (host, port))
+            return
         if "%s:%d" % (host, port) not in self.allow:
             sock.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
             sys.stderr.write("[sf-egress] 拒绝目标 %s:%d(不在白名单)\n" % (host, port))

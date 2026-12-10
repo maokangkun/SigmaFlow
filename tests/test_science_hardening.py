@@ -333,7 +333,10 @@ def test_guarded_session_blocks_a_public_name_that_resolves_internal(
     def fake_getaddrinfo(host, port, *args, **kwargs):
         return [(2, 1, 6, "", ("10.0.0.7", port or 80))]
 
-    monkeypatch.setattr(science_admin.socket, "getaddrinfo", fake_getaddrinfo)
+    # 解析走 ssf_netaddr(统一解析: 各种 IP 编码写法都在那里判), 所以要 patch 它
+    from sigmaflow.server import ssf_netaddr
+
+    monkeypatch.setattr(ssf_netaddr.socket, "getaddrinfo", fake_getaddrinfo)
     with pytest.raises(Exception) as err:
         science_admin._guarded_get("http://innocent.example/v1", timeout=1)
     assert "出站目标" in str(err.value)

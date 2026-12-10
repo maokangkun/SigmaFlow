@@ -12,16 +12,18 @@ magpie("one place to pick every agent's model")在本机以 web 模式常驻时�
 SIGMAFLOW_MAGPIE_AUTO=0 可在服务端整体关闭自动导入。
 """
 
-import ipaddress
 import json
 import os
 import re
 import threading
 import time
+
 import urllib.parse
 import urllib.request
 
 from typing import Optional
+
+from . import ssf_netaddr
 
 URL_ENV = "SIGMAFLOW_MAGPIE_URL"
 AUTO_ENV = "SIGMAFLOW_MAGPIE_AUTO"
@@ -48,32 +50,34 @@ _BLOCKED_METADATA_HOSTS = frozenset(
     {"metadata.google.internal", "metadata.goog", "metadata", "instance-data"}
 )
 _BLOCKED_METADATA_IPS = frozenset({"100.100.100.200", "fd00:ec2::254"})
+#: 允许当作本机的规范写法(与 science_admin._LOOPBACK_FORMS 同一口径)
+_LOOPBACK_FORMS = frozenset({"127.0.0.1", "::1", "0:0:0:0:0:0:0:1", "localhost"})
 
 
 def _is_loopback_host(host: str) -> bool:
+    """是否回环 —— 数字形态(2130706433 等)一并认, 但只认**规范写法**。
+
+    gateway.json 来自本机磁盘, local_only 要求回环。编码写法同样是回环地址,
+    但它们是典型的绕过手法: 这里认出来是为了**拒绝**(见 :func:`normalize_addr`
+    对数值形态的处理), 不是放行。
+    """
     h = (host or "").strip().lower().rstrip(".")
     if h == "localhost":
         return True
-    try:
-        ip = ipaddress.ip_address(h.split("%", 1)[0])
-    except ValueError:
-        return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    return ip.is_loopback
+    addrs = ssf_netaddr.resolve(h)
+    return any(ssf_netaddr.unmap(a).is_loopback for a in addrs)
 
 
 def _is_blocked_host(host: str) -> bool:
     h = (host or "").strip().lower().rstrip(".")
     if not h or h in _BLOCKED_METADATA_HOSTS or h.endswith(".metadata.google.internal"):
         return True
-    try:
-        ip = ipaddress.ip_address(h.split("%", 1)[0])
-    except ValueError:
-        return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    return ip.is_link_local or ip.is_unspecified or str(ip) in _BLOCKED_METADATA_IPS
+    # 数字形态(2852039166 / 0xa9fea9fe)同样是 169.254.169.254, 必须一并拦
+    for addr in ssf_netaddr.resolve(h):
+        ip = ssf_netaddr.unmap(addr)
+        if ip.is_link_local or ip.is_unspecified or str(ip) in _BLOCKED_METADATA_IPS:
+            return True
+    return False
 
 
 def normalize_addr(raw: str, *, local_only: bool = False) -> str:
@@ -99,6 +103,13 @@ def normalize_addr(raw: str, *, local_only: bool = False) -> str:
     except ValueError:
         return ""
     if _is_blocked_host(parsed.hostname):
+        return ""
+    # 编码写法(2130706433 / 0177.0.0.1 / 0x7f.0.0.1 / 127.1 / ::ffff:127.0.0.1)一律拒:
+    # 它们是回环地址, 但没有任何正当配置会这么写, 唯一用途就是绕过滤器。
+    if (
+        ssf_netaddr.is_numeric_host(parsed.hostname)
+        and parsed.hostname.lower().rstrip(".") not in _LOOPBACK_FORMS
+    ):
         return ""
     if local_only and not _is_loopback_host(parsed.hostname):
         return ""
