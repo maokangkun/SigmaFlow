@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <!-- SigmaFlow/PathoSeer 站点 logo: 与应用内双螺旋(DNA favicon / dnaArt 水印 / dna 图标)
+       同一形态与主题色 #7675b5。独立成文件供 /logo.svg 与 /science/logo.svg 伺服。 -->
+  <path d="M9 3C9 17 23 15 23 29M23 3C23 17 9 15 9 29M10 7h12M12 12h8M12 20h8M10 25h12"
+        fill="none" stroke="#7675b5" stroke-width="2" stroke-linecap="round"/>
+</svg>

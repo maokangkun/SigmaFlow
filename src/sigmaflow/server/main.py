@@ -366,6 +366,16 @@ class PipelineServer:
 
             for _p in ("/", "/index.html"):
                 self.app.add_api_route(_p, _science_index, methods=["GET"])
+            # 站点 logo: 根部署下 /logo.svg(与页面 favicon 同形的双螺旋)。
+            # /science/logo.svg 不需要单独路由 —— dist 根的文件由 /science/ 的
+            # StaticFiles 自动伺服; 这里只补根部署(前缀被代理剥掉)那一条。
+            _logo = sci_root / "logo.svg"
+            if _logo.is_file():
+
+                async def _site_logo():
+                    return _FR(str(_logo), media_type="image/svg+xml")
+
+                self.app.add_api_route("/logo.svg", _site_logo, methods=["GET", "HEAD"])
             for _sub in ("a", "vendor", "cell", "patient"):
                 if (sci_root / _sub).is_dir():
                     self.app.add_api_route(

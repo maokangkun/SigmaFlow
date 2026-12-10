@@ -134,6 +134,8 @@ await fs.cp(path.join(root, 'js/vendor/draco'), path.join(dist, 'vendor/draco'),
 await fs.cp(path.join(root, 'assets/cell'), path.join(dist, 'cell'), { recursive: true });
 // 虚拟患者素材: PNG/音效 wav 与 Draco 压缩全身器官 GLB(16MB, 页面按需 fetch)
 await fs.cp(path.join(root, 'assets/patient'), path.join(dist, 'patient'), { recursive: true });
+// 站点 logo(/logo.svg, 根部署; /science/logo.svg 由同一 dist 的 StaticFiles 伺服)
+await fs.copyFile(path.join(root, 'assets/logo.svg'), path.join(dist, 'logo.svg'));
 
 // ---- 构建烙印: 前端展示构建号, 便于确认浏览器跑的是新包 ----
 const buildId = hash8(
