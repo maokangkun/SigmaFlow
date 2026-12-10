@@ -317,8 +317,14 @@ def _atomic_write_json(path: str, payload: Any) -> None:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     try:
-        with open(tmp, "w", encoding="utf-8") as fh:
+        # 0o600: 这些配置里有凭据 —— mcp.json 的 Authorization 头、models.json 的
+        # API key、settings.json 的键值。以前用普通 open() 写(0666 & umask), 在
+        # umask 0007 的机器上落成 664: 同机其他账号能直接读走密钥。
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2)
+        # os.replace 保留目标文件原有权限, 只靠 open 的 mode 纠不回历史宽权限
+        os.chmod(tmp, 0o600)
         os.replace(tmp, path)
     except BaseException:
         try:

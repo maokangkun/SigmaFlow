@@ -324,6 +324,10 @@ def _save_users(users: dict) -> None:
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(users, fh, ensure_ascii=False, indent=2)
+    # os.replace 会**保留目标文件的原有权限**, 所以只靠 open 的 mode 不够:
+    # 老部署上这个文件可能是 664(含密码哈希与盐, 同机其他用户可读)。这里显式收紧,
+    # 一次写入就把历史遗留的宽权限纠回来。
+    os.chmod(tmp, 0o600)
     os.replace(tmp, path)
 
 

@@ -277,7 +277,11 @@ def serve_sharded(port: int, config: Optional[str], workers: int) -> int:
             log_dir = _data_root()
             os.makedirs(log_dir, exist_ok=True)
             log_path = os.path.join(log_dir, f"worker-{idx}.log")
-            log = open(log_path, "ab", buffering=0)
+            # 0o660: 服务(属主)要写, 组(sf-runner)可读便于排查; 不能让组外读 ——
+            # 日志里有请求路径与错误堆栈。用 os.open 显式给 mode: open() 走
+            # 0666 & umask, 在 umask 0007 的机器上会落成 664。
+            log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o660)
+            log = os.fdopen(log_fd, "ab", buffering=0)
             procs.append(subprocess.Popen(cmd, env=env, stdout=log, stderr=log))
         print(
             f"[serve] 分片: listen={port} workers={worker_ports}",
