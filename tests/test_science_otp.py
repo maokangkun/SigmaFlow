@@ -269,3 +269,20 @@ def test_ratelimit_file_is_private_and_hashed(tmp_path, monkeypatch):
     assert allowed is False and "秒后再试" in reason
     # 文件里能查到 otp_* 分组(证明确实记了, 不是根本没写)
     assert "otp_phone_cooldown" in json.loads(raw)
+
+
+def test_wire_phone_uses_e164_with_country_code():
+    """上游要求 "+86 13800138000"(国家码 + 空格), 裸号码会被 400 拒。
+
+    实测: 不带国家码的 11 位号码 -> 400 "does not match regex pattern";
+    带国家码的写法 -> 通过(进入业务校验, 如每日限额)。
+    之前注释写的"SDK 会自动补 +86"只对官方 JS SDK 成立, 我们直连 HTTP。
+    """
+    from sigmaflow.server.science_otp import wire_phone
+
+    assert wire_phone("13800138000") == "+86 13800138000"
+    assert wire_phone("+86 13800138000") == "+86 13800138000"
+    assert wire_phone("8613800138000") == "+86 13800138000"
+    # 非法号码原样透传(由调用方的 normalize_phone 先拒)
+    assert wire_phone("") == ""
+    assert wire_phone("abc") == "abc"

@@ -31,7 +31,14 @@ import socket
 import socketserver
 import sys
 
-DEFAULT_ALLOW = "sso.openxlab.org.cn:443,sso.staging.openxlab.org.cn:443"
+# 白名单只在**部署期**改(容器里的用户看不到也改不了这条通道)。当前放行:
+#   SSO 登录换票 / 短信验证码(WorkBuddy) / OAuth relay
+DEFAULT_ALLOW = (
+    "sso.openxlab.org.cn:443,"
+    "sso.staging.openxlab.org.cn:443,"
+    "user-login-demo-49546.app.workbuddy.host:443,"
+    "www.workbuddy.cn:443"
+)
 
 _CONNECT_RE = re.compile(r"^CONNECT\s+([A-Za-z0-9._:-]+):(\d+)\s+HTTP/1\.[01]$")
 

@@ -123,6 +123,18 @@ def normalize_phone(raw: Any) -> str:
     return text
 
 
+def wire_phone(phone: str) -> str:
+    """本站内部号码(11 位) → 上游要求的 E.164 写法 ``+86 13800138000``。
+
+    上游的校验是"国家码 + 空格 + 号码"(形如 +86 13800138000),
+    裸 ``13800138000`` 会被拒(实测 HTTP 400 "value does not match regex
+    pattern")。之前注释里写的"SDK 会自动补 +86"只对官方 JS SDK 成立: 我们是直连
+    HTTP, 得自己补, 否则整条短信链路永远 502。
+    """
+    text = normalize_phone(phone)
+    return f"+86 {text}" if text else str(phone or "")
+
+
 def check_quota(phone: str, ip: str) -> Tuple[bool, str]:
     """发送前检查四道闸门; 返回 (允许, 拒绝原因给用户看的文案)。
 
@@ -241,7 +253,9 @@ def send_otp(phone: str) -> dict:
     if not settings:
         raise _OtpError("本部署未启用短信登录", 0, "disabled")
     payload = _post(
-        settings, "/v1/verification", {"phone_number": phone, "target": "ANY"}
+        settings,
+        "/v1/verification",
+        {"phone_number": wire_phone(phone), "target": "ANY"},
     )
     vid = str(payload.get("verification_id") or "")
     if not vid:
@@ -269,7 +283,9 @@ def verify_otp(phone: str, verification_id: str, code: str) -> dict:
     session: Optional[dict] = None
     if is_existing is True:
         session = _post(
-            settings, "/v1/signin", {"username": phone, "verification_token": token}
+            settings,
+            "/v1/signin",
+            {"username": wire_phone(phone), "verification_token": token},
         )
     else:
         # signup 可能因"其实已存在"失败 —— 此时回落 signin 一次(仅此一种兜底,
@@ -282,7 +298,9 @@ def verify_otp(phone: str, verification_id: str, code: str) -> dict:
             )
         except _OtpError:
             session = _post(
-                settings, "/v1/signin", {"username": phone, "verification_token": token}
+                settings,
+                "/v1/signin",
+                {"username": wire_phone(phone), "verification_token": token},
             )
     access = str(session.get("access_token") or "")
     if not access:
