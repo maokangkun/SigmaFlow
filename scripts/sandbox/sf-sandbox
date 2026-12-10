@@ -146,6 +146,10 @@ if [ -n "$SF_VENV" ]; then
   mount --bind "$SF_VENV" "$SF_STAGE/venv" || exit 73
 fi
 
+# ---- 1b) /proc: 宿主的 --mount-proc 在容器里不可用(不允许重挂), 这里自己来。
+# 失败也无所谓: 挂载命名空间里的遮蔽与 /proc/net(新网络命名空间里本就为空)都不依赖它。
+mount -t proc proc /proc 2>/dev/null || true
+
 # ---- 2) 遮蔽 /home 与 /data, 再把工具链原样接回
 mount -t tmpfs -o mode=755 tmpfs /home || exit 74
 mount -t tmpfs -o mode=755 tmpfs /data || exit 74
@@ -236,5 +240,21 @@ PREP_EOF
 #       bond0/flannel/calico 拓扑; 沙箱因此**没有出网**(依赖请在宿主侧装好)。
 #   -u: 主机名不复用宿主的(它把内网 IP 编进了名字: HOST-10-140-177-74)。
 #   -m -p: 原有的一次性挂载与进程视图。
-exec /usr/bin/unshare -m -p -n -u --fork --mount-proc --propagation private --kill-child \
-  /bin/bash -c "$PREP"
+# --propagation private 要求能改根挂载点的传播属性: 宿主上可行, 但容器(Docker)里根
+# 是 rprivate 且不可写, 该参数会让 unshare 直接失败
+# ("cannot change root filesystem propagation")。依次降级, 直到某一组能起来:
+#   1) 全参数(宿主)  2) 去 --propagation(容器)  3) 再去 --mount-proc(极端情况)
+# 容器里限制更紧: Docker 的根挂载不可改传播属性, /proc 也不许重挂。所以按
+# "能不能用"依次降级, 并且**把 /proc 的挂载移到 PREP 内部**自己做(带挂载命名空间后
+# 它才可能成功, 失败也不影响遮蔽逻辑 —— /proc/net 路由表在新网络命名空间里本来就空)。
+RUN_OK=0
+for variant in \
+    "-m -p -n -u --fork --mount-proc --propagation private --kill-child" \
+    "-m -p -n -u --fork --propagation unchanged --kill-child" \
+    "-m -p -n -u --fork --mount-proc --kill-child" \
+    "-m -p -n -u --fork --kill-child"; do
+  # shellcheck disable=SC2086
+  if /usr/bin/unshare $variant /bin/bash -c "$PREP"; then RUN_OK=1; break; fi
+  echo "sf-sandbox: 命名空间组合不可用($variant), 换下一个" >&2
+done
+[ "$RUN_OK" -eq 1 ] || { echo "sf-sandbox: 无法建立隔离命名空间" >&2; exit 78; }

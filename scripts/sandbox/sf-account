@@ -14,6 +14,8 @@ CALLER="${SF_SANDBOX_CALLER:-sigmaflow}"
 RUNNER_GROUP="${SF_SANDBOX_GROUP:-sf-runner}"
 NAME=""
 HOME_DIR=""
+FORCE_UID=""
+FORCE_GID=""
 
 die() { echo "sf-account: $*" >&2; exit 64; }
 
@@ -21,6 +23,11 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --user) NAME="${2:-}"; shift 2 ;;
     --home) HOME_DIR="${2:-}"; shift 2 ;;
+    # --uid/--gid: 容器化部署里 uid 不能由容器自己分配 —— 个人目录是宿主 bind 进来的,
+    # 属主是**宿主上那个账号**的 uid; 容器内新分配的号(实测 992 vs 宿主 985)会让
+    # 身份映射与"用户之间互不可写"同时失效。调用方把宿主 uid 传进来。
+    --uid) FORCE_UID="${2:-}"; shift 2 ;;
+    --gid) FORCE_GID="${2:-}"; shift 2 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
@@ -42,11 +49,23 @@ else
     case "$HOME_DIR" in /*) : ;; *) die "--home must be absolute" ;; esac
     mkdir -p "$HOME_DIR" || die "cannot create home"
   fi
+  # 显式给 uid/gid 时用它(容器内必须与宿主一致); 否则按系统默认分配。
+  # 注意 --gid 只能出现一次: 给了 FORCE_GID 就用它, 否则用 sf-runner。
+  if [ -n "$FORCE_UID" ]; then
+    case "$FORCE_UID" in (*[!0-9]*|"") die "invalid --uid" ;; esac
+  fi
+  TARGET_GID="$RUNNER_GROUP"
+  if [ -n "$FORCE_GID" ]; then
+    case "$FORCE_GID" in (*[!0-9]*|"") die "invalid --gid" ;; esac
+    TARGET_GID="$FORCE_GID"
+  fi
+  UID_ARGS=""
+  [ -n "$FORCE_UID" ] && UID_ARGS="--uid $FORCE_UID"
+  # shellcheck disable=SC2086
   useradd --system --create-home --home-dir "${HOME_DIR:-/nonexistent}" \
-          --gid "$RUNNER_GROUP" --shell /bin/bash \
+          $UID_ARGS \
+          --gid "$TARGET_GID" --shell /bin/bash \
           --comment "SigmaFlow sandbox identity" "$NAME" \
-          || useradd --home-dir "${HOME_DIR:-/nonexistent}" --gid "$RUNNER_GROUP" \
-                     --shell /bin/bash --comment "SigmaFlow sandbox identity" "$NAME" \
           || die "useradd failed"
   echo "$NAME created (uid $(id -u "$NAME"))"
 fi
@@ -55,6 +74,10 @@ fi
 if [ -n "$HOME_DIR" ] && [ -d "$HOME_DIR" ]; then
   # 2770: 属主是沙箱账号, 组(sf-runner)可写, setgid 让新建子目录继承组 ——
   # 服务与沙箱账号都能读写, 其他账号一个都进不来(组外无任何权限)
-  chown "$NAME:$RUNNER_GROUP" "$HOME_DIR" && chmod 2770 "$HOME_DIR"
+  # 用**数字 uid:gid**: 容器里 NAME 可能刚建好而 NSS 还没刷新, 名字解析会失败;
+  # 而目录属主要与宿主上那个账号的 uid 一致, 数字口径最可靠。
+  T_UID="${FORCE_UID:-$(id -u -- "$NAME")}"
+  T_GID="${FORCE_GID:-$RUNNER_GROUP}"
+  chown "$T_UID:$T_GID" "$HOME_DIR" && chmod 2770 "$HOME_DIR"
   echo "home ready: $HOME_DIR"
 fi

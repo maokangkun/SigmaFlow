@@ -267,7 +267,71 @@ def test_ensure_account_creates_once_and_remembers(monkeypatch, tmp_path):
     assert sb.ensure_account("newbie-sf", str(tmp_path / "home")) is True
     assert len(calls) == 1
     # 家目录随 --home 传给建号脚本(沙箱账号的家在公共根下)
-    assert calls[0][-2:] == ["--home", str(tmp_path / "home")]
+    # 家目录与 uid 都要传给建号脚本: 容器化部署里 uid 必须以注册表为准
+    assert "--home" in calls[0]
+    assert calls[0][calls[0].index("--home") + 1] == str(tmp_path / "home")
+    assert "--uid" in calls[0]
+
+
+def test_container_mode_narrows_home_to_the_user(monkeypatch, tmp_path):
+    """容器里只挂该用户自己那层目录, 别人的目录不存在 —— 跨用户写不成立。
+
+    宿主上"别人的目录根本不存在"靠的是挂载命名空间; 容器里如果整棵 publicHome
+    都 bind 进来, 这层保护就没了(<名>-sf 同为 sf-runner 组, 可写 2770 的个人目录)。
+    """
+    pub = tmp_path / "home"
+    (pub / "alice" / "proj").mkdir(parents=True)
+    (pub / "bob" / "proj").mkdir(parents=True)
+
+    class _Dep:
+        public_home = str(pub)
+
+    monkeypatch.setattr(sb, "container_mode", lambda: True)
+    import sigmaflow.server.science_deployment as dep_mod
+
+    monkeypatch.setattr(dep_mod, "current", lambda: _Dep())
+
+    # 工作目录在 alice 的项目里 -> 只放行 alice 那一层
+    got = sb.isolate_home(str(pub / "alice" / "proj"))
+    assert got == str(pub / "alice")
+    # 不在 publicHome 之下: 原样返回
+    other = str(tmp_path / "elsewhere")
+    os.makedirs(other, exist_ok=True)
+    assert sb.isolate_home(other) == other
+
+
+def test_isolate_home_is_a_noop_outside_containers(monkeypatch, tmp_path):
+    """宿主部署行为不变: 不检测到容器就不动工作目录。"""
+    monkeypatch.setattr(sb, "container_mode", lambda: False)
+    assert sb.isolate_home(str(tmp_path / "x")) == str(tmp_path / "x")
+
+
+def test_uid_registry_is_stable_and_unique(monkeypatch, tmp_path):
+    """uid 注册表: 同一账号永远拿到同一个号, 不同账号不撞号。
+
+    容器化部署里 uid 就是身份(个人目录属主按宿主 uid), 而容器内 useradd 会按
+    容器自己的序列发号(实测 test-sf 拿到 992, 宿主是 985) —— uid 因此必须由
+    数据根下这份注册表说了算。
+    """
+    monkeypatch.setattr(sb, "account_registry_path", lambda: str(tmp_path / "reg.json"))
+    a1 = sb._reserve_account("alice-sf", "/home/u/alice")
+    b1 = sb._reserve_account("bob-sf", "/home/u/bob")
+    a2 = sb._reserve_account("alice-sf", "/home/u/alice")
+    assert a1["uid"] == a2["uid"]  # 幂等
+    assert a1["uid"] != b1["uid"]  # 不撞号
+    assert a1["uid"] >= sb._ACCOUNT_UID_LO
+
+
+def test_uid_registry_survives_reload(monkeypatch, tmp_path):
+    """注册表落盘: 换进程(容器重启)后同一账号还是同一个 uid。"""
+    path = tmp_path / "reg.json"
+    monkeypatch.setattr(sb, "account_registry_path", lambda: str(path))
+    first = sb._reserve_account("carol-sf", "/home/u/carol")["uid"]
+    on_disk = sb._load_account_registry()
+    assert on_disk["carol-sf"]["uid"] == first
+    # 模拟另一个进程: 清掉进程内缓存后再取
+    monkeypatch.setattr(sb, "_known_accounts", set())
+    assert sb._reserve_account("carol-sf")["uid"] == first
 
 
 def test_ensure_account_skips_when_account_exists(monkeypatch):

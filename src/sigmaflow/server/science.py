@@ -8503,6 +8503,15 @@ def _prime_sandbox_account() -> None:
         if not enabled():
             return
         if _multi_user():
+            # 沙箱账号 uid 注册表: 容器化部署里 uid 就是身份(个人目录属主按宿主
+            # uid), 容器内 useradd 会按自己的序列发号 —— 所以先把本机已有账号补登记
+            # 进数据根那份注册表, 容器才有 uid 可照抄。
+            try:
+                from .science_sandbox import sync_account_registry
+
+                sync_account_registry()
+            except Exception:  # noqa: BLE001 —— 补登记失败不该阻断启动
+                pass
             # 自助注册意味着账号随时会多出来 —— 沙箱身份(<名>-sf)得现建。建号脚本
             # 缺失时每个新用户都会退化成"没有隔离的 shell", 所以在启动时点名。
             helper = account_helper_path()

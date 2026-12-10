@@ -28,6 +28,7 @@
 
 import contextvars
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -291,6 +292,150 @@ def account_helper_path() -> str:
     )
 
 
+#: 沙箱账号 uid 的分配区间。sf-sandbox 拒绝 uid < 100 与 >= 60000, 这里取中段。
+_ACCOUNT_UID_LO = 3000
+_ACCOUNT_UID_HI = 59999
+
+_registry_lock = threading.Lock()
+
+
+def account_registry_path() -> str:
+    """账号注册表位置: ``<science 数据根>/sandbox-accounts.json``。
+
+    为什么需要它: 沙箱账号的 **uid 就是身份**。容器化部署里个人目录是宿主 bind
+    进来的, 属主按宿主那个账号的 uid; 而容器内 ``useradd`` 会按容器自己的序列分配
+    (实测 test-sf 拿到 992, 宿主是 985) —— uid 错位会让"切身份"落到错误的人身上,
+    用户也写不进自己的目录。所以 uid 由**这个文件**说了算, 宿主与容器共用同一份
+    (数据根是同一个 bind), 创建账号时显式传 --uid/--gid。
+    """
+    try:
+        from .science_common import _science_data_root
+
+        root = _science_data_root()
+    except Exception:  # noqa: BLE001
+        root = ""
+    return os.path.join(root, "sandbox-accounts.json") if root else ""
+
+
+def _load_account_registry() -> dict:
+    path = account_registry_path()
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001 —— 坏文件按空处理, 会重建
+        return {}
+
+
+def _save_account_registry(data: dict) -> bool:
+    """原子替换 + 独占锁写入(多 worker / 多进程同时建号时的唯一真相)。"""
+    path = account_registry_path()
+    if not path:
+        return False
+    tmp = path + ".tmp"
+    try:
+        import fcntl
+
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".lock", "a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(data, fh, ensure_ascii=False, indent=1, sort_keys=True)
+                    fh.write("\n")
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, path)
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        return True
+    except Exception as err:  # noqa: BLE001
+        print(f"[sandbox] 写账号注册表失败({path}): {err}", flush=True)
+        return False
+
+
+def _reserve_account(account: str, home: str = "") -> dict:
+    """在注册表里为 account 预留一个 uid/gid; 已有则原样返回。"""
+    with _registry_lock:
+        data = _load_account_registry()
+        entry = data.get(account)
+        if isinstance(entry, dict) and isinstance(entry.get("uid"), int):
+            return entry
+        used = {e.get("uid") for e in data.values() if isinstance(e, dict)}
+        known = {
+            int(e["uid"])
+            for e in data.values()
+            if isinstance(e, dict) and isinstance(e.get("uid"), int)
+        }
+        # 也要避开本机已有账号占用的 uid, 否则 useradd 会冲突
+        try:
+            import pwd
+
+            for item in pwd.getpwall():
+                known.add(int(item.pw_uid))
+        except Exception:  # noqa: BLE001
+            pass
+        uid = _ACCOUNT_UID_LO
+        while uid in known and uid < _ACCOUNT_UID_HI:
+            uid += 1
+        if uid >= _ACCOUNT_UID_HI:
+            return {}
+        # gid 用**组名**而不是新号: 沙箱账号的主组统一是 sf-runner(宿主/容器同为
+        # 984), 组的一致性让"服务可写、同组可读"在两边表现一致。留空表示"让
+        # sf-account 用默认组"。
+        entry = {"uid": uid, "gid": 0, "home": home or "", "account": account}
+        data[account] = entry
+        if not _save_account_registry(data):
+            return {}
+        _ = used
+        return entry
+
+
+def account_identity(account: str) -> dict:
+    """该账号应有的 uid/gid(先查系统, 再查注册表); 都没有时为空 dict。"""
+    try:
+        import pwd
+
+        item = pwd.getpwnam(account)
+        return {"uid": int(item.pw_uid), "gid": int(item.pw_gid)}
+    except Exception:  # noqa: BLE001
+        pass
+    entry = _load_account_registry().get(account)
+    if isinstance(entry, dict) and isinstance(entry.get("uid"), int):
+        return {"uid": int(entry["uid"]), "gid": int(entry.get("gid") or 0)}
+    return {}
+
+
+def sync_account_registry() -> int:
+    """把本机已存在的 ``<名>-sf`` 记进注册表(宿主侧启动时调用), 返回新增条数。
+
+    宿主上账号是部署期建的, 注册表是后加的 —— 先在这里补登记, 容器那边才有 uid 可
+    照抄。容器内则不写(它看到的账号本来就是按注册表建的)。
+    """
+    try:
+        import pwd
+
+        data = _load_account_registry()
+        added = 0
+        for item in pwd.getpwall():
+            name = item.pw_name
+            if not name.endswith("-sf") or name in data:
+                continue
+            data[name] = {
+                "uid": int(item.pw_uid),
+                "gid": int(item.pw_gid),
+                "home": item.pw_dir,
+                "account": name,
+            }
+            added += 1
+        if added and _save_account_registry(data):
+            print(f"[sandbox] 账号注册表补齐 {added} 条", flush=True)
+        return added
+    except Exception:  # noqa: BLE001
+        return 0
+
+
 def ensure_account(account: str, home: str = "") -> bool:
     """确保沙箱账号存在; 缺了就用 sudo 的窄规则建一个(幂等, 每进程只试一次)。
 
@@ -324,6 +469,13 @@ def ensure_account(account: str, home: str = "") -> bool:
         argv = [sudo, "-n", helper, "--user", account]
         if home:
             argv += ["--home", home]
+        # uid/gid 以注册表为准: 容器内 useradd 会按容器自己的序列发号, 与宿主
+        # bind 进来的目录属主对不上(实测 992 vs 985), 身份就会切错人。
+        ident = _reserve_account(account, home)
+        if ident.get("uid"):
+            argv += ["--uid", str(ident["uid"])]
+            if ident.get("gid"):
+                argv += ["--gid", str(ident["gid"])]
         try:
             proc = subprocess.run(argv, capture_output=True, text=True, timeout=30)
         except Exception as err:  # noqa: BLE001
@@ -339,6 +491,53 @@ def ensure_account(account: str, home: str = "") -> bool:
     with _account_lock:
         _known_accounts.add(account)
     return True
+
+
+def container_mode() -> bool:
+    """本进程是否跑在容器里(``/.dockerenv`` 或 cgroup 里有 docker)。"""
+    if os.path.exists("/.dockerenv"):
+        return True
+    try:
+        with open("/proc/1/cgroup", encoding="utf-8") as fh:
+            return "docker" in fh.read()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def isolate_home(workdir: str) -> str:
+    """容器模式: 把"个人目录公共根"换成**该用户自己的目录**再挂。
+
+    容器里如果把整棵 ``<publicHome>`` 挂进来, 每个人的目录都真实存在, 于是
+    ``<名>-sf`` 的主组同为 sf-runner(984) 就能写别人的 ``2770`` 目录 —— 宿主上不成立
+    的跨用户写, 在容器里会成立。这里改成**只挂他自己那一层**:
+
+        <publicHome>/<名>/<项目>  ->  <publicHome>/<名>
+
+    沙箱随后在自己的命名空间里遮蔽 /home /data 并 bind 回工作目录, 别人的目录在
+    容器里根本不挂载, 因此不存在。宿主侧没有这个"整棵挂进来"的问题, 所以只在
+    容器模式启用(检测 /.dockerenv / cgroup), 其余部署行为不变。
+    """
+    if not container_mode():
+        return workdir
+    try:
+        from .science_deployment import current as _deploy
+
+        public = _deploy().public_home
+    except Exception:  # noqa: BLE001
+        public = None
+    if not public or not workdir:
+        return workdir
+    try:
+        real_pub = os.path.realpath(public).rstrip(os.sep)
+        real_wd = os.path.realpath(workdir)
+    except Exception:  # noqa: BLE001
+        return workdir
+    if not real_wd.startswith(real_pub + os.sep):
+        return workdir
+    rest = real_wd[len(real_pub) + 1 :]
+    first = rest.split(os.sep)[0]
+    candidate = os.path.join(real_pub, first)
+    return candidate if os.path.isdir(candidate) else workdir
 
 
 def sandbox_argv(
@@ -360,6 +559,8 @@ def sandbox_argv(
     """
     if not enabled():
         return ["bash", "-c", command]
+    # 容器模式: 只放行该用户自己的那一层个人目录(见 isolate_home)
+    workdir = isolate_home(workdir)
     base = os.path.realpath(workdir or "")
     if not base or not os.path.isdir(base):
         return ["bash", "-c", command]
