@@ -128,6 +128,20 @@ if command -v nft >/dev/null 2>&1; then SF_HAS_NFT=1; fi
 read -r -d '' PREP <<'PREP_EOF'
 set -u
 
+# ---- 0) 传播断言(fail-closed): 本命名空间的挂载事件绝不允许传回宿主。
+# 这段 PREP 会对 /home、/data 之类做 tmpfs 覆盖、对 /etc/passwd 等做 bind ——
+# 若根挂载点是 shared 传播, 这些操作会同步出现在宿主挂载表里(2026-12-11 事故
+# 即此机制: /home 与 /data 被空 tmpfs 顶掉, 整机瘫痪)。
+# unshare 的 --propagation private 在容器里不可用(根是 rprivate 不可写), 所以
+# 这里自己兜底: 先强制设为 rprivate, 再读内核的挂载传播状态校验; 校验不过立即
+# 退出 —— 宁可沙箱起不来, 也不许带着共享传播往下走。
+mount --make-rprivate / 2>/dev/null || true
+_prop=$(findmnt -no PROPAGATION / 2>/dev/null || echo unknown)
+if [ "$_prop" = "shared" ] || [ "$_prop" = "unknown" ]; then
+  echo "sf-sandbox: 根挂载传播为 $_prop —— 拒绝运行(防宿主挂载表被污染)" >&2
+  exit 90
+fi
+
 # ---- 1) 借道: 先把放行子树 bind 到暂存点(原路径此刻还可见)
 mkdir -p "$SF_STAGE"
 i=0
@@ -198,20 +212,44 @@ for f in /var/log/lastlog /var/log/wtmp /var/log/btmp /var/run/utmp; do
 done
 
 # 用户表: 只留沙箱账号自己与必需的系统条目(uid < 100)。同样只在命名空间内生效。
-if [ -r /etc/passwd ]; then
-  awk -F: -v keep="$SF_TARGET_USER" \
-      '$1 == keep || $1 == "root" || $1 == "nobody" || $3 < 100' \
-      /etc/passwd > /tmp/.sf-passwd 2>/dev/null
-  if [ -s /tmp/.sf-passwd ]; then
-    mount --bind /tmp/.sf-passwd /etc/passwd 2>/dev/null
-  fi
+#
+# 临时文件**不能放在 /tmp**: 那是全局可写目录, root 写下的固定名文件会以 644
+# 留在原地, 任何本机用户都能读到账号名清单; 而且"root 对固定路径做重定向"本身
+# 依赖内核的 protected_regular/protected_symlinks 才不至于被他人预置的符号链接
+# 带偏 —— 不该让正确性依赖 sysctl 默认值。
+# 改放 $SF_STAGE 下的私有目录: root:root 0755, 只有 root 能创建/写入。
+# 写完立刻 bind 到 /etc/*, 随即删掉源文件 —— bind mount 持有 inode 引用, 删掉
+# 之后挂载照样有效, 于是宿主机磁盘上**不留任何副本**(trap 只是早退时的兜底)。
+SF_TMPDIR=$(mktemp -d "$SF_STAGE/tmp.XXXXXX" 2>/dev/null) || SF_TMPDIR=""
+if [ -n "$SF_TMPDIR" ]; then
+  # shellcheck disable=SC2064
+  trap 'rm -rf "$SF_TMPDIR"' EXIT INT TERM
+  # 目录 0700: 只有 root 能进得去 —— 这是本改动的安全边界。
+  # 文件本身必须 0644: bind 到 /etc/passwd 后, 沙箱内的目标 uid 要能读它
+  # (先前误设 umask 077 导致沙箱内 getent passwd 全部失败, 已回退)。
+  chmod 0700 "$SF_TMPDIR"
+  umask 022
 fi
-if [ -r /etc/group ]; then
-  awk -F: -v keep="$SF_TARGET_GROUP" \
-      '$1 == keep || $1 == "root" || $3 < 100' /etc/group > /tmp/.sf-group 2>/dev/null
-  if [ -s /tmp/.sf-group ]; then
-    mount --bind /tmp/.sf-group /etc/group 2>/dev/null
+if [ -n "$SF_TMPDIR" ]; then
+  if [ -r /etc/passwd ]; then
+    awk -F: -v keep="$SF_TARGET_USER" \
+        '$1 == keep || $1 == "root" || $1 == "nobody" || $3 < 100' \
+        /etc/passwd > "$SF_TMPDIR/passwd" 2>/dev/null
+    if [ -s "$SF_TMPDIR/passwd" ]; then
+      mount --bind "$SF_TMPDIR/passwd" /etc/passwd 2>/dev/null \
+        && rm -f "$SF_TMPDIR/passwd"
+    fi
   fi
+  if [ -r /etc/group ]; then
+    awk -F: -v keep="$SF_TARGET_GROUP" \
+        '$1 == keep || $1 == "root" || $3 < 100' /etc/group > "$SF_TMPDIR/group" 2>/dev/null
+    if [ -s "$SF_TMPDIR/group" ]; then
+      mount --bind "$SF_TMPDIR/group" /etc/group 2>/dev/null \
+        && rm -f "$SF_TMPDIR/group"
+    fi
+  fi
+  # 源文件都删了, 目录本身也可以收掉; 留着也无害(下一次 mktemp 用新名字)
+  rmdir "$SF_TMPDIR" 2>/dev/null || true
 fi
 
 # ---- 3b) 网卡视图: /sys 没跟着进新网络命名空间, 但容器/沙箱里不该看到宿主 46 张卡
@@ -242,15 +280,21 @@ PREP_EOF
 #   -m -p: 原有的一次性挂载与进程视图。
 # --propagation private 要求能改根挂载点的传播属性: 宿主上可行, 但容器(Docker)里根
 # 是 rprivate 且不可写, 该参数会让 unshare 直接失败
-# ("cannot change root filesystem propagation")。依次降级, 直到某一组能起来:
-#   1) 全参数(宿主)  2) 去 --propagation(容器)  3) 再去 --mount-proc(极端情况)
-# 容器里限制更紧: Docker 的根挂载不可改传播属性, /proc 也不许重挂。所以按
-# "能不能用"依次降级, 并且**把 /proc 的挂载移到 PREP 内部**自己做(带挂载命名空间后
-# 它才可能成功, 失败也不影响遮蔽逻辑 —— /proc/net 路由表在新网络命名空间里本来就空)。
+# ("cannot change root filesystem propagation")。
+#
+# *** 教训(2026-12-11 事故): 原来的降级链第 2 档是 --propagation unchanged ——
+# "保留宿主传播属性"。宿主根挂载是 shared(systemd 默认)时, 沙箱内对 /home、/data
+# 的 tmpfs 覆盖会**同步传播回宿主挂载表**, 顶掉真实数据, 整机瘫痪。而降级链
+# "失败就换更弱的变体"让一次偶发挂载失败就能落到这一档 —— fail-open。
+# 现在的规则: 传播只许收紧, 不许放松。***
+#   1) 全参数(宿主): --propagation private
+#   2) 无该参数(容器, Docker 根已是 rprivate): 由 PREP 开头的 mount --make-rprivate /
+#      兜底 + 显式校验(见 PREP 第 1 步), 校验不过立即退出, 绝不带着共享传播往下走
+#   3) 再去 --mount-proc(极端情况), 传播处理同上
+# --propagation unchanged 一档已删除。
 RUN_OK=0
 for variant in \
     "-m -p -n -u --fork --mount-proc --propagation private --kill-child" \
-    "-m -p -n -u --fork --propagation unchanged --kill-child" \
     "-m -p -n -u --fork --mount-proc --kill-child" \
     "-m -p -n -u --fork --kill-child"; do
   # shellcheck disable=SC2086
