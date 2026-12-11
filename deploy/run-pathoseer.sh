@@ -40,6 +40,13 @@ docker rm -f "$NAME" >/dev/null 2>&1 || true
 # SSO 换票要访问 sso*.openxlab.org.cn:443: 容器没有网络栈, 唯一通道是容器内
 # 127.0.0.1:18743 -- 由 sf-gw-bridge 桥到宿主 sf-egress-proxy(只放行那两个域名)。
 # no_proxy 覆盖回环, 让模型网关等其它通道照旧直连自己的 unix socket 桥。
+#
+# SIGMAFLOW_MAGPIE_URL: 这条桥把容器内 127.0.0.1:3425 转到宿主同端口(见
+# gw-bridge.py): 容器里看到的地址与宿主一致, 服务配置不用改。但服务发现网关有两条
+# 来源 —— 该环境变量, 或 ~/.config/magpie/gateway.json; 容器 HOME=/var/lib/sigmaflow
+# 下没有那个文件, 宿主那份也挂不进来。缺了它就会退化成"未找到 magpie 网关",
+# 模型目录探测失败 -> 新用户自动导入不执行 -> 模型列表为空(输入框只剩占位模型,
+# 上下文用量环因 models.length===0 整个不渲染)。
 docker run -d --name "$NAME" \
   --network none \
   --restart unless-stopped \
@@ -58,6 +65,7 @@ docker run -d --name "$NAME" \
   -e SIGMAFLOW_MULTI_USER=1 \
   -e SIGMAFLOW_DEPLOYMENT=/data/config.json \
   -e PYTHONPATH=/mnt/src \
+  -e SIGMAFLOW_MAGPIE_URL=http://127.0.0.1:3425 \
   -e https_proxy=http://127.0.0.1:18743 \
   -e HTTPS_PROXY=http://127.0.0.1:18743 \
   -e no_proxy=127.0.0.1,localhost,::1 \

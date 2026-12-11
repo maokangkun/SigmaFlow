@@ -1282,7 +1282,9 @@
   };
 
 V.ctxRing = () => {
-    if (!CS.ui.modelsLoaded || !CS.ui.models.length) return '';
+    // 只按"模型列表是否取到"决定显隐: 列表为空(新账号还没来得及导入网关模型)
+    // 不该让用量环消失 —— 窗口大小有 131072 的回退值, 环照常可用。
+    if (!CS.ui.modelsLoaded) return '';
     const u = CS.contextUsage();
     const level = u.pct >= 90 ? 'danger' : u.pct >= 60 ? 'warn' : 'ok';
     const R = 9, C = 2 * Math.PI * R;
