@@ -425,14 +425,6 @@ html:has(.auth-page){scrollbar-gutter:auto}
 .ctx-label{flex:1}
 .ctx-val{color:var(--ink);font-variant-numeric:tabular-nums;font-weight:500}
 
-/* 窄屏: composer 工具行换行, 圆环只保留图标避免挤压模型按钮 */
-@media(max-width:600px){
-  .composer-toolbar{flex-wrap:wrap}
-  .composer-tools{order:2;width:100%}
-  .ctx-ring-btn{padding:7px;gap:0}
-  .ctx-pct{display:none}
-  .ctx-pop{right:auto;left:0}
-}
 /* Agent 工具设置: 每条工具一行, 标签与标题左对齐, 右侧启用开关; 参数为带高亮的多行编辑框 */
 .tool-setting-row{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;padding:14px 0;border-bottom:1px solid var(--line-soft)}
 .tool-setting-row:last-child{border-bottom:none}
@@ -1241,13 +1233,6 @@ html[data-motion="reduced"] #anchor-tip{display:none}
 .sfm-view-host .sfm-state[data-state='partially-enabled'],.sfm-view-host .sfm-state[data-state='loading']{background:var(--amber-bg);color:var(--amber)}
 .sfm-view-host .sfm-id{color:var(--faint)}
 
-/* 输入框右下的模型选择按钮: 长模型名会挤压/越过发送按钮 —— 限制宽度、
-   名字单行省略; 只作用于输入框(.composer-submit)内, 设置页的 dd-toggle
-   复用了 .model-select-btn, 不能一并收紧 */
-.composer-submit .model-select{max-width:190px;min-width:0}
-.composer-submit .model-select-btn{min-width:0;max-width:100%}
-.composer-submit .model-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex-shrink:1;min-width:0}
-
 /* ---------- 管理后台 (#/admin) ---------- */
 /* 信息密度比科研页高: 统计卡一行排开, 图表用纯 CSS 柱状, 表格贴满容器宽度 */
 .admin-page .toolbar{margin-bottom:14px}
@@ -1274,3 +1259,52 @@ html[data-motion="reduced"] #anchor-tip{display:none}
 .admin-spark{position:relative;height:44px;border-radius:6px;background:var(--inset);overflow:hidden;display:flex;align-items:flex-end}
 .admin-sparkline{width:100%;height:100%}
 .admin-spark .tiny{position:absolute;right:8px;top:4px}
+
+/* ========== 输入框工具行(composer)布局 ==========
+   窄屏下发送按钮、再窄时模型选择框曾被挤出输入框。根因有两条:
+   1) 两侧内容都是"不可压缩"的: 模型 chip 虽有 max-width, 但挂在不收缩的
+      .composer-submit 里, 整行超宽时只能溢出面版;
+   2) 同一属性的声明散落在文件不同位置, 靠后的同优先级规则会压掉媒体查询里的
+      窄屏档(例如末尾的 max-width:190px 会盖掉窄屏的 104px)。
+   所以这里统一收敛为一处, 并且"基规则在前、窄屏档在后"——顺序即优先级。
+   策略: 提交区(圆环/模型/发送)可收缩但名字先省略; 工具行让位并换行。 */
+
+/* 长模型名: 限宽 + 单行省略; 只作用于输入框内, 设置页复用 .model-select-btn
+   的下拉不受影响 */
+.composer-submit .model-select{max-width:190px;min-width:0}
+.composer-submit .model-select-btn{min-width:0;max-width:100%}
+.composer-submit .model-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex-shrink:1;min-width:0}
+
+/* 优先级: 先让模型名省略/收缩, 实在放不下才换行。
+   注意 flex 的换行判定用的是"假设宽度"(不先试收缩), 所以工具栏默认不换行,
+   只有在窄面板档位里才显式允许换行(见下面的容器查询)。 */
+.composer{container-type:inline-size}
+.composer-tools{flex:1 1 auto;min-width:0;flex-wrap:wrap}
+.composer-tools .btn{flex:0 0 auto}
+.composer-submit{flex:0 1 auto;min-width:0;margin-left:auto}
+.composer-submit .model-select{flex:0 1 auto;min-width:56px}
+.composer-submit .send-button,.composer-submit .ctx-use{flex:0 0 auto}
+
+/* 面板宽度不足: 工具行独占一行, 提交区右对齐落到下一行。
+   阈值 640px 取自实测: 工具行 6 个按钮自然宽 ≈422px, 提交区(环 32 + 模型 + 发送 35)
+   在模型名还有 ≈120px 可读宽度时约 205px, 加上 12px 间距 —— 再窄就该换行了。
+   按**输入框自身宽度**判定, 不按视口: 输入框嵌在有自身宽度的容器里
+   (首页上限 780px, 会话页另算), 视口窄不等于面板窄。 */
+@container (max-width:640px){
+  .composer-toolbar{flex-wrap:wrap}
+  .composer-tools{flex:1 1 100%}
+  .ctx-pct{display:none}
+  .ctx-ring-btn{padding:7px;gap:0}
+  .ctx-pop{right:auto;left:0}
+}
+
+/* 更窄(手机面板): 工具按钮与模型 chip 再收紧一档 */
+@container (max-width:460px){
+  .composer-tools{gap:6px}
+  .composer-tools .btn{padding:6px 8px;min-height:29px;font-size:10px;gap:5px}
+  .composer-tools .btn .icon{width:12px;height:12px}
+  .composer-tools .btn:first-child{display:none}
+  .composer-submit .model-select{max-width:104px}
+  .composer-submit .model-select-btn{font-size:10px;padding:6px 8px;min-height:29px;gap:5px}
+  .send-button{width:31px;height:31px}
+}
