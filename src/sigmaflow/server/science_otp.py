@@ -219,20 +219,50 @@ def _post(settings: dict, path: str, body: dict) -> dict:
         detail = ""
         try:
             payload = json.loads(exc.read(4096).decode("utf-8", "replace"))
-            detail = str(
-                (payload.get("error") or {}).get("message")
-                or payload.get("message")
-                or payload.get("error_description")
-                or ""
-            )
         except Exception:  # noqa: BLE001
-            detail = ""
+            payload = {}
+        if isinstance(payload, dict):
+            # 上游把 error 有时给成字符串(如 "invalid_argument"), 有时给成对象;
+            # error_description / message 才是可读原因。以前只按 dict 取,
+            # 遇到字符串就整段丢掉, 于是所有失败都被归成"短信服务暂时不可用"。
+            err = payload.get("error")
+            if isinstance(err, dict):
+                detail = str(err.get("message") or err.get("code") or "")
+            elif isinstance(err, str):
+                detail = err
+            detail = (
+                str(payload.get("error_description") or "")
+                or str(payload.get("message") or "")
+                or detail
+            )
         low = detail.lower()
+        # 验码失败(码不对/过期): 只有这类才该告诉用户"验证码不正确"
         if exc.code in (400, 401, 422) and (
-            "code" in low or "otp" in low or "verification" in low or "invalid" in low
+            "verification code" in low
+            or "验证码" in detail
+            or "otp" in low
+            or "does not match" in low
         ):
             raise _OtpError("验证码不正确或已过期", exc.code, "invalid_code")
-        raise _OtpError("短信服务暂时不可用，请稍后再试", exc.code, "upstream")
+        # 账号已存在: signup 对老号回 ALREADY_EXISTS("user +86 ... 已存在")。
+        # 这是正常分支(老用户登录), 由 verify_otp 回落 signin, 不该当失败。
+        if "already exists" in low or "已存在" in detail:
+            raise _OtpError("账号已存在", exc.code, "already_exists")
+        # 账号不存在: signin 对新号回 404 —— 这不是"服务不可用", 也不能泄露注册状态,
+        # 归类成"该手机号尚未注册", 由调用方决定展示成什么。
+        if exc.code == 404 or "not exist" in low or "not found" in low:
+            raise _OtpError("该手机号尚未注册", exc.code, "not_registered")
+        # 撞限额: 平台侧回 FAILED_PRECONDITION / LimitExceeded, 文案要说人话
+        if "limit" in low or "exceeded" in low:
+            raise _OtpError(
+                "该手机号今日验证码次数已达上限，请明天再试", exc.code, "limit"
+            )
+        # 其余(含参数错误)保留可诊断的信息, 不再一律说"服务不可用"
+        raise _OtpError(
+            "登录失败，请稍后再试" + (f"（{detail[:80]}）" if detail else ""),
+            exc.code,
+            "upstream",
+        )
     except Exception:  # noqa: BLE001 —— 网络/DNS/超时
         raise _OtpError("短信服务暂时不可用，请稍后再试", 0, "network")
     try:
@@ -294,9 +324,21 @@ def verify_otp(phone: str, verification_id: str, code: str) -> dict:
             session = _post(
                 settings,
                 "/v1/signup",
-                {"phone_number": phone, "verification_token": token},
+                {"phone_number": wire_phone(phone), "verification_token": token},
             )
-        except _OtpError:
+        except _OtpError as signup_err:
+            # 只在"这个号其实已经存在"时回落 signin; 其它失败(signup 参数错、限额等)
+            # 直接抛出真实原因 —— 以前无条件回落, 一个格式错误最后会变成
+            # signin 的 404, 用户只看到一句"服务不可用", 真正的原因被吞掉。
+            # signup 失败只有两种可回落的情况: 号已存在(正常老用户), 或上游把它
+            # 归成其它 400("user ... 已存在"这类文案没被关键字命中时)。
+            # 不可回落: 限额、网络、参数错误 —— 那些回落成 signin 只会掩盖真因。
+            kind = getattr(signup_err, "kind", "")
+            msg = str(signup_err)
+            if kind not in ("already_exists", "not_registered") and not (
+                "已存在" in msg or "already exists" in msg.lower()
+            ):
+                raise
             session = _post(
                 settings,
                 "/v1/signin",

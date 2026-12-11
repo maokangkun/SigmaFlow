@@ -2119,9 +2119,13 @@ class ScienceAPI:
             phone = normalize_phone(getattr(payload, "phone", ""))
             if not phone:
                 raise HTTPException(status_code=400, detail="请输入正确的 11 位手机号")
-            verification_id = _clip(
-                str(getattr(payload, "verificationId", "") or ""), 200
-            )
+            # verificationId 是上游签的 JWT, 实测 622 字符 —— 以前截到 200,
+            # 等于把 ID 弄坏: 上游必然回"验证码不匹配", 用户看到的是
+            # "验证码不正确或已过期"(而码本身是对的)。这里只做**上限**保护
+            # (2048 足够装下任何 JWT), 不再截断到会伤到内容的长度。
+            verification_id = str(getattr(payload, "verificationId", "") or "").strip()
+            if len(verification_id) > 2048:
+                verification_id = ""
             code = _clip(str(getattr(payload, "code", "") or "").strip(), 12)
             if not verification_id or not code:
                 raise HTTPException(status_code=400, detail="请先获取验证码")

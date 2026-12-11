@@ -286,3 +286,24 @@ def test_wire_phone_uses_e164_with_country_code():
     # 非法号码原样透传(由调用方的 normalize_phone 先拒)
     assert wire_phone("") == ""
     assert wire_phone("abc") == "abc"
+
+
+def test_verification_id_is_not_clipped_to_a_damaging_length():
+    """verificationId 是 622 字符的 JWT, 截到 200 等于把 ID 弄坏。
+
+    线上实证: 同一个码 + 同一个 verificationId 直连上游返回 200(拿到
+    verification_token), 走本站 /auth/otp/verify 却报"验证码不正确或已过期"
+    —— 因为路由里 _clip(..., 200) 把它截短了。
+    """
+    import re
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parents[1] / "src/sigmaflow/server/science.py"
+    text = src.read_text(encoding="utf-8")
+    m = re.search(r'getattr\(payload, "verificationId", ""\)', text)
+    assert m, "找不到 verificationId 的读取点"
+    window = text[max(0, m.start() - 400) : m.start() + 400]
+    assert not re.search(r"_clip\([^)]*verificationId[^)]*,\s*200\s*\)", window), (
+        "verificationId 又被 _clip 截到 200 —— 622 字符的 JWT 会被截坏"
+    )
+    assert "2048" in window, "缺少上限保护(应只挡超长, 不截内容)"
