@@ -999,7 +999,12 @@ class ScienceModelStore:
     masked `keyHint`. An update with no `apiKey` keeps the stored key.
     """
 
-    def __init__(self, storage_dir: Optional[str] = None, default_model: str = ""):
+    def __init__(
+        self,
+        storage_dir: Optional[str] = None,
+        default_model: str = "",
+        model_allow=None,
+    ):
         if storage_dir is None:
             storage_dir = os.environ.get("SIGMAFLOW_SCIENCE_DIR") or os.path.join(
                 os.path.expanduser("~"), ".sigmaflow", "science"
@@ -1013,6 +1018,12 @@ class ScienceModelStore:
         # 部署级默认模型(deployment defaults.model): 只影响"库中尚无默认"的情形,
         # 用户在设置里选过的 isDefault 不被覆盖(见 _fix_default)。
         self.deploy_default_model = str(default_model or "").strip()[:200]
+        # 部署级模型白名单(deployment models.allow): None = 不过滤。
+        # list_models 只返回名单内的; magpie 导入只入名单内的; 库里的存量记录
+        # 保留(移除配置即恢复), 这样过滤是可逆的。
+        self.model_allow = (
+            model_allow if isinstance(model_allow, (set, frozenset)) else None
+        )
         # magpie 自动导入: 用户级开关(随库落盘) + 同步互斥与节流(进程内)
         self.auto_import_magpie = True
         self._magpie_lock = threading.Lock()
@@ -1203,7 +1214,15 @@ class ScienceModelStore:
         }
 
     def list_models(self) -> list:
-        return [self._public_model(m) for m in self.models.values()]
+        # 部署白名单: 只下发名单内的模型。库里的记录不动(移除配置即恢复全量),
+        # 过滤只发生在"给前端看什么"这一层。
+        if self.model_allow is None:
+            return [self._public_model(m) for m in self.models.values()]
+        return [
+            self._public_model(m)
+            for m in self.models.values()
+            if m.get("model") in self.model_allow
+        ]
 
     def _fix_default(self):
         """确保恰好有一个默认模型。
@@ -1378,6 +1397,10 @@ class ScienceModelStore:
         for item in found.get("models") or []:
             name = str(item.get("id") or "")
             if not name:
+                continue
+            # 部署白名单: 名单外的模型既不入库也不记 imported 标记 ——
+            # 这样将来放宽名单再同步时, 它们仍会被当作新模型补进来。
+            if self.model_allow is not None and name not in self.model_allow:
                 continue
             fields = {
                 "contextWindow": item.get("contextWindow"),
@@ -1610,13 +1633,16 @@ class ScienceAPI:
         if cached is None:
             storage_dir = _user_data_dir(user)
             if kind == "m":
-                # 部署级默认模型(deployment defaults.model)只对"尚无默认"的库生效
+                # 部署级默认模型(deployment defaults.model)只对"尚无默认"的库生效;
+                # 模型白名单(deployment models.allow)约束导入与下发
                 from .science_deployment import current as _deploy_current
 
-                _dep_defaults = _deploy_current().defaults()
+                _dep = _deploy_current()
+                _dep_defaults = _dep.defaults()
                 cached = ScienceModelStore(
                     storage_dir=storage_dir,
                     default_model=_dep_defaults.get("model") or "",
+                    model_allow=_dep.model_allow(),
                 )
             else:
                 from .science_deployment import current as _deploy

@@ -324,6 +324,21 @@ class Deployment:
             out["model"] = model[:200]
         return out
 
+    # ---- 模型白名单(线上收敛可选项)
+    def model_allow(self) -> Optional[set]:
+        """``models.allow``: 模型名白名单(如 ["pjlab/glm-5.3", ...])。
+
+        配置后: magpie 自动导入只导入名单内的模型, ``/api/models`` 下发的列表
+        也只含名单内的(用户库里的存量记录不删, 移除配置即恢复)。未配置时
+        返回 None 表示"不过滤"。名单为空数组同样视为不过滤(写错不至于清空
+        整个模型列表)。
+        """
+        raw = (self.raw.get("models") or {}).get("allow")
+        if not isinstance(raw, list):
+            return None
+        allow = {str(x).strip() for x in raw if isinstance(x, str) and str(x).strip()}
+        return allow or None
+
     # ---- 页面与导航
     def hidden_nav(self) -> List[str]:
         pages = self.raw.get("pages") or {}
