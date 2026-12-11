@@ -34,6 +34,11 @@ WORKERS=${WORKERS:-16}
 # 这里把仓库 src 只读挂进来, 用 PYTHONPATH 盖掉已安装的旧副本 —— 于是"改代码"只需
 # 重启容器(秒级)。依赖/系统包变了才需要重建镜像。
 SRC=${SRC:-/data/mkk/github/SigmaFlow/src}
+# 数据集只读挂载: 部署配置 files.dataRoots 与 home.cards[].data 里的路径都指向
+# 它; 服务在容器里跑, 不挂的话部署配置的存在性校验(路径必须是容器内真实存在的
+# 绝对路径)会把数据集整条静默过滤 —— 表现为首页示例卡的"文件附件"消失、数据页
+# 目录为空。容器内路径与宿主一致, 配置不用改写。
+DATA_ROOT=${DATA_ROOT:-/data/mkk/dataset/OpenPathogen}
 
 docker rm -f "$NAME" >/dev/null 2>&1 || true
 
@@ -61,6 +66,7 @@ docker run -d --name "$NAME" \
   -v "$CONFIG:/data/config.json:ro" \
   -v /var/run/sf-bridge:/run/sf-bridge:rw \
   -v "$SRC:/mnt/src:ro" \
+  -v "$DATA_ROOT:/data/mkk/dataset/OpenPathogen:ro" \
   -e SIGMAFLOW_SCIENCE_DIR=/data/sci \
   -e SIGMAFLOW_MULTI_USER=1 \
   -e SIGMAFLOW_DEPLOYMENT=/data/config.json \
