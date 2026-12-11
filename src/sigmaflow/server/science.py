@@ -999,7 +999,7 @@ class ScienceModelStore:
     masked `keyHint`. An update with no `apiKey` keeps the stored key.
     """
 
-    def __init__(self, storage_dir: Optional[str] = None):
+    def __init__(self, storage_dir: Optional[str] = None, default_model: str = ""):
         if storage_dir is None:
             storage_dir = os.environ.get("SIGMAFLOW_SCIENCE_DIR") or os.path.join(
                 os.path.expanduser("~"), ".sigmaflow", "science"
@@ -1010,6 +1010,9 @@ class ScienceModelStore:
         self.bak_path = self.path.with_name(self.path.name + ".bak")
         self.providers: Dict[str, dict] = {}
         self.models: Dict[str, dict] = {}
+        # 部署级默认模型(deployment defaults.model): 只影响"库中尚无默认"的情形,
+        # 用户在设置里选过的 isDefault 不被覆盖(见 _fix_default)。
+        self.deploy_default_model = str(default_model or "").strip()[:200]
         # magpie 自动导入: 用户级开关(随库落盘) + 同步互斥与节流(进程内)
         self.auto_import_magpie = True
         self._magpie_lock = threading.Lock()
@@ -1066,6 +1069,8 @@ class ScienceModelStore:
         self.providers = data.get("providers") or {}
         self.models = data.get("models") or {}
         self.auto_import_magpie = data.get("autoImportMagpie") is not False
+        # 库里没有默认模型时按部署配置补一个(新账号首启 / 部署改默认后首次加载)
+        self._fix_default()
 
     def _save(self):
         # 原子落盘(见 _atomic_save): 半截 JSON 会在 _load 时整库判废,
@@ -1201,9 +1206,21 @@ class ScienceModelStore:
         return [self._public_model(m) for m in self.models.values()]
 
     def _fix_default(self):
+        """确保恰好有一个默认模型。
+
+        优先级: 已有的 isDefault(用户自己的选择) > 部署指定的 defaults.model >
+        第一个模型。前两个分支都只在"当前没有默认"时才会被触达 —— 用户选过的
+        默认永不被部署配置覆盖。
+        """
         for model in self.models.values():
             if model.get("isDefault"):
                 return
+        want = self.deploy_default_model
+        if want:
+            for model in self.models.values():
+                if model.get("model") == want:
+                    model["isDefault"] = True
+                    return
         for model in self.models.values():
             model["isDefault"] = True
             return
@@ -1357,8 +1374,7 @@ class ScienceModelStore:
             for m in self.models.values()
             if m.get("providerId") == provider["id"]
         }
-        had_default = any(m.get("isDefault") for m in self.models.values())
-        added, first_new = 0, None
+        added = 0
         for item in found.get("models") or []:
             name = str(item.get("id") or "")
             if not name:
@@ -1402,9 +1418,9 @@ class ScienceModelStore:
             self.models[mid] = record
             imported.add(name)
             added += 1
-            first_new = first_new or mid
-        if not had_default and first_new:
-            self.models[first_new]["isDefault"] = True
+        # 默认模型统一交给 _fix_default: 部署指定的 defaults.model 优先于
+        # "第一个导入的"(原逻辑会把目录里排第一的 auto/glm-5.3 设成默认)
+        self._fix_default()
         meta["imported"] = sorted(imported)
         provider["updatedAt"] = now
         self._save()
@@ -1594,7 +1610,14 @@ class ScienceAPI:
         if cached is None:
             storage_dir = _user_data_dir(user)
             if kind == "m":
-                cached = ScienceModelStore(storage_dir=storage_dir)
+                # 部署级默认模型(deployment defaults.model)只对"尚无默认"的库生效
+                from .science_deployment import current as _deploy_current
+
+                _dep_defaults = _deploy_current().defaults()
+                cached = ScienceModelStore(
+                    storage_dir=storage_dir,
+                    default_model=_dep_defaults.get("model") or "",
+                )
             else:
                 from .science_deployment import current as _deploy
                 from .science_deployment import resolve_user_dir as _resolve_user_dir

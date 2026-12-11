@@ -317,6 +317,11 @@ class Deployment:
             out["reducedMotion"] = src["reducedMotion"]
         if "projectId" in src:
             out["projectId"] = src.get("projectId") or None
+        # 部署级默认模型(模型名字符串, 如 "intern/deepseek-v4.1-flash-1017-mineru"):
+        # 只在用户没有自己选过默认模型时生效 —— 已有 isDefault 的库不受影响。
+        model = str(src.get("model") or "").strip()
+        if model:
+            out["model"] = model[:200]
         return out
 
     # ---- 页面与导航
