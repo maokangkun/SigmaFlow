@@ -1278,8 +1278,12 @@ html[data-motion="reduced"] #anchor-tip{display:none}
 /* 优先级: 先让模型名省略/收缩, 实在放不下才换行。
    注意 flex 的换行判定用的是"假设宽度"(不先试收缩), 所以工具栏默认不换行,
    只有在窄面板档位里才显式允许换行(见下面的容器查询)。 */
+/* 工具行默认**不折行**: 模型名长时让模型名去省略, 而不是把"技能/计划"挤到
+   第二行 —— 折行后右边会留一大片空白, 却还要多占一行高度。
+   .composer-tools 保持自然宽度(按钮不缩), 剩余空间由它与提交区之间的间隔吸收;
+   于是"计划按钮和上下文圆环之间的间隔"会自适应变窄/变宽。 */
 .composer{container-type:inline-size}
-.composer-tools{flex:1 1 auto;min-width:0;flex-wrap:wrap}
+.composer-tools{flex:0 0 auto;min-width:0;flex-wrap:nowrap}
 .composer-tools .btn{flex:0 0 auto}
 .composer-submit{flex:0 1 auto;min-width:0;margin-left:auto}
 .composer-submit .model-select{flex:0 1 auto;min-width:56px}
@@ -1292,7 +1296,7 @@ html[data-motion="reduced"] #anchor-tip{display:none}
    (首页上限 780px, 会话页另算), 视口窄不等于面板窄。 */
 @container (max-width:640px){
   .composer-toolbar{flex-wrap:wrap}
-  .composer-tools{flex:1 1 100%}
+  .composer-tools{flex:1 1 100%;flex-wrap:wrap}
   .ctx-pct{display:none}
   .ctx-ring-btn{padding:7px;gap:0}
   .ctx-pop{right:auto;left:0}
