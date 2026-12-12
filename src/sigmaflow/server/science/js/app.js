@@ -2843,7 +2843,7 @@ CS.liveBlocks = {
   // 接口在 /admin/* 下(与科研接口同一个 /api 前缀); 403 即"不是管理员"。
   CS.admin = {
     state() {
-      if (!CS.ui.admin) CS.ui.admin = { tab: 'overview', data: null, loading: false, denied: false, notice: '', contentFilter: '', configPath: '' };
+      if (!CS.ui.admin) CS.ui.admin = { tab: 'overview', data: null, loading: false, denied: false, notice: '', contentFilter: '', configPath: '', configError: '' };
       return CS.ui.admin;
     },
     async probe() {
@@ -2852,6 +2852,10 @@ CS.liveBlocks = {
         const me = await CS.api.request('/admin/me');
         CS.ui.isAdmin = !!me.admin;
         this.state().configPath = me.configPath || '';
+        // 服务端能读 admin.json 但配置有问题(属主/权限/JSON 损坏)时给一条提示:
+        // 否则表现只是"管理入口不见了", 完全看不出原因
+        this.state().configError = me.configError || '';
+        if (me.configError) console.warn('[admin]', me.configError);
       } catch (e) { CS.ui.isAdmin = false; }
       return CS.ui.isAdmin;
     },

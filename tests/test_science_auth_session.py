@@ -18,7 +18,10 @@ from fastapi.testclient import TestClient
 
 from sigmaflow.server import science as science_mod
 from sigmaflow.server.science import ScienceAPI, _auth_http, _current_user
-from sigmaflow.server.science_admin_api import build_admin_router
+from sigmaflow.server.science_admin_api import (
+    build_admin_open_router,
+    build_admin_router,
+)
 from sigmaflow.server.science_auth import _user_data_dir
 from test_science_sso import FakeSSO, _STATE_PARAM
 
@@ -44,6 +47,7 @@ def env(monkeypatch, tmp_path):
 
     app.include_router(guarded)
     app.include_router(auth_router)
+    app.include_router(build_admin_open_router())
     app.include_router(build_admin_router())
     return app, tmp_path
 

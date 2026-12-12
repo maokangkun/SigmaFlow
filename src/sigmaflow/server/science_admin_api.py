@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import secrets
@@ -37,6 +38,8 @@ from .science_admin import _atomic_write_json
 from .science_common import _multi_user, _science_data_root
 from .science_metrics import ACCESS, audit, audit_read, health as host_health
 
+_LOG = logging.getLogger("sigmaflow.admin")
+
 
 # ---------------------------------------------------------------- 白名单
 
@@ -50,16 +53,53 @@ def _admin_whitelist() -> List[str]:
     raw = os.environ.get("SIGMAFLOW_ADMIN_USERS", "")
     names = [x.strip() for x in re.split(r"[,\s]+", raw) if x.strip()]
     if not names:
+        path = _admin_config_path()
         try:
-            with open(_admin_config_path(), encoding="utf-8") as fh:
+            with open(path, encoding="utf-8") as fh:
                 cfg = json.load(fh)
             if isinstance(cfg, dict):
                 names = [
                     str(x).strip() for x in (cfg.get("users") or []) if str(x).strip()
                 ]
-        except Exception:
+        except FileNotFoundError:
+            # 未配置是正常状态(多用户无白名单 = 没人能进管理面), 不必告警
+            names = []
+        except Exception as exc:
+            # 读不到 ≠ 没配置。文件存在但读失败(属主/权限错、JSON 损坏)时
+            # 若静默成空名单, 管理入口会"无声消失", 排查成本极高。
+            # 这里明确记一条 warning, 并保留空名单(仍然拒绝放行, 不降级安全)。
+            _LOG.warning(
+                "admin.json 不可读(%s: %s) —— 管理员名单按空处理, 管理入口将不出现",
+                type(exc).__name__,
+                exc,
+            )
             names = []
     return names
+
+
+def _admin_config_error() -> str:
+    """admin.json 的读取诊断: 正常(不存在或无权限问题)时返回空串。
+
+    多用户部署里"管理入口消失"最常见的原因是这个文件读不到(属主/权限不对,
+    例如容器化后文件仍属于历史属主)。把原因显式暴露在 /admin/me 里,
+    比让人去翻日志快得多。只在读取失败时返回一句话, 不含文件内容。
+    """
+    if os.environ.get("SIGMAFLOW_ADMIN_USERS", "").strip():
+        return ""  # 用环境变量配置, 不涉及文件
+    path = _admin_config_path()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            json.load(fh)
+        return ""
+    except FileNotFoundError:
+        return ""  # 未配置是正常状态
+    except OSError as exc:
+        return (
+            f"admin.json 不可读({type(exc).__name__}: {exc.strerror or exc});"
+            f" 请检查 {path} 的属主与权限, 服务账号需能读"
+        )
+    except Exception as exc:  # JSON 损坏
+        return f"admin.json 解析失败({type(exc).__name__}: {exc})"
 
 
 def _is_admin(user: str) -> bool:
@@ -156,6 +196,43 @@ def build_admin_router(*, ensure_user_data=None, origin_check=None) -> APIRouter
     if origin_check is not None:
         router.dependencies.append(_Depends(origin_check))
     register_admin_routes(router, ensure_user_data=ensure_user_data)
+
+    # /me 是"我是谁、是不是管理员"的身份探测端点, 前端靠它决定侧栏是否显示
+    # 管理入口。它挂在路由级 admin_gate 上时, 非管理员会拿到 403 而不是
+    # {admin: false}, 前端只能靠 catch 猜 —— 而且白名单读不到时(文件不可读)
+    # 整个管理面会"无声消失", 从 API 侧完全看不出原因。
+    # 这里把它从守卫里摘出来: 只要求已登录, 由自己判断并在响应里带上诊断字段。
+    return router
+
+
+def build_admin_open_router() -> APIRouter:
+    """管理面里**不需要管理员身份**的端点(目前只有 /me 身份探测)。
+
+    单独成一个 router 是因为 FastAPI 的 router 级 dependencies 对内部所有路由
+    生效, 无法对单个路由豁免。``/me`` 必须让非管理员也能拿到 200 +
+    ``{admin: false}``: 前端靠它决定侧栏是否显示管理入口, 拿到 403 只能靠
+    catch 猜; 而白名单文件读不到时, 管理面会"无声消失", 从 API 侧看不出原因。
+    其余端点(删用户/改密码等)仍在 admin_gate 之下, 安全边界不变。
+
+    调用方需与 build_admin_router() 一起挂载(同前缀 /api/admin)。
+    """
+    router = APIRouter(prefix="/api/admin")
+
+    @router.get("/me")
+    async def _admin_me_open(request: Request):
+        """身份探测: 未登录 401, 否则 200 + admin 布尔与配置诊断."""
+        user = _cookie_user(request)
+        if not user:
+            raise HTTPException(status_code=401, detail="未登录")
+        return {
+            "user": user,
+            "admin": _is_admin(user),
+            "multiUser": _multi_user(),
+            "whitelist": _admin_whitelist(),
+            "configPath": _admin_config_path(),
+            "configError": _admin_config_error(),
+        }
+
     return router
 
 
@@ -776,14 +853,6 @@ def register_admin_routes(router: APIRouter, *, ensure_user_data=None) -> None:
         return {"orphans": rows, "total": len(rows)}
 
     # ------------------------------------------------------------ 管理身份
-
-    @router.get("/me")
-    async def me(request: Request):
-        user = _cookie_user(request) or ""
-        return {
-            "user": user,
-            "admin": _is_admin(user),
-            "multiUser": _multi_user(),
-            "whitelist": _admin_whitelist(),
-            "configPath": _admin_config_path(),
-        }
+    # /me 已移到 build_admin_open_router(): 它必须让非管理员也拿到 200 +
+    # {admin: false}(前端据此决定侧栏入口), 而本 router 的 admin_gate 会先
+    # 返 403。这里不再注册同名路由, 否则两者会撞车。

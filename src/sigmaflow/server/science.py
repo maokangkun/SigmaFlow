@@ -1682,6 +1682,7 @@ class ScienceAPI:
         ws_router = APIRouter(prefix="/api")
         auth_router = APIRouter(prefix="/api/auth")
         # 管理后台(与旧 ComfyUI 的 /admin/api 无关): 白名单鉴权在模块内
+        from .science_admin_api import build_admin_open_router as _build_admin_open
         from .science_admin_api import build_admin_router as _build_admin_router
 
         # 装配集中在 build_admin_router: 白名单鉴权 + 用户名参数校验(路由级依赖,
@@ -1689,6 +1690,9 @@ class ScienceAPI:
         admin_router = _build_admin_router(
             ensure_user_data=_ensure_user_data, origin_check=_check_origin
         )
+        # /me 身份探测单独挂: 它要让非管理员也拿到 200 + {admin:false}
+        # (前端据此决定侧栏入口), 不能落在 admin_gate 之下。
+        admin_open_router = _build_admin_open()
         # MCP 入口给工具客户端用(服务进程内直连 127.0.0.1), 不带 cookie 依赖;
         # 端点内部自己做本机来源校验。
         mcp_router = APIRouter(prefix="/api")
@@ -1698,6 +1702,7 @@ class ScienceAPI:
         self.ws_router = ws_router
         self.auth_router = auth_router
         self.admin_router = admin_router
+        self.admin_open_router = admin_open_router
         self.mcp_router = mcp_router
 
         self._register_system_routes(router)
@@ -6907,13 +6912,28 @@ def _atomic_save(path: Path, payload: str) -> None:
     半截 JSON 会在 _load 时整库判废, 相当于一次写入失败蒸发全部记录;
     tmp + rename 保证磁盘上任意时刻只有"完整旧库"或"完整新库",
     .bak 额外保住上一版本供损坏回退。tmp 阶段失败时主库未被触碰。
+
+    **权限**: 这里写的是 models.json(每用户的 provider API key)与
+    projects.json 等 —— 早期用 tmp.write_text() 落盘, 按进程 umask 得到
+    0644, 同机任何账号都能读走用户的密钥。现在显式 0600(与
+    science_admin._atomic_write_json 同口径), 并对 .bak 一并收紧。
     """
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
-        tmp.write_text(payload, encoding="utf-8")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        # os.replace 保留目标原有权限, 只靠 open 的 mode 纠不回历史宽权限
+        os.chmod(tmp, 0o600)
         if path.exists():
             # 上一版本轮转到 .bak(os.replace 同文件系统原子覆盖)
-            os.replace(path, path.with_name(path.name + ".bak"))
+            bak = path.with_name(path.name + ".bak")
+            os.replace(path, bak)
+            # 历史 .bak 可能是 0644(旧代码写的): 同样含密钥, 一并收紧
+            try:
+                os.chmod(bak, 0o600)
+            except OSError:
+                pass
         os.replace(tmp, path)
     except Exception:
         # 主库此刻尚未被触碰, 清理 tmp 残骸后按旧方式直写一次
@@ -6922,7 +6942,13 @@ def _atomic_save(path: Path, payload: str) -> None:
             tmp.unlink(missing_ok=True)
         except Exception:
             pass
-        path.write_text(payload, encoding="utf-8")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
 
 
 # 动态系统提示段模板: 发给模型前由 _bind_main_system 填实际值,

@@ -283,6 +283,10 @@ class PipelineServer:
         self.app.include_router(science.ws_router)
         self.app.include_router(science.mcp_router)
         self.app.include_router(science.auth_router)
+        # /api/admin/me 身份探测: 非管理员也要能拿到 200 + {admin:false}
+        # (前端据此决定侧栏是否显示管理入口), 因此不能落在 admin_gate 之下。
+        # 先挂它, 再挂受守卫的 admin_router。
+        self.app.include_router(science.admin_open_router)
         self.app.include_router(science.admin_router)
         self.app.include_router(mods_api())
 

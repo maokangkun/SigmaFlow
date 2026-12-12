@@ -12,7 +12,10 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from sigmaflow.server.science_admin_api import build_admin_router
+from sigmaflow.server.science_admin_api import (
+    build_admin_open_router,
+    build_admin_router,
+)
 
 
 def _reset_auth_caches():
@@ -130,6 +133,7 @@ def env(monkeypatch, tmp_path):
     # 与服务端同一个装配点(白名单鉴权 + 用户名参数校验), 免得测试守的契约
     # 与真实部署的依赖集合不一致。origin 校验由 science.py 注入, 这里是纯测试
     # 客户端(无 Origin 头), 不挂。
+    api.include_router(build_admin_open_router())
     api.include_router(build_admin_router())
     return TestClient(api), tmp_path
 
@@ -151,9 +155,13 @@ def test_requires_login(env):
 def test_non_admin_forbidden(env):
     client, _ = env
     _login(client, "alice")
+    # /me 是身份探测端点: 非管理员也要拿到 200 + admin:false ——
+    # 前端据此决定侧栏是否显示管理入口, 返回 403 会让前端只能靠 catch 猜,
+    # 且白名单读不到时管理面会"无声消失"(见 build_admin_open_router)。
     r = client.get("/api/admin/me")
-    assert r.status_code == 403
-    assert "不是管理员" in r.text
+    assert r.status_code == 200
+    assert r.json()["admin"] is False
+    # 其余端点(数据/写操作)仍然对非管理员 403
     for path in (
         "/api/admin/overview",
         "/api/admin/users",
@@ -292,11 +300,16 @@ def test_whitelist_from_config_file(monkeypatch, tmp_path):
     _write(tmp_path / "users.json", {"boss": {"salt": "00", "hash": "aa"}})
 
     api = FastAPI()
+    api.include_router(build_admin_open_router())
     api.include_router(build_admin_router())
     client = TestClient(api)
 
     _login(client, "boss")
-    assert client.get("/api/admin/me").status_code == 403  # 没有白名单
+    # 没有白名单: /me 仍可访问(200), 但 admin 为 false —— 前端据此不显示入口;
+    # 真正的写/数据端点照旧被 403 拦住
+    r = client.get("/api/admin/me")
+    assert r.status_code == 200 and r.json()["admin"] is False
+    assert client.get("/api/admin/overview").status_code == 403
 
     _write(tmp_path / "admin.json", {"users": ["boss"]})
     assert client.get("/api/admin/me").status_code == 200
