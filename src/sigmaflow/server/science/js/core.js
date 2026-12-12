@@ -11,10 +11,10 @@
   const key = 'sigmaflow-science.workspace.v1'
     + (((typeof window !== 'undefined' && window.__DEPLOY) || {}).publicPath || '').replace(/[^a-z0-9]+/gi, '-');
   // 部署配置(服务端注入 window.__DEPLOY): 标题/主题/隐藏页面/功能开关。
-  // 未注入时一切保持原样(即 SigmaFlow Science 默认)。
+  // 未注入时回落到通用默认名。
   const DEPLOY = (typeof window !== 'undefined' && window.__DEPLOY) || {};
   CS.deploy = DEPLOY;
-  CS.brand = DEPLOY.title || 'SigmaFlow Science';
+  CS.brand = DEPLOY.title || '科研工作空间';
   CS.brandShort = DEPLOY.short || CS.brand;
   CS.feature = name => !(DEPLOY.features && DEPLOY.features[name] === false);
   // 三种"根"不要混用:
@@ -834,6 +834,6 @@ CS.defaults = () => ({
   };
   CS.report = run => {
     const project = CS.state.projects.find(p => p.id === (run?.projectId || CS.state.projectId));
-    return `# SigmaFlow Science · 演示分析记录\n\n> 本报告是界面演示，不是真实生物学分析结果。所有图表与分析指标均为合成示例。\n\n## 项目\n${project?.name || '未指定'}\n\n## 研究问题\n${run?.prompt || 'PBMC 单细胞图谱交互演示'}\n\n## 执行状态\n${run ? CS.statusLabel(run.status) : '示例预览'}\n\n## 输入记录\n${(run?.datasetIds || ['ds-pbmc']).map(id => '- ' + (CS.state.datasets.find(d => d.id === id)?.name || id)).join('\n')}\n\n## 流程\n${(run?.steps || CS.workflow('singlecell').steps.map(s => ({title:s[0]}))).map((s, i) => `${i + 1}. ${s.title}`).join('\n')}\n\n## 参数\n\`\`\`json\n${JSON.stringify(run?.config || {}, null, 2)}\n\`\`\`\n\n## 说明与限制\n- 没有对上传文件执行单细胞、差异表达或任何模型推理。\n- 图表为固定种子生成的合成数据，不支持科研或临床结论。\n- 本地序列统计是独立的真实浏览器计算，与演示分析流程不同。\n- 原始文件仅保留在当前页面内存，不会由演示流程上传。\n\n生成时间：${new Date().toISOString()}\n`;
+    return `# ${CS.brand} · 演示分析记录\n\n> 本报告是界面演示，不是真实生物学分析结果。所有图表与分析指标均为合成示例。\n\n## 项目\n${project?.name || '未指定'}\n\n## 研究问题\n${run?.prompt || 'PBMC 单细胞图谱交互演示'}\n\n## 执行状态\n${run ? CS.statusLabel(run.status) : '示例预览'}\n\n## 输入记录\n${(run?.datasetIds || ['ds-pbmc']).map(id => '- ' + (CS.state.datasets.find(d => d.id === id)?.name || id)).join('\n')}\n\n## 流程\n${(run?.steps || CS.workflow('singlecell').steps.map(s => ({title:s[0]}))).map((s, i) => `${i + 1}. ${s.title}`).join('\n')}\n\n## 参数\n\`\`\`json\n${JSON.stringify(run?.config || {}, null, 2)}\n\`\`\`\n\n## 说明与限制\n- 没有对上传文件执行单细胞、差异表达或任何模型推理。\n- 图表为固定种子生成的合成数据，不支持科研或临床结论。\n- 本地序列统计是独立的真实浏览器计算，与演示分析流程不同。\n- 原始文件仅保留在当前页面内存，不会由演示流程上传。\n\n生成时间：${new Date().toISOString()}\n`;
   };
 })();

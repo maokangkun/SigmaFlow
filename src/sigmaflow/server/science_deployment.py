@@ -99,6 +99,17 @@ class Deployment:
     def tagline(self) -> str:
         return str((self.raw.get("brand") or {}).get("tagline") or "")[:200]
 
+    @property
+    def description(self) -> str:
+        """<meta name="description"> 的文案: brand.description 优先, 其次 tagline。
+
+        与 tagline 分开是因为两者用途不同 —— tagline 是页面内副标题(短),
+        description 给搜索引擎/分享卡片(可以更长更像摘要)。只配 tagline 的
+        部署行为不变, 仍然复用它。
+        """
+        brand = self.raw.get("brand") or {}
+        return str(brand.get("description") or brand.get("tagline") or "")[:300]
+
     # ---- 接口前缀
     @property
     def api_base(self) -> str:
@@ -483,6 +494,7 @@ class Deployment:
             "title": self.title,
             "short": self.short_title,
             "tagline": self.tagline,
+            "description": self.description,
             "apiBase": self.api_base,
             "publicPath": self.public_path,
             "serveEntryAtRoot": self.serve_science_at_root(),

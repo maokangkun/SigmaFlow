@@ -4333,7 +4333,7 @@ CS.liveBlocks = {
     'bookmark-paper': id => { CS.state.bookmarks=CS.state.bookmarks.includes(id) ? CS.state.bookmarks.filter(x=>x!==id) : [...CS.state.bookmarks,id]; emitRender(); },
     'paper-note': id => CS.showModal('note',{id}),
     'copy-citation': async id => { const p=CS.data.papers.find(p=>p.id===id); await copyText(citation(p)); },
-    'export-bibliography': () => { const papers=CS.state.bookmarks.length ? CS.data.papers.filter(p=>CS.state.bookmarks.includes(p.id)) : CS.data.papers; CS.download('reading_list.md','# SigmaFlow Science · 文献阅读清单\n\n以下为预置文献记录，不是在线检索结果。\n\n'+papers.map(p=>'- '+citation(p)+(CS.state.notes[p.id] ? '\n\n  阅读笔记：'+CS.state.notes[p.id] : '')).join('\n\n')); },
+    'export-bibliography': () => { const papers=CS.state.bookmarks.length ? CS.data.papers.filter(p=>CS.state.bookmarks.includes(p.id)) : CS.data.papers; CS.download('reading_list.md','# ' + CS.brand + ' · 文献阅读清单\n\n以下为预置文献记录，不是在线检索结果。\n\n'+papers.map(p=>'- '+citation(p)+(CS.state.notes[p.id] ? '\n\n  阅读笔记：'+CS.state.notes[p.id] : '')).join('\n\n')); },
     'search-pubmed': () => { const q=document.getElementById('pubmed-query').value.trim(); if (!q) { CS.toast('请先输入检索关键词。','error'); return; } window.open('https://pubmed.ncbi.nlm.nih.gov/?term='+encodeURIComponent(q),'_blank','noopener,noreferrer'); },
     'open-tool': id => {
       const tool=CS.data.tools.find(t=>t.id===id); if (!tool) return;
@@ -4701,7 +4701,7 @@ CS.liveBlocks = {
     if(event.target.closest('[data-dropzone]') || ['data','home','chat'].includes(CS.ui.route)) {if(!CS.ui.modal)uploadContext=['home','chat'].includes(CS.ui.route)?'attachment':'data';handleFiles(event.dataTransfer.files);}
     else CS.toast('请在数据页面或文件导入区域拖入文件。','error');
   });
-  window.addEventListener('error',event=>{console.error('[SigmaFlow Science]',event.message);});
+  window.addEventListener('error',event=>{console.error('[' + CS.brand + ']',event.message);});
   CS.agent.loadModels = async () => {
     try {
       const [pv, md, mg] = await Promise.all([

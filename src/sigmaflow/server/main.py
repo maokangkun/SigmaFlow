@@ -360,7 +360,12 @@ class PipelineServer:
             # <meta name="description"> 也要跟着部署配置走: dist 里是构建时写死的
             # "SigmaFlow Science — ...", 对外部署(如 PathoSeer)不该露出通用品牌名。
             # 文案取部署配置的 tagline(缺省时用 title), 与页面内展示保持一致。
-            _desc = str(cfg.get("tagline") or "").strip() or str(cfg.get("title") or "")
+            # brand.description 优先(可写更长更像摘要的 SEO 文案), 其次 tagline
+            _desc = (
+                str(cfg.get("description") or "").strip()
+                or str(cfg.get("tagline") or "").strip()
+                or str(cfg.get("title") or "")
+            )
             if _desc:
                 html = _re.sub(
                     r'<meta\s+name="description"\s+content=".*?"\s*/?>',
