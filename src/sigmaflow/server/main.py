@@ -340,6 +340,16 @@ class PipelineServer:
             )
             import re as _re
 
+            def _esc_attr(text: str) -> str:
+                """把文本放进 HTML 属性的双引号里: 只去会破坏标记的字符。"""
+                return (
+                    str(text)
+                    .replace("&", "&amp;")
+                    .replace('"', "&quot;")
+                    .replace("<", "&lt;")
+                    .replace(">", "&gt;")
+                )
+
             html = _re.sub(
                 r"<title>.*?</title>",
                 "<title>" + _re.sub(r"[<>]", "", cfg["title"]) + "</title>",
@@ -347,6 +357,18 @@ class PipelineServer:
                 count=1,
                 flags=_re.S,
             )
+            # <meta name="description"> 也要跟着部署配置走: dist 里是构建时写死的
+            # "SigmaFlow Science — ...", 对外部署(如 PathoSeer)不该露出通用品牌名。
+            # 文案取部署配置的 tagline(缺省时用 title), 与页面内展示保持一致。
+            _desc = str(cfg.get("tagline") or "").strip() or str(cfg.get("title") or "")
+            if _desc:
+                html = _re.sub(
+                    r'<meta\s+name="description"\s+content=".*?"\s*/?>',
+                    '<meta name="description" content="' + _esc_attr(_desc) + '">',
+                    html,
+                    count=1,
+                    flags=_re.S | _re.I,
+                )
             html = html.replace("</head>", inject + "</head>", 1)
             return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
@@ -410,6 +432,12 @@ class PipelineServer:
 
         # Science workspace: /science/ 挂 dist(与历史行为一致)
         if sci_root.exists():
+            # /science/ 与 /science/index.html 必须走和根部署同一条渲染路径
+            # (_science_index): 否则 StaticFiles 直接吐 dist 里那份构建产物,
+            # 页面 title/description 会固定成通用品牌名(如 "SigmaFlow Science"),
+            # 对外部署看不到自己的名字。必须注册在 mount 之前才会优先生效。
+            for _p in ("/science/", "/science/index.html"):
+                self.app.add_api_route(_p, _science_index, methods=["GET"])
             self.app.mount(
                 "/science/",
                 StaticFiles(directory=sci_root, html=True),
