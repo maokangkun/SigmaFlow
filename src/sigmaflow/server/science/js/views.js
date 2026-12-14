@@ -1361,7 +1361,9 @@ V.ctxRing = () => {
     mid = mid || 'local';
     if (mid === 'local') return '';  // 本机不显示徽章, 只有远端机器显示
     const name = (list.find(x => x.id === mid) || {}).name || mid;
-    return `<span class="conv-machine-pill" title="工作机器：${e(name)}">${e(V.machineShort(name))}</span>`;
+    // 每台机器固定一种配色: 按机器 id 哈希到调色板, 同机同色、跨会话稳定。
+    let h = 0; for (let i = 0; i < mid.length; i++) h = (h * 31 + mid.charCodeAt(i)) >>> 0;
+    return `<span class="conv-machine-pill mc-${h % 6}" title="工作机器：${e(name)}">${e(V.machineShort(name))}</span>`;
   };
 
   V.composer = (home = false) => {

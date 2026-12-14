@@ -1329,3 +1329,5 @@ html[data-motion="reduced"] #anchor-tip{display:none}
 }
 /* pill-gap-override: button .icon + span{margin-left:0} 优先级更高, 需双类反超 */
 .conversation-link .conv-machine-pill,.project-link .conv-machine-pill{margin-left:-4px;margin-right:-4px}
+/* 机器徽章配色: 按机器 id 哈希分配, 同机同色 */
+.conv-machine-pill.mc-0{background:#e8f0fe;color:#1a56b0}.conv-machine-pill.mc-1{background:#e6f4ea;color:#137333}.conv-machine-pill.mc-2{background:#f3e8fd;color:#7c3aad}.conv-machine-pill.mc-3{background:#fef3e0;color:#b06000}.conv-machine-pill.mc-4{background:#fde8e8;color:#c5221f}.conv-machine-pill.mc-5{background:#e0f2f1;color:#00695c}
