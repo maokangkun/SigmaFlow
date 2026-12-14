@@ -160,6 +160,8 @@ from .science_fs import (
     _remote_fs_upload_payload,
     _remote_fs_op_payload,
     _remote_system_stats,
+    _remote_fs_dirs,
+    _remote_fs_mkdir,
     _pty_key_of,
     scoped_project,
     user_relative_roots,
@@ -3368,11 +3370,15 @@ class ScienceAPI:
         @router.get("/fs/dirs")
         async def list_dirs(request: Request, path: str = ""):
             _check_origin(request)
+            machine = _selected_fs_machine(_current_user())
+            if machine is not None:
+                # 选中远程机器: 目录选择器浏览该机器(初始为远端登录用户的 home)
+                return await asyncio.to_thread(_remote_fs_dirs, machine, path or "")
             from .science_deployment import current as _deploy
             from .science_deployment import resolve_user_dir as _resolve_user_dir
 
             home_root = _deploy().public_home
-            root = os.environ.get("SIGMAFLOW_PROJECTS_DIR") or os.path.expanduser("~")
+            root = _projects_browse_root()
             if home_root:
                 # 对外部署: 项目目录不可选, 浏览接口也只暴露当前用户的个人目录
                 root = _resolve_user_dir(home_root, _current_user())
@@ -3430,11 +3436,16 @@ class ScienceAPI:
             """项目目录浏览弹层里的「新建文件夹」: 浏览可达的任意目录下均可创建,
             名字仍做单段校验(禁止分隔符与点项), 目标父目录必须真实存在."""
             _check_origin(request)
+            machine = _selected_fs_machine(_current_user())
+            if machine is not None:
+                return await asyncio.to_thread(
+                    _remote_fs_mkdir, machine, payload.path or "", payload.name or ""
+                )
             from .science_deployment import current as _deploy
             from .science_deployment import resolve_user_dir as _resolve_user_dir
 
             home_root = _deploy().public_home
-            root = os.environ.get("SIGMAFLOW_PROJECTS_DIR") or os.path.expanduser("~")
+            root = _projects_browse_root()
             if home_root:
                 root = _resolve_user_dir(home_root, _current_user())
             if "\x00" in (payload.path or "") or "\x00" in (payload.name or ""):
@@ -3458,10 +3469,10 @@ class ScienceAPI:
                 # 多用户且未配个人目录: 与 /fs/dirs 同一口径 —— 浏览范围是服务账号的
                 # 家目录, 但落到家目录之外的路径(如 /tmp)一律拒绝, 否则这条写接口
                 # 就成了"任意位置建目录"(渗透测试 C6 的利用链一环)。
-                base_home = os.path.realpath(os.path.expanduser("~"))
+                base_home = os.path.realpath(root)
                 if base != base_home and not base.startswith(base_home + os.sep):
                     raise HTTPException(
-                        status_code=403, detail="只能在服务账号的家目录下创建文件夹"
+                        status_code=403, detail="只能在浏览根目录下创建文件夹"
                     )
             if not os.path.isdir(base):
                 raise HTTPException(status_code=400, detail="目标目录不存在或不可访问")
@@ -6292,6 +6303,24 @@ def _selected_fs_machine(user: str):
         return selected_machine(user or "")
     except Exception:  # noqa: BLE001
         return None
+
+
+def _projects_browse_root() -> str:
+    # 目录选择器的本地初始根: 优先部署配置(SIGMAFLOW_PROJECTS_DIR),
+    # 其次登录用户自己的 home(服务账号读得到才用 —— 用户家目录常是 700/741,
+    # 服务账号进不去时就退回服务账号 home, 不猜不硬闯)。
+    root = os.environ.get("SIGMAFLOW_PROJECTS_DIR")
+    if root:
+        return root
+    try:
+        import pwd as _pwd
+
+        _uh = _pwd.getpwnam(_current_user()).pw_dir
+        if _uh and os.path.isdir(_uh) and os.access(_uh, os.R_OK | os.X_OK):
+            return _uh
+    except Exception:  # noqa: BLE001 —— 查不到用户信息时按无处理
+        pass
+    return os.path.expanduser("~")
 
 
 class _MachineConfigIn(BaseModel):

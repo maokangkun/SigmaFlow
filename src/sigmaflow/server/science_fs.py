@@ -2210,3 +2210,72 @@ def _remote_system_stats(machine) -> dict:
         raise HTTPException(status_code=502, detail="远程机器状态解析失败")
     data["machine"] = str(machine.get("name") or machine.get("host") or "")
     return data
+
+
+def _remote_fs_dirs(machine, path: str) -> dict:
+    """远端机器的目录选择器数据: 返回形状与 /fs/dirs 本地分支一致。
+
+    初始(path 为空)落在远端登录用户的 home; 列一层子目录(限 500, 不含隐藏)。
+    """
+    import shlex as _sh
+
+    target = (path or "").strip() or "~"
+    # 裸 ~ 不能加引号(引号会阻止波浪线展开); 其余路径一律引号包裹。
+    cd_arg = "~" if target == "~" else _sh.quote(target)
+    script = "\n".join(
+        [
+            "cd " + cd_arg + " 2>/dev/null || { echo __SF_ERR__; exit 3; }",
+            "pwd",
+            "find . -maxdepth 1 -type d ! -name . | sort | head -500",
+        ]
+    )
+    try:
+        proc = _remote_run(machine, script, timeout=30.0)
+    except subprocess.TimeoutExpired:
+        raise HTTPException(status_code=504, detail="远程目录读取超时")
+    if proc.returncode == 3:
+        raise HTTPException(status_code=404, detail="远程目录不存在")
+    if proc.returncode != 0:
+        raise _remote_fail(proc)
+    text = (proc.stdout or b"").decode("utf-8", "replace")
+    lines = text.splitlines()
+    base = lines[0].strip() if lines else target
+    names = [
+        ln[2:] for ln in lines[1:] if ln.startswith("./") and not ln.startswith("./.")
+    ]
+    dirs = [{"name": n, "path": base.rstrip("/") + "/" + n} for n in names][:500]
+    stripped = base.rstrip("/")
+    parent = stripped.rsplit("/", 1)[0] if "/" in stripped else None
+    if parent == stripped:
+        parent = None
+    return {"root": base, "path": base, "parent": parent, "dirs": dirs, "error": None}
+
+
+def _remote_fs_mkdir(machine, path: str, name: str) -> dict:
+    """远端机器上建文件夹(目录选择器的「新建」): 建完返回父目录的新列表。"""
+    import shlex as _sh
+
+    base = (path or "").strip()
+    clean = str(name or "").strip().strip("/")[:120]
+    if (
+        not clean
+        or clean in (".", "..")
+        or "/" in clean
+        or "\\" in clean
+        or "\x00" in clean
+        or len(clean.encode("utf-8")) > 255
+    ):
+        raise HTTPException(status_code=400, detail="文件夹名称无效")
+    if not base:
+        raise HTTPException(status_code=400, detail="缺少目标目录")
+    target = base.rstrip("/") + "/" + clean
+    script = "mkdir -- " + _sh.quote(target)
+    try:
+        proc = _remote_run(machine, script, timeout=20.0)
+    except subprocess.TimeoutExpired:
+        raise HTTPException(status_code=504, detail="远程创建超时")
+    if proc.returncode != 0:
+        errtext = (proc.stderr or b"").decode("utf-8", "replace")
+        detail = "同名文件夹已存在" if "exists" in errtext else "创建失败"
+        raise HTTPException(status_code=400, detail=detail)
+    return _remote_fs_dirs(machine, base)
