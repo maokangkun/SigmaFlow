@@ -193,6 +193,14 @@ def _ssh_config_machines() -> List[Dict[str, Any]]:
                 ident = val
                 if ident.startswith("~/"):
                     ident = home + ident[1:]
+                # 服务账号读不到配置属主的私钥(ssh 也拒读 ACL/共享组化的私钥),
+                # 所以约定: 部署方把允许服务用的私钥**拷贝**到服务 HOME 的同相对
+                # 路径下; 镜像存在就用镜像, 否则保留原路径(连接时由 ssh 报错)。
+                svc = os.path.expanduser("~")
+                if svc != home and ident.startswith(home + "/"):
+                    mirror = svc + ident[len(home) :]
+                    if os.path.isfile(mirror):
+                        ident = mirror
                 cur["identityFile"] = ident[:300]
     _flush()
     return out
