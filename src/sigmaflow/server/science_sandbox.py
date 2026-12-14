@@ -557,6 +557,19 @@ def sandbox_argv(
     要求 ``--user``, 拼一条 ``--user-dir … -- <命令>`` 的残缺 argv 只会让每条命令
     以 ``sf-sandbox: --user required`` 失败, 把"取不到账号"变成"整个 bash 通道不可用"。
     """
+    # 工作机器(SSH): 用户在输入框选中的机器优先于本地沙箱 —— 命令整体送到
+    # 远端跑, **替换**本地沙箱 argv(远端没有 sf-sandbox, 也不该假设它的隔离)。
+    # 这条检查必须在 enabled() 检查之前: 沙箱关闭的部署同样可以选远端执行。
+    try:
+        from .science_machines import machine_argv, selected_machine
+
+        machine = selected_machine(
+            sandbox_account(user or current_account()) or current_account()
+        )
+        if machine:
+            return machine_argv(machine, command, workdir)
+    except Exception:  # noqa: BLE001 —— 选择状态损坏只回退本地, 不打断执行
+        pass
     if not enabled():
         return ["bash", "-c", command]
     # 容器模式: 只放行该用户自己的那一层个人目录(见 isolate_home)

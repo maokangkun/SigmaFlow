@@ -195,7 +195,24 @@ def _sandbox_argv(command: str, workdir: str) -> list:
     账号取 :func:`science_sandbox.current_account`: 先看 contextvar(请求级绑定),
     再回落到最近一次绑定 —— 后台任务线程、超时包装线程都不继承 contextvar, 只看
     contextvar 的话它们算不出 ``--user``, 命令会被启动器在参数解析阶段拒绝。
+
+    **工作机器优先于本地沙箱**: 用户在输入框选中了 SSH 机器时, 命令整体送到远端
+    跑(machine_argv 返回的已经是完整 argv), 本地沙箱包装被替换 —— 远端没有
+    sf-sandbox, 也不该假设它的隔离。这条检查在沙箱判断之前: 沙箱未启用的部署
+    同样可以选远端执行。
     """
+    try:
+        from ..server.science_machines import (
+            machine_argv,
+            selected_machine,
+        )
+        from ..server.science_sandbox import current_account
+
+        machine = selected_machine(current_account())
+        if machine:
+            return machine_argv(machine, command, workdir)
+    except Exception:  # noqa: BLE001 —— 选择状态损坏只回退本地, 不打断执行
+        pass
     try:
         from ..server.science_sandbox import current_account, sandbox_argv
 
