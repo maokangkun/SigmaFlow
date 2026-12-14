@@ -5242,6 +5242,7 @@ class ScienceAPI:
                             pinned=data.get("pinned"),
                             archived=data.get("archived"),
                             content=data.get("content"),
+                            machine=data.get("machine"),
                         )
                     except Exception:
                         await fail(request_id, "Invalid conversation payload")

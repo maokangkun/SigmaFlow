@@ -1328,4 +1328,4 @@ html[data-motion="reduced"] #anchor-tip{display:none}
   .send-button{width:31px;height:31px}
 }
 /* pill-gap-override: button .icon + span{margin-left:0} 优先级更高, 需双类反超 */
-.conversation-link .conv-machine-pill,.project-link .conv-machine-pill{margin-left:-4px;margin-right:-2px}
+.conversation-link .conv-machine-pill,.project-link .conv-machine-pill{margin-left:-4px;margin-right:-4px}
