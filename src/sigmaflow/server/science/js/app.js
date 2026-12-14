@@ -2623,6 +2623,32 @@ CS.liveBlocks = {
       const p = modal.project || {}; title = p.id ? '编辑研究项目' : '新的研究，从这里开始';
       body = `<form id="project-form" data-form="project"><div class="field"><label for="project-name">项目名称</label><input id="project-name" name="name" value="${e(p.name || '')}" placeholder="例如 immune_cell_atlas" maxlength="60" required autocomplete="off"></div>${CS.state.projectsRoot ? `<div class="field"><label for="project-dir">项目目录</label><div class="dir-row"><input id="project-dir" value="${e(CS.ui.modal.pickedDir || p.dir || '')}" placeholder="选择文件夹，或输入名称后使用默认路径" readonly autocomplete="off"><button type="button" class="btn small-btn" data-action="browse-dir">浏览</button></div><div id="dir-listing"></div><span class="hint">选择文件夹后以其名称作为项目名；只填名称时使用默认路径下的同名文件夹。</span></div>` : `<div class="field"><label>项目目录</label><p class="small muted">${e((CS.ui.projectsRootHint || '个人目录') + ' / ' + (p.dir ? p.dir.split('/').pop() : '项目名'))}</p><span class="hint">项目文件夹按项目名称自动创建在你的个人目录下，不支持选择其他位置。</span></div>`}<div class="field"><label for="project-description">项目描述</label><textarea id="project-description" name="description" placeholder="这个项目希望回答什么问题？" rows="3" maxlength="240">${e(p.description || '')}</textarea></div><div class="field"><label for="project-tags">标签</label><input id="project-tags" name="tags" value="${e((p.tags || []).join(', '))}" placeholder="单细胞, 文献, 方法" maxlength="100"><span class="hint">用英文或中文逗号分隔，最多 5 个标签。</span></div></form>`;
       footer = `${p.id ? H.btn('archive-project',p.archived ? '恢复项目' : '归档项目','folder','flat',`data-id="${e(p.id)}"`) : ''}${H.btn('close-modal','取消','','flat')}<button class="btn primary" type="submit" form="project-form">${i('check','',15)} 保存项目</button>`;
+    } else if (modal.type === 'machine-manage') {
+      title = '管理工作机器';
+      const list = (CS.ui.machines || []).filter(m => m.kind === 'ssh');
+      const rows = list.map(m => {
+        const probe = (CS.ui.machineProbes || {})[m.id];
+        const status = probe === undefined ? '<span class="tiny muted">未探测</span>'
+          : probe.ok ? `<span class="tiny" style="color:var(--green)">在线 · ${probe.latencyMs}ms</span>`
+          : `<span class="tiny" style="color:var(--red)">${e(probe.error || '不可达')}</span>`;
+        return `<div class="machine-row"><div class="machine-row-main"><strong>${e(m.name)}</strong><span class="tiny muted mono">${e(m.user ? m.user + '@' : '')}${e(m.host)}${m.port !== 22 ? ':' + m.port : ''}</span>${status}</div><div class="row gap-4">${iconBtn('machine-probe','refresh','测试连接',`data-id="${e(m.id)}"`)}${iconBtn('machine-delete','trash','删除',`data-id="${e(m.id)}"`)}</div></div>`;
+      }).join('');
+      body = `<div class="modal-pad">`
+        + `<p class="small muted mb-12">登记的 SSH 机器会出现在所有用户的工作机器选择里 —— 命令以服务账号的 SSH 密钥在该机器上执行，目标机需先把密钥加入 authorized_keys。</p>`
+        + `<div class="machine-list">${rows || '<p class="small muted">还没有登记的机器。</p>'}</div>`
+        + `<hr class="divider mt-16">`
+        + `<form id="machine-add-form" data-form="machine-add"><div class="field-row-2">`
+        + `<div class="field"><label for="machine-name">名称</label><input id="machine-name" name="name" placeholder="如 GPU-01" maxlength="60"></div>`
+        + `<div class="field"><label for="machine-host">主机</label><input id="machine-host" name="host" placeholder="IP 或主机名" required maxlength="255"></div>`
+        + `</div><div class="field-row-2">`
+        + `<div class="field"><label for="machine-user">用户</label><input id="machine-user" name="user" placeholder="SSH 登录用户" required maxlength="64"></div>`
+        + `<div class="field"><label for="machine-port">端口</label><input id="machine-port" name="port" type="number" min="1" max="65535" value="22"></div>`
+        + `</div><div class="field">`
+        + `<label for="machine-ident">私钥路径（可选，默认服务账号的 ~/.ssh/id_*）</label><input id="machine-ident" name="identityFile" placeholder="/var/lib/sigmaflow/.ssh/id_ed25519" maxlength="300">`
+        + `</div><div class="field">`
+        + `<label for="machine-wd">远端工作目录（可选，命令默认先 cd 到这里；不填则用本地项目路径）</label><input id="machine-wd" name="remoteWorkdir" placeholder="/data/agent-work" maxlength="300">`
+        + `</div></form></div>`;
+      footer = `${H.btn('close-modal','取消','','flat')}<button class="btn primary" type="submit" form="machine-add-form">${i('plus','',15)} 登记机器</button>`;
     } else if (modal.type === 'remote-project') {
       title = '连接远程项目';
       body = `<form id="remote-project-form" data-form="remote-project"><div class="field"><label for="remote-project-name">项目名称</label><input id="remote-project-name" name="name" placeholder="例如 team_shared_atlas" maxlength="60" required autocomplete="off"></div><div class="field"><label for="remote-project-address">远程地址</label><input id="remote-project-address" name="address" placeholder="https://sigmaflow.example.org/share/…" spellcheck="false"></div><span class="hint">连接后项目会列在本机项目列表中，数据仍保存在远端。</span></form>`;
@@ -2994,6 +3020,40 @@ CS.liveBlocks = {
       CS.ui.modelMenu = false; emitRender();
       try { await CS.api.modelCall('model.save', 'POST', '/models', { id: model.id, providerId: model.providerId, model: model.model, isDefault: true, contextWindow: model.contextWindow || null }); CS.agent.loadModels(); }
       catch (error) { CS.toast('切换默认模型失败：' + CS.api.friendlyError(error), 'error'); }
+    },
+    'toggle-machine-menu': () => { CS.ui.machineMenu = !CS.ui.machineMenu; CS.ui.machineSearch = ''; if (CS.ui.machineMenu) CS.machines.load(); CS.render(); },
+    'machine-search': ev => { CS.ui.machineSearch = ev.target.value; const menu = document.querySelector('.machine-menu'); if (!menu) return; CS.render(); setTimeout(() => document.querySelector('.machine-menu input')?.focus(), 0); },
+    'pick-machine': async id => {
+      CS.ui.machineMenu = false;
+      if (id === CS.ui.selectedMachine) { CS.render(); return; }
+      try {
+        const out = await CS.api.request('/machines/select', { method: 'POST', body: JSON.stringify({ machineId: id }) });
+        CS.ui.selectedMachine = out.selected;
+        CS.render();
+        CS.toast(`工作机器已切换：${out.name || (id === 'local' ? '此计算机' : id)}。新命令与终端将在该机器上执行。`, 'info');
+      } catch (err) { CS.toast((err && err.message) || '切换失败', 'error'); }
+    },
+    'machine-manage': () => { CS.ui.machineMenu = false; CS.render(); CS.showModal('machine-manage'); },
+    'machine-probe': async id => {
+      if (!CS.ui.machineProbes) CS.ui.machineProbes = {};
+      CS.ui.machineProbes[id] = { probing: true }; CS.renderModal();
+      try {
+        const out = await CS.api.request(`/machines/${encodeURIComponent(id)}/probe`, { method: 'POST' });
+        CS.ui.machineProbes[id] = out;
+      } catch (err) { CS.ui.machineProbes[id] = { ok: false, error: (err && err.message) || '探测失败' }; }
+      CS.renderModal();
+    },
+    'machine-delete': async id => {
+      const m = (CS.ui.machines || []).find(x => x.id === id); if (!m) return;
+      CS.showModal('confirm', { title: '删除工作机器？', message: `将删除「${m.name}」（${m.user ? m.user + '@' : ''}${m.host}）。已选中的用户会回落到“此计算机”。`, confirmAction: 'machine-delete-confirm', confirmLabel: '删除', danger: true, machineTarget: id });
+    },
+    'machine-delete-confirm': async ev => {
+      const id = (CS.ui.modal && CS.ui.modal.machineTarget) || '';
+      try {
+        await CS.api.request(`/machines/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        CS.closeModal(); await CS.machines.load(); CS.render();
+        CS.toast('机器已删除，相关选择已回落到“此计算机”。', 'info');
+      } catch (err) { CS.toast((err && err.message) || '删除失败', 'error'); }
     },
     'toggle-project-menu': () => { CS.ui.projectMenu = !CS.ui.projectMenu; CS.render(); },
     'clear-project': () => { CS.state.projectId = null; CS.ui.projectMenu = false; CS.save(); CS.render(); },
@@ -4601,6 +4661,22 @@ CS.liveBlocks = {
       CS.state.projects.unshift(project);CS.state.projectId=project.id;
       CS.save();CS.closeModal();CS.render();CS.toast('已连接远程项目。');
       CS.api.modelCall('project.save','POST','/projects',{id:project.id,name,description:project.description,tags:['远程'],icon:'folder',remote:address}).catch(()=>{});
+    } else if(type==='machine-add') {
+      const name=(form.querySelector('[name="name"]')?.value||'').trim();
+      const host=(form.querySelector('[name="host"]')?.value||'').trim();
+      const user=(form.querySelector('[name="user"]')?.value||'').trim();
+      const port=Number(form.querySelector('[name="port"]')?.value)||22;
+      const identityFile=(form.querySelector('[name="identityFile"]')?.value||'').trim();
+      const remoteWorkdir=(form.querySelector('[name="remoteWorkdir"]')?.value||'').trim();
+      if(!host) {CS.toast('主机不能为空。','error');return;}
+      if(!user) {CS.toast('SSH 用户不能为空。','error');return;}
+      (async () => {
+        try {
+          await CS.api.request('/machines', {method:'POST', body:JSON.stringify({name,host,user,port,identityFile,remoteWorkdir})});
+          await CS.machines.load(); CS.render();
+          CS.toast(`机器「${name||host}」已登记，建议先“测试连接”确认可达。`);
+        } catch(e) { CS.toast((e&&e.message)||'登记失败','error'); }
+      })();
     } else if(type==='note') {
       const text=document.getElementById('paper-note-text').value; CS.state.notes[CS.ui.modal.id]=text;CS.save();CS.closeModal();CS.render();CS.toast('阅读笔记已保存。');
     }
@@ -4702,6 +4778,21 @@ CS.liveBlocks = {
     else CS.toast('请在数据页面或文件导入区域拖入文件。','error');
   });
   window.addEventListener('error',event=>{console.error('[' + CS.brand + ']',event.message);});
+  CS.machines = {
+    // 工作机器列表与选择(服务端按账号持久化)。功能关闭时 /machines 返回
+    // enabled:false —— 静默跳过, 前端不渲染入口。
+    async load() {
+      try {
+        const out = await CS.api.request('/machines');
+        CS.ui.machinesLoaded = true;
+        if (!out || out.enabled === false) { CS.ui.machines = []; CS.ui.selectedMachine = 'local'; CS.ui.canManageMachines = false; return; }
+        CS.ui.machines = Array.isArray(out.machines) ? out.machines : [];
+        CS.ui.selectedMachine = out.selected || 'local';
+        CS.ui.canManageMachines = !!out.canManage;
+        CS.render();
+      } catch (e) { CS.ui.machinesLoaded = false; }
+    },
+  };
   CS.agent.loadModels = async () => {
     try {
       const [pv, md, mg] = await Promise.all([
@@ -5036,6 +5127,7 @@ CS.liveBlocks = {
     }
     if (ssoWelcome && me && me.user && me.user.name) CS.toast(ssoWelcome);
     CS.agent.loadModels();
+    CS.machines.load();      // 工作机器列表 + 服务端记录的选择(功能关闭时静默)
     // 管理员身份探一次: 决定侧栏是否出现入口; 在 #/admin 时直接拉数据
     if (CS.feature('admin')) {
       CS.admin.probe().then(ok => { CS.render(); if (ok && CS.ui.route === 'admin') CS.admin.load(); });

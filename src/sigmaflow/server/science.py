@@ -699,7 +699,7 @@ def _dlog(event: str, level: int = logging.INFO, **kv) -> None:
         )
         if len(text) > 200:
             text = text[:200] + "…"
-        if any(c in text for c in " \=") or not text:
+        if any(c in text for c in " \\=") or not text:
             text = '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
         parts.append(f"{key}={text}")
     _LOGGER_SF.log(level, "[sf] %s%s", event, (" " + " ".join(parts)) if parts else "")
@@ -1708,6 +1708,8 @@ class ScienceAPI:
         self._register_system_routes(router)
 
         self._register_fs_routes(router)
+
+        self._register_machine_routes(router)
 
         self._register_chat_routes(router)
 
@@ -2955,6 +2957,91 @@ class ScienceAPI:
             if not self.model_store.delete_model(model_id):
                 raise HTTPException(status_code=404, detail="Model not found")
             return {"models": self.model_store.list_models()}
+
+    def _register_machine_routes(self, router: APIRouter) -> None:
+        """工作机器(工作位置)选择: 列表与选择对所有登录用户开放,
+        登记增删与连通性探测仅管理员 —— 注册任意 host 等于开放内网横向移动,
+        不能交给普通用户。功能开关 features.machineSelector 关闭时整体 403。
+        """
+        from .science_admin_api import _is_admin
+        from .science_machines import (
+            add_machine,
+            delete_machine,
+            feature_enabled,
+            get_selection,
+            list_machines,
+            probe_machine,
+            set_selection,
+        )
+
+        def _gate() -> None:
+            if not feature_enabled():
+                raise HTTPException(status_code=403, detail="本部署未开放工作机器选择")
+
+        def _account() -> str:
+            from .science_sandbox import sandbox_account
+
+            return sandbox_account(_current_user()) or ""
+
+        @router.get("/machines")
+        async def machines_list(request: Request):
+            _check_origin(request)
+            if not feature_enabled():
+                return {"enabled": False, "machines": [], "selected": "local"}
+            account = _account()
+            return {
+                "enabled": True,
+                "machines": list_machines(),
+                "selected": get_selection(account),
+                "canManage": _is_admin(_current_user()),
+            }
+
+        @router.post("/machines/select")
+        async def machines_select(payload: dict, request: Request):
+            _check_origin(request)
+            _gate()
+            account = _account()
+            try:
+                selected = set_selection(account, str(payload.get("machineId") or ""))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            name = "此计算机"
+            if selected != "local":
+                for m in list_machines():
+                    if m["id"] == selected:
+                        name = m["name"]
+            return {"selected": selected, "name": name}
+
+        @router.post("/machines")
+        async def machines_add(payload: dict, request: Request):
+            _check_origin(request)
+            _gate()
+            if not _is_admin(_current_user()):
+                raise HTTPException(status_code=403, detail="只有管理员能登记工作机器")
+            try:
+                machine = await asyncio.to_thread(add_machine, payload)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            return {"machine": machine}
+
+        @router.delete("/machines/{machine_id}")
+        async def machines_delete(machine_id: str, request: Request):
+            _check_origin(request)
+            _gate()
+            if not _is_admin(_current_user()):
+                raise HTTPException(status_code=403, detail="只有管理员能删除工作机器")
+            ok = await asyncio.to_thread(delete_machine, machine_id)
+            if not ok:
+                raise HTTPException(status_code=404, detail="机器不存在")
+            return {"deleted": machine_id}
+
+        @router.post("/machines/{machine_id}/probe")
+        async def machines_probe(machine_id: str, request: Request):
+            _check_origin(request)
+            _gate()
+            if not _is_admin(_current_user()):
+                raise HTTPException(status_code=403, detail="只有管理员能探测工作机器")
+            return await asyncio.to_thread(probe_machine, machine_id)
 
     def _register_fs_routes(self, router: APIRouter) -> None:
         """Register routes for this domain (order preserved)."""

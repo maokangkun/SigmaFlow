@@ -1349,7 +1349,7 @@ V.ctxRing = () => {
   V.composer = (home = false) => {
     const foldBtn = home ? '' : CS.state.settings.composerCollapsed ? `<button type="button" class="composer-expand" data-action="composer-fold" aria-label="展开输入框" title="展开输入框">${i('dna', '', 20)}</button>` : `<button type="button" class="composer-fold" data-action="composer-fold" aria-label="收起输入框" title="收起输入框，腾出空间浏览会话">${i('minimize2', '', 12)}</button>`;
     const wrap = home ? 'composer-home' : 'chat-composer' + (CS.state.settings.composerCollapsed && !home ? ' composer-collapsed' : '');
-    return `<div class="${wrap}">${foldBtn}${!home ? `<button type="button" class="jump-latest" data-action="jump-latest" title="跳到最新消息"${CS.ui.canJumpLatest ? '' : ' hidden'}>${i('down', '', 14)}</button>` : ''}${home ? `<div class="composer-project"><button type="button" class="model-select-btn project-select-btn" data-action="toggle-project-menu" aria-haspopup="listbox" aria-expanded="${!!CS.ui.projectMenu}">${(() => { const cp = CS.activeProject(); return `${cp ? `<span class="project-icon" data-action="clear-project" title="取消项目关联">${i('folder','',13)}${i('x','',13)}</span>` : i('folder','',13)}<span>${e(cp?.name || '选择项目')}</span>`; })()}${i('down','',13)}</button>${CS.ui.projectMenu ? `<div class="model-menu dd-down" role="menu">${CS.state.projects.filter(p => !p.archived).map(p => `<button type="button" class="model-menu-item" role="menuitem" data-action="pick-project" data-id="${e(p.id)}"><span>${e(p.name)}</span>${CS.state.projectId === p.id ? i('check','',13) : ''}</button>`).join('')}<div class="menu-divider"></div><button type="button" class="model-menu-item" data-action="new-project">${i('plus','',14)}<span>新建项目</span></button><button type="button" class="model-menu-item" data-action="connect-project">${i('external','',14)}<span>连接远程项目</span></button></div>` : ''}</div>` : ''}<form class="composer" data-form="composer">
+    return `<div class="${wrap}">${foldBtn}${!home ? `<button type="button" class="jump-latest" data-action="jump-latest" title="跳到最新消息"${CS.ui.canJumpLatest ? '' : ' hidden'}>${i('down', '', 14)}</button>` : ''}${home ? `${V.machineSelect()}<div class="composer-project"><button type="button" class="model-select-btn project-select-btn" data-action="toggle-project-menu" aria-haspopup="listbox" aria-expanded="${!!CS.ui.projectMenu}">${(() => { const cp = CS.activeProject(); return `${cp ? `<span class="project-icon" data-action="clear-project" title="取消项目关联">${i('folder','',13)}${i('x','',13)}</span>` : i('folder','',13)}<span>${e(cp?.name || '选择项目')}</span>`; })()}${i('down','',13)}</button>${CS.ui.projectMenu ? `<div class="model-menu dd-down" role="menu">${CS.state.projects.filter(p => !p.archived).map(p => `<button type="button" class="model-menu-item" role="menuitem" data-action="pick-project" data-id="${e(p.id)}"><span>${e(p.name)}</span>${CS.state.projectId === p.id ? i('check','',13) : ''}</button>`).join('')}<div class="menu-divider"></div><button type="button" class="model-menu-item" data-action="new-project">${i('plus','',14)}<span>新建项目</span></button><button type="button" class="model-menu-item" data-action="connect-project">${i('external','',14)}<span>连接远程项目</span></button></div>` : ''}</div>` : ''}<form class="composer" data-form="composer">
     ${CS.ui.attachments.length ? `<div class="attachment-list">${CS.ui.attachments.map(id => { const d = CS.state.datasets.find(x => x.id === id); return d ? `<span class="attachment">${i('file')}<span>${e(d.name)}</span>${iconBtn('remove-attachment','x','移除附件',`data-id="${e(id)}"`)}</span>` : ''; }).join('')}</div>` : ''}
     ${(CS.ui.pendingUploads || []).length ? `<div class="upload-strip">${CS.ui.pendingUploads.map(u => `<span class="upload-chip ${u.status}" title="${e(u.error ? u.name + '：' + u.error : u.path || u.name)}">${u.status === 'uploading' ? '<span class="upload-spin" aria-hidden="true"></span>' : u.thumb ? `<img class="upload-thumb" src="${e(u.thumb)}" alt="">` : i('file', '', 14)}<span class="upload-chip-name">${e(u.name)}</span>${u.status === 'error' ? '<span class="tiny danger-text">失败</span>' : ''}${u.status !== 'uploading' ? iconBtn('remove-upload','x','移除',`data-name="${e(u.name)}"`) : ''}</span>`).join('')}</div>` : ''}
     <textarea id="composer-text" aria-label="研究问题" placeholder="${(() => { const cur = CS.currentRun(); return cur && cur.kind === 'chat' && cur.messages?.some(m => m.streaming) ? '回复生成中——发送将作为引导消息插入当前任务…' : home ? '描述你的科研问题…' : '继续提问，或调整分析计划…'; })()}" rows="3" maxlength="6000">${e(CS.ui.composer)}</textarea>
@@ -1379,6 +1379,31 @@ V.ctxRing = () => {
   V.home = () => `<section class="home-page">${CS.dnaArt()}<div class="home-content"><div class="home-brand"><div class="kicker">${i('dna','',26)}</div><h1>${e(CS.brand.replace(/\s+\S+$/, ''))} <span>${e((CS.brand.match(/\S+$/) || [''])[0])}</span></h1></div>${V.composer(true)}<div class="home-shortcuts">
     ${V.homeCards()}${V.toolsCard()}
   </div></div><div class="home-bottom"><span>FROM DATA TO DISCOVERY</span><span>·</span><button class="text-button" data-nav="help">使用指南 ${i('arrow','',12)}</button></div></section>`;
+
+  // 工作机器选择器(输入框上方, 项目选择按钮左边): 默认"此计算机",
+  // 也可选管理员登记的 SSH 机器。选择持久化在服务端(按账号),
+  // 命令与终端在所选机器上执行(见 science_machines.machine_argv)。
+  V.machineSelect = () => {
+    if (!CS.feature('machineSelector')) return '';
+    const sel = CS.ui.machines.find(m => m.id === CS.ui.selectedMachine) || { id: 'local', name: '此计算机' };
+    const icon = sel.kind === 'ssh' ? 'network' : 'panel';
+    let menu = '';
+    if (CS.ui.machineMenu) {
+      const q = CS.ui.machineSearch.trim().toLowerCase();
+      const ssh = CS.ui.machines.filter(m => m.kind === 'ssh')
+        .filter(m => !q || (m.name + ' ' + m.user + '@' + m.host).toLowerCase().includes(q));
+      const isSel = id => CS.ui.selectedMachine === id;
+      const row = m => `<button type="button" class="model-menu-item" role="menuitem" data-action="pick-machine" data-id="${e(m.id)}">${i(m.kind === 'ssh' ? 'network' : 'panel', '', 13)}<span>${e(m.name)}</span>${m.kind === 'ssh' ? `<span class="tiny muted mono machine-host">${e(m.user ? m.user + '@' : '')}${e(m.host)}</span>` : ''}${isSel(m.id) ? i('check', '', 13) : ''}</button>`;
+      menu = `<div class="model-menu machine-menu" role="menu">`
+        + `<div class="machine-menu-search">${i('search', '', 12)}<input type="text" placeholder="搜索机器" value="${e(CS.ui.machineSearch)}" data-action="machine-search" aria-label="搜索机器"></div>`
+        + row({ id: 'local', name: '此计算机', kind: 'local' })
+        + (ssh.length ? '<div class="menu-divider"></div>' + ssh.map(row).join('') : '<div class="menu-divider"></div><div class="machine-menu-empty tiny muted">还没有登记 SSH 机器，点下方"管理机器"登记</div>')
+        + (CS.ui.canManageMachines ? '<div class="menu-divider"></div><button type="button" class="model-menu-item" role="menuitem" data-action="machine-manage">' + i('settings', '', 14) + '<span>管理机器…</span></button>' : '')
+        + `<div class="machine-menu-note tiny muted">命令与终端将在所选机器上执行</div>`
+        + `</div>`;
+    }
+    return `<div class="composer-machine dd-wrap"><button type="button" class="model-select-btn machine-select-btn" data-action="toggle-machine-menu" aria-haspopup="menu" aria-expanded="${!!CS.ui.machineMenu}" title="工作机器：命令与终端在所选机器上执行">${i(icon, '', 13)}<span class="machine-name">${e(sel.name)}</span>${i('down', '', 13)}</button>${menu}</div>`;
+  };
 
   V.chat = () => {
     const run = CS.currentRun();
