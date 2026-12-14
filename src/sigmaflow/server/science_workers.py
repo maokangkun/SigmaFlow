@@ -184,6 +184,13 @@ def _reap_stale(port: int, worker_ports: list) -> list:
     return killed
 
 
+def _proc_scan():
+    # /proc 全量 pid 枚举(用于孤儿识别; _cmdline 已有)。
+    for _entry in os.listdir("/proc"):
+        if _entry.isdigit():
+            yield int(_entry)
+
+
 def _port_busy(port: int, host: str = "127.0.0.1") -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         try:
@@ -244,6 +251,26 @@ def serve_sharded(port: int, config: Optional[str], workers: int) -> int:
     # 有界等待: 30s 内端口释放就继续, 超时才报真实占用。
     _deadline = time.monotonic() + 30.0
     while _port_busy(port):
+        # 等待期间识别并清掉孤儿: kill -9 引导进程时 finally 不执行, 上一轮的
+        # node 分片代理不在 state 文件里, _reap_stale 认不出 —— 它会永远占住端口,
+        # 光等 30s 等不来释放。按命令行窄匹配(本服务标识+本端口号)SIGKILL,
+        # 与 _reap_stale 同一鉴别标准, 只是数据源从 state 文件换成 /proc 全扫。
+        for _pid in _proc_scan():
+            _cmd = _cmdline(_pid)
+            if not _cmd:
+                continue
+            if (
+                "science_shard_proxy" in _cmd or "science.cmd:build_server" in _cmd
+            ) and f"--port {port} " in _cmd + " ":
+                try:
+                    os.kill(_pid, signal.SIGKILL)
+                    print(
+                        f"[serve] 清掉占用端口的孤儿进程 {port}: {_pid}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                except OSError:
+                    pass
         if time.monotonic() >= _deadline:
             raise RuntimeError(f"端口 {port} 已被非本服务进程占用, 请先停掉占用者")
         time.sleep(2.0)
