@@ -2178,3 +2178,35 @@ def _remote_fs_op_payload(machine, action: str, src: str, dst: str, name: str) -
     if proc.returncode != 0:
         raise _remote_fail(proc)
     return {"ok": True}
+
+
+# 远端采集脚本(见工作区 remote-stats-src.py 的内容, 以 base64 常量内嵌):
+# OS/CPU/内存/磁盘(home)/GPU(nvidia-smi), 输出形状与 _system_stats 对齐。
+_REMOTE_STATS_B64 = "aW1wb3J0IGpzb24sIG9zLCBwbGF0Zm9ybSwgc2h1dGlsLCBzdWJwcm9jZXNzCm91dCA9IHsib3MiOiAiIiwgImNwdSI6IHt9LCAibWVtb3J5Ijoge30sICJkaXNrcyI6IFtdLCAiZ3B1cyI6IFtdLCAibmV0IjogeyJ1cF9icHMiOiAwLCAiZG93bl9icHMiOiAwfX0KdHJ5OgogICAgd2l0aCBvcGVuKCIvZXRjL29zLXJlbGVhc2UiKSBhcyBmaDoKICAgICAgICBmb3IgbGluZSBpbiBmaDoKICAgICAgICAgICAgaWYgbGluZS5zdGFydHN3aXRoKCJQUkVUVFlfTkFNRT0iKToKICAgICAgICAgICAgICAgIG91dFsib3MiXSA9IGxpbmUuc3BsaXQoIj0iLCAxKVsxXS5zdHJpcCgpLnN0cmlwKCciJykKICAgICAgICAgICAgICAgIGJyZWFrCmV4Y2VwdCBFeGNlcHRpb246CiAgICBwYXNzCmlmIG5vdCBvdXRbIm9zIl06CiAgICBvdXRbIm9zIl0gPSBwbGF0Zm9ybS5zeXN0ZW0oKSArICIgIiArIHBsYXRmb3JtLnJlbGVhc2UoKQp0cnk6CiAgICB3aXRoIG9wZW4oIi9wcm9jL2NwdWluZm8iKSBhcyBmaDoKICAgICAgICBmb3IgbGluZSBpbiBmaDoKICAgICAgICAgICAgaWYgbGluZS5zdGFydHN3aXRoKCJtb2RlbCBuYW1lIik6CiAgICAgICAgICAgICAgICBvdXRbImNwdSJdWyJtb2RlbCJdID0gbGluZS5zcGxpdCgiOiIsIDEpWzFdLnN0cmlwKCkKICAgICAgICAgICAgICAgIGJyZWFrCmV4Y2VwdCBFeGNlcHRpb246CiAgICBwYXNzCm91dFsiY3B1Il1bImNvcmVzIl0gPSBvcy5jcHVfY291bnQoKSBvciAwCnRyeToKICAgIHdpdGggb3BlbigiL3Byb2MvbWVtaW5mbyIpIGFzIGZoOgogICAgICAgIG1lbSA9IHt9CiAgICAgICAgZm9yIGxpbmUgaW4gZmg6CiAgICAgICAgICAgIGssIF8sIHYgPSBsaW5lLnBhcnRpdGlvbigiOiIpCiAgICAgICAgICAgIG1lbVtrLnN0cmlwKCldID0gaW50KHYuc3RyaXAoKS5zcGxpdCgpWzBdKSBpZiB2LnN0cmlwKCkgZWxzZSAwCiAgICB0b3RhbF9rYiA9IG1lbS5nZXQoIk1lbVRvdGFsIiwgMCkKICAgIGF2YWlsX2tiID0gbWVtLmdldCgiTWVtQXZhaWxhYmxlIiwgMCkKICAgIG91dFsibWVtb3J5Il0gPSB7CiAgICAgICAgInRvdGFsX2diIjogcm91bmQodG90YWxfa2IgLyAxMDQ4NTc2LCAxKSwKICAgICAgICAidXNlZF9nYiI6IHJvdW5kKCh0b3RhbF9rYiAtIGF2YWlsX2tiKSAvIDEwNDg1NzYsIDEpLAogICAgICAgICJwZXJjZW50Ijogcm91bmQoKHRvdGFsX2tiIC0gYXZhaWxfa2IpICogMTAwIC8gdG90YWxfa2IsIDEpIGlmIHRvdGFsX2tiIGVsc2UgMCwKICAgIH0KZXhjZXB0IEV4Y2VwdGlvbjoKICAgIHBhc3MKdHJ5OgogICAgaG9tZSA9IG9zLnBhdGguZXhwYW5kdXNlcigifiIpCiAgICBkdSA9IHNodXRpbC5kaXNrX3VzYWdlKGhvbWUpCiAgICBvdXRbImRpc2tzIl0gPSBbewogICAgICAgICJwYXRoIjogaG9tZSwKICAgICAgICAidG90YWxfZ2IiOiByb3VuZChkdS50b3RhbCAvIDEwNzM3NDE4MjQsIDEpLAogICAgICAgICJ1c2VkX2diIjogcm91bmQoZHUudXNlZCAvIDEwNzM3NDE4MjQsIDEpLAogICAgICAgICJwZXJjZW50Ijogcm91bmQoZHUudXNlZCAqIDEwMCAvIGR1LnRvdGFsLCAxKSBpZiBkdS50b3RhbCBlbHNlIDAsCiAgICB9XQpleGNlcHQgRXhjZXB0aW9uOgogICAgcGFzcwp0cnk6CiAgICBwID0gc3VicHJvY2Vzcy5ydW4oWyJudmlkaWEtc21pIiwgIi0tcXVlcnktZ3B1PW5hbWUsbWVtb3J5LnRvdGFsLG1lbW9yeS51c2VkLHV0aWxpemF0aW9uLmdwdSIsCiAgICAgICAgICAgICAgICAgICAgICAiLS1mb3JtYXQ9Y3N2LG5vaGVhZGVyLG5vdW5pdHMiXSwgY2FwdHVyZV9vdXRwdXQ9VHJ1ZSwgdGV4dD1UcnVlLCB0aW1lb3V0PTEwKQogICAgaWYgcC5yZXR1cm5jb2RlID09IDA6CiAgICAgICAgZm9yIGxuIGluIHAuc3Rkb3V0LnN0cmlwKCkuc3BsaXRsaW5lcygpOgogICAgICAgICAgICBwYXJ0cyA9IFt4LnN0cmlwKCkgZm9yIHggaW4gbG4uc3BsaXQoIiwiKV0KICAgICAgICAgICAgaWYgbGVuKHBhcnRzKSA9PSA0OgogICAgICAgICAgICAgICAgb3V0WyJncHVzIl0uYXBwZW5kKHsKICAgICAgICAgICAgICAgICAgICAibmFtZSI6IHBhcnRzWzBdLAogICAgICAgICAgICAgICAgICAgICJtZW1fdG90YWxfZ2IiOiByb3VuZChmbG9hdChwYXJ0c1sxXSkgLyAxMDI0LCAxKSwKICAgICAgICAgICAgICAgICAgICAibWVtX3VzZWRfZ2IiOiByb3VuZChmbG9hdChwYXJ0c1syXSkgLyAxMDI0LCAxKSwKICAgICAgICAgICAgICAgICAgICAidXNhZ2UiOiBmbG9hdChwYXJ0c1szXSksCiAgICAgICAgICAgICAgICB9KQpleGNlcHQgRXhjZXB0aW9uOgogICAgcGFzcwpwcmludChqc29uLmR1bXBzKG91dCkpCg=="
+
+
+def _remote_system_stats(machine) -> dict:
+    """远端机器的硬件信息条数据: ssh 到该机器执行采集脚本(远端需有 python3)。"""
+    import json as _json
+
+    # 脚本经 stdin 送达(避免 shell 引号/特殊字符在 ssh 传输中被再解释):
+    #   远端 python3 -c 'import base64;exec(base64.b64decode(__import__("sys").stdin.read()))'
+    script = 'python3 -c "import base64,sys;exec(base64.b64decode(sys.stdin.read()))"'
+    try:
+        proc = _remote_run(
+            machine, script, input_bytes=_REMOTE_STATS_B64.encode("ascii"), timeout=25.0
+        )
+    except subprocess.TimeoutExpired:
+        raise HTTPException(status_code=504, detail="远程机器状态采集超时")
+    if proc.returncode != 0:
+        raise _remote_fail(proc)
+    text = (proc.stdout or b"").decode("utf-8", "replace")
+    start = text.find("{")
+    if start < 0:
+        raise HTTPException(status_code=502, detail="远程机器状态采集失败")
+    try:
+        data = _json.loads(text[start:])
+    except ValueError:
+        raise HTTPException(status_code=502, detail="远程机器状态解析失败")
+    data["machine"] = str(machine.get("name") or machine.get("host") or "")
+    return data

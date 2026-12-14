@@ -1341,7 +1341,7 @@
     const startChat = prompt => {
     const run = {
       id: CS.uid('run'), kind: 'chat', title: prompt.slice(0, 24) || (CS.ui.pendingUploads || []).find(u => u.status === 'done')?.name?.slice(0, 24) || '新会话',
-      projectId: CS.state.projectId, prompt, datasetIds: [...CS.ui.attachments], config: {},
+      projectId: CS.state.projectId, prompt, datasetIds: [...CS.ui.attachments], config: {}, machine: CS.ui.selectedMachine || 'local',
       messages: [], steps: [], createdAt: new Date().toISOString(), status: 'complete',
       progress: 0, transport: 'chat', isDemo: false,
     };
@@ -2031,7 +2031,7 @@ CS.liveBlocks = {
       return out;
     };
     const payload = {
-      id: run.id, title: run.title, projectId: run.projectId,
+      id: run.id, title: run.title, projectId: run.projectId, machine: run.machine || 'local',
       pinned: !!conv?.pinned, archived: !!conv?.archived,
       content: run.messages.filter(m => m.role === 'user' || m.role === 'assistant')
         .map(m => { const sb = m.role === 'assistant' ? savedBlocks(m) : []; return { role: m.role, content: m.content, at: m.at, ...(m.steering ? { steering: true, ...(m.steerId ? { steerId: m.steerId } : {}) } : {}), ...(m.model ? { model: m.model } : {}), ...(m.reasoning ? { reasoning: m.reasoning } : {}), ...(m.tools?.length ? { tools: m.tools } : {}), ...(m.asks?.length ? { asks: m.asks } : {}), ...(sb.length ? { blocks: sb } : {}), ...(m.deliverables?.length ? { deliverables: m.deliverables } : {}), ...(m.error ? { error: m.error } : {}), ...(m.tokens ? { tokens: m.tokens, promptTokens: m.promptTokens, elapsed: m.elapsed, ...(m.contextTokens ? { contextTokens: m.contextTokens } : {}), ...(m.cacheTokens ? { cacheTokens: m.cacheTokens } : {}) } : {}) }; }),

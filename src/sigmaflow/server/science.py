@@ -159,6 +159,7 @@ from .science_fs import (
     _remote_fs_file_payload,
     _remote_fs_upload_payload,
     _remote_fs_op_payload,
+    _remote_system_stats,
     _pty_key_of,
     scoped_project,
     user_relative_roots,
@@ -446,6 +447,7 @@ class ConversationIn(BaseModel):
     pinned: Optional[bool] = None
     archived: Optional[bool] = None
     content: Optional[list] = None
+    machine: Optional[str] = None
 
 
 class ToolsUpdateIn(BaseModel):
@@ -2642,6 +2644,9 @@ class ScienceAPI:
 
             if not _deploy().feature("hardwareBar", True):
                 raise HTTPException(status_code=404, detail="本部署未启用系统状态接口")
+            machine = _selected_fs_machine(_current_user())
+            if machine is not None:
+                return await asyncio.to_thread(_remote_system_stats, machine)
             data = await asyncio.to_thread(_system_stats)
             return _redact_system_stats(data)
 
@@ -6560,6 +6565,7 @@ class ScienceProjectStore:
             "updatedAt": conv.get("updatedAt"),
             # 运行状态(running/done): 服务端工作线程的真实生命周期
             "status": conv.get("status") or "done",
+            "machine": conv.get("machine") or "local",
         }
 
     def list_conversations(self) -> list:
@@ -6597,6 +6603,9 @@ class ScienceProjectStore:
             conv["pinned"] = bool(payload.pinned)
         elif "pinned" not in conv:
             conv["pinned"] = False
+        # 会话所属机器(首建时定下, 后续同步不覆盖): 侧栏标签与运行路由据此
+        if payload.machine and "machine" not in conv:
+            conv["machine"] = _clip(payload.machine, 100)
         if payload.archived is not None:
             conv["archived"] = bool(payload.archived)
         elif "archived" not in conv:
