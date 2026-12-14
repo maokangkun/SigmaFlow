@@ -514,6 +514,10 @@ class Deployment:
                 # ``features.hardwareBar: false`` 即可整条不渲染 —— 后端 /system
                 # 仍然可用, 只是前端不再拉取。
                 "hardwareBar": self.feature("hardwareBar", True),
+                # 工作机器选择器(输入框上方, 项目按钮左边)。默认开;
+                # 只在本机跑的部署(如 PathoSeer)写 features.machineSelector: false,
+                # 后端 /api/machines 与前端按钮一起关闭。
+                "machineSelector": self.feature("machineSelector", True),
             },
             "configured": bool(self.path),
             "path": self.path,
