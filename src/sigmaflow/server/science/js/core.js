@@ -683,7 +683,9 @@ CS.canTargetProject = id => {
 CS.activeProject = () => {
   const st = CS.state || {};
   if (!st.projectId) return null;
-  return (st.projects || []).find(p => p.id === st.projectId && !p.archived) || null;
+  // 当前项目必须属于当前选中机器: 切到远端机器后本机项目不再显示在按钮上
+  const mid = (CS.ui && CS.ui.selectedMachine) || 'local';
+  return (st.projects || []).find(p => p.id === st.projectId && !p.archived && (p.machine || 'local') === mid) || null;
 };
 // 部署配置里的公共只读数据记录(真实文件): 不进 localStorage, 每次按 window.__DEPLOY
 // 重建 —— 配置改了刷新即生效, 也不会被某个账号的旧存档盖住。

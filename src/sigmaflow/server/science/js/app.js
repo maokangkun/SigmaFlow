@@ -3028,12 +3028,26 @@ CS.liveBlocks = {
       if (id === CS.ui.selectedMachine) { CS.render(); return; }
       try {
         const out = await CS.api.request('/machines/select', { method: 'POST', body: JSON.stringify({ machineId: id }) });
+        const prevProject = CS.state.projectId;
+        const prevMachine = CS.ui.selectedMachine || 'local';
         CS.ui.selectedMachine = out.selected;
+        // 当前项目不属于新机器时解除关联: 按钮回到"选择项目", 新消息不带本机 projectId;
+        // 被解除的项目记在离开的机器名下, 切回该机器时自动恢复。
+        const ap = CS.activeProject();
+        if (!ap) {
+          if (!CS.ui.projectByMachine) CS.ui.projectByMachine = {};
+          if (prevProject) CS.ui.projectByMachine[prevMachine] = prevProject;
+          CS.state.projectId = null; CS.save();
+        }
+        const recalled = (CS.ui.projectByMachine || {})[out.selected || id];
+        if (!CS.state.projectId && recalled && CS.state.projects.some(p => p.id === recalled && !p.archived && (p.machine || 'local') === (CS.ui.selectedMachine || 'local'))) {
+          CS.state.projectId = recalled;
+          CS.save();
+        }
         CS.render();
         CS.toast(`工作机器已切换：${out.name || (id === 'local' ? '此计算机' : id)}。新命令与终端将在该机器上执行。`, 'info');
       } catch (err) { CS.toast((err && err.message) || '切换失败', 'error'); }
-    },
-    'machine-manage': () => { CS.ui.machineMenu = false; CS.render(); CS.showModal('machine-manage'); },
+    },    'machine-manage': () => { CS.ui.machineMenu = false; CS.render(); CS.showModal('machine-manage'); },
     'machine-save-wd': async id => {
       const input = document.querySelector('.machine-wd-input[data-id= + id + ]');
       try {
