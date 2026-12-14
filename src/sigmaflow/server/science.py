@@ -417,6 +417,7 @@ class ProjectIn(BaseModel):
     icon: str = "folder"
     remote: Optional[str] = None
     dir: Optional[str] = None
+    machine: Optional[str] = None
     # 归档状态: None 表示"本次不改动", 避免保存项目时把已归档的又恢复了
     archived: Optional[bool] = None
 
@@ -6503,6 +6504,7 @@ class ScienceProjectStore:
         project["tags"] = [_clip(t, 50) for t in (payload.tags or [])][:5]
         project["icon"] = _clip(payload.icon or "folder", 50)
         project["remote"] = _clip(payload.remote, 500) if payload.remote else None
+        project["machine"] = _clip(payload.machine or "local", 100)
         project["dir"] = _clip(payload.dir, 500) if payload.dir else None
         if self.home_root:
             # 个人目录模式: 目录不由客户端决定, 一律 <个人目录>/<项目名>。

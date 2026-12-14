@@ -4150,10 +4150,13 @@ CS.liveBlocks = {
       // 对外部署(配置了 files.publicHome)下目录不可选: 不拉目录根, 弹窗里只显示
       // "个人目录/<项目名>" 的说明
       const scoped = CS.deploy && CS.deploy.files && CS.deploy.files.publicHome;
-      if (!scoped && !CS.ui.projectsRoot) {
+      const onMachine = (CS.ui.selectedMachine || 'local') !== 'local';
+      CS.ui.projectsRoot = null;
+      if (!scoped) {
         try { CS.ui.projectsRoot = (await CS.api.request('/fs/dirs')).root; }
         catch { /* 接口不可达时保存时按名称推断 */ }
       }
+      CS.ui.projectsRootHint = scoped ? '个人目录' : (onMachine ? '远端机器目录' : '');
       CS.ui.projectsRootHint = scoped ? '个人目录' : '';
       CS.showModal('project');
       // dir 字段保持空, 占位提示"选择文件夹, 或留空使用默认路径下的同名文件夹"
@@ -4656,10 +4659,10 @@ CS.liveBlocks = {
       if (id && !_scoped) dir = CS.ui.modal.pickedDir || CS.state.projects.find(p=>p.id===id)?.dir || dir;
       if(CS.state.projects.some(p=>p.name.toLowerCase()===name.toLowerCase() && p.id!==id)) {CS.toast('已有同名项目，请换一个名称。','error');return;}
       if(id) Object.assign(CS.state.projects.find(p=>p.id===id),{name,description,tags,dir,updated:CS.today()});
-      else { const project={id:CS.uid('pr'),name,description,tags,dir,icon:'folder',created:CS.today(),updated:CS.today(),archived:false};CS.state.projects.unshift(project);CS.state.projectId=project.id; }
+      else { const _mid = CS.ui.selectedMachine || 'local'; const project={id:CS.uid('pr'),name,description,tags,dir,icon:'folder',machine:_mid,created:CS.today(),updated:CS.today(),archived:false};CS.state.projects.unshift(project);CS.state.projectId=project.id; }
       CS.save();CS.closeModal();CS.navigate('projects');CS.toast('项目已保存。');
       const saved=CS.state.projects.find(p=>p.id===id) || (id ? null : CS.state.projects[0]);
-      CS.api.modelCall('project.save','POST','/projects',{id:saved.id,name:saved.name,description:saved.description||'',tags:saved.tags||[],icon:saved.icon||'folder',dir:_scoped?'':(saved.dir||'')}).catch(()=>{});
+      CS.api.modelCall('project.save','POST','/projects',{id:saved.id,name:saved.name,description:saved.description||'',tags:saved.tags||[],icon:saved.icon||'folder',dir:_scoped?'':(saved.dir||''),machine:saved.machine||'local'}).catch(()=>{});
     } else if(type==='remote-project') {
       const name=document.getElementById('remote-project-name').value.trim(); const address=document.getElementById('remote-project-address').value.trim();
       if(!name) {CS.toast('项目名称不能为空。','error');return;}
@@ -4786,6 +4789,10 @@ CS.liveBlocks = {
   });
   window.addEventListener('error',event=>{console.error('[' + CS.brand + ']',event.message);});
   CS.machines = {
+    projectsForMachine: () => {
+      const mid = CS.ui.selectedMachine || 'local';
+      return CS.state.projects.filter(p => !p.archived && (p.machine || 'local') === mid);
+    },
     // 工作机器列表与选择(服务端按账号持久化)。功能关闭时 /machines 返回
     // enabled:false —— 静默跳过, 前端不渲染入口。
     async load() {
