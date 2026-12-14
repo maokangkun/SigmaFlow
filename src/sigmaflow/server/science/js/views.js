@@ -1359,7 +1359,7 @@ V.ctxRing = () => {
     const list = (CS.ui.machines || []);
     if (!list.some(x => x && x.kind === 'ssh')) return '';
     mid = mid || 'local';
-    if (mid === 'local') return '<span class="conv-machine-pill conv-machine-local" title="在本机上运行">本机</span>';
+    if (mid === 'local') return '';  // 本机不显示徽章, 只有远端机器显示
     const name = (list.find(x => x.id === mid) || {}).name || mid;
     return `<span class="conv-machine-pill" title="工作机器：${e(name)}">${e(V.machineShort(name))}</span>`;
   };
