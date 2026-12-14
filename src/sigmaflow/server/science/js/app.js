@@ -1341,7 +1341,7 @@
     const startChat = prompt => {
     const run = {
       id: CS.uid('run'), kind: 'chat', title: prompt.slice(0, 24) || (CS.ui.pendingUploads || []).find(u => u.status === 'done')?.name?.slice(0, 24) || '新会话',
-      projectId: CS.state.projectId, prompt, datasetIds: [...CS.ui.attachments], config: {}, machine: CS.ui.selectedMachine || 'local',
+      projectId: CS.activeProject() ? CS.state.projectId : null, prompt, datasetIds: [...CS.ui.attachments], config: {}, machine: CS.ui.selectedMachine || 'local',
       messages: [], steps: [], createdAt: new Date().toISOString(), status: 'complete',
       progress: 0, transport: 'chat', isDemo: false,
     };
@@ -4817,6 +4817,16 @@ CS.liveBlocks = {
         CS.ui.machines = Array.isArray(out.machines) ? out.machines : [];
         CS.ui.selectedMachine = out.selected || 'local';
         CS.ui.canManageMachines = !!out.canManage;
+        // boot/刷新场景: localStorage 恢复的 projectId 可能属于另一台机器(上次切走
+        // 只在前端会话里清过)。拉到真实选择后立即校验, 不属于当前机器就解除 ——
+        // 否则新会话会把本机 projectId 带给远端机器(实测: jk 上的会话落进本机项目)。
+        const ap0 = CS.activeProject();
+        if (CS.state.projectId && !ap0) {
+          if (!CS.ui.projectByMachine) CS.ui.projectByMachine = {};
+          CS.ui.projectByMachine[CS.ui.selectedMachine] = CS.state.projectId;
+          CS.state.projectId = null;
+          CS.save();
+        }
         CS.render();
       } catch (e) { CS.ui.machinesLoaded = false; }
     },
