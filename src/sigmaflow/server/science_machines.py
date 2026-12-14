@@ -6,6 +6,9 @@
   恒为默认, 不可删除。
 * 登录用户**只能选择**, 不能注册 —— 注册任意 host 等于开放内网横向移动,
   所以增删/探测全部走管理员门(/me 的同一套白名单)。
+* 自动导入: 默认读取 SIGMAFLOW_SSH_CONFIG(缺省服务账号 ~/.ssh/config)
+  里的 SSH 机器, 实时解析、只读、不落库; 与注册表同名时以注册表为准。
+  IdentityFile 的 ~/ 按配置文件属主 home 展开, 可读性由部署方用 ACL 保证。
 * 选择按**沙箱账号**持久化在 ``<science_dir>/machine-selection.json``,
   agent 的 bash 工具跑在后台线程里没有请求上下文, 按账号读文件最稳。
 * 执行集成: 选中 SSH 机器时, ``machine_argv`` 把命令包成 ssh 调用,
@@ -104,12 +107,110 @@ def _save_registry(machines: List[Dict[str, Any]]) -> None:
         pass
 
 
+def _ssh_config_path() -> str:
+    return os.environ.get("SIGMAFLOW_SSH_CONFIG", "").strip() or os.path.expanduser(
+        "~/.ssh/config"
+    )
+
+
+def _ssh_config_machines() -> List[Dict[str, Any]]:
+    # 解析 ssh config(每次实时读, 不缓存): 每个 Host 块变成一台只读机器。
+    # 只收具体 Host(带 * ? ! 的模式行跳过); HostName 缺省用 Host 名。
+    # ~/ 按 config 属主 home 展开(config 约定位于 <home>/.ssh/)。
+    # 文件不可读/不存在时返回空列表, 不报错。
+    import hashlib
+
+    path = _ssh_config_path()
+    if not path:
+        return []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return []
+    home = os.path.dirname(os.path.dirname(os.path.abspath(path)))
+    out = []
+    cur = None
+
+    def _flush():
+        nonlocal cur
+        if cur and cur.get("name"):
+            if cur.get("_hn"):
+                cur["host"] = cur["_hn"]
+            cur.pop("_hn", None)
+            out.append(cur)
+        cur = None
+
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, _, val = line.partition("=")
+        if "=" not in line or key.strip().lower() not in {
+            "host",
+            "hostname",
+            "user",
+            "port",
+            "identityfile",
+        }:
+            parts = line.split(None, 1)
+            if len(parts) != 2:
+                continue
+            key, val = parts
+        key = key.strip().lower()
+        val = val.strip().strip('"')
+        if key == "host":
+            _flush()
+            names = [t for t in val.split() if not any(c in t for c in "*?!")]
+            if names:
+                cur = {
+                    "id": "cfg-" + hashlib.sha1(names[0].encode()).hexdigest()[:10],
+                    "name": names[0],
+                    "host": names[0],
+                    "port": 22,
+                    "user": "",
+                    "identityFile": "",
+                    "remoteWorkdir": "",
+                    "source": "ssh-config",
+                }
+            continue
+        if cur is None:
+            continue
+        if key == "hostname":
+            if cur.get("_hn") is None:
+                cur["_hn"] = val
+        elif key == "user":
+            if not cur["user"]:
+                cur["user"] = val[:64]
+        elif key == "port":
+            if cur["port"] == 22:
+                try:
+                    cur["port"] = int(val)
+                except ValueError:
+                    pass
+        elif key == "identityfile":
+            if not cur["identityFile"]:
+                ident = val
+                if ident.startswith("~/"):
+                    ident = home + ident[1:]
+                cur["identityFile"] = ident[:300]
+    _flush()
+    return out
+
+
+def _all_machines() -> List[Dict[str, Any]]:
+    # 注册表 + ssh config 导入; 注册表同名优先。
+    reg = _load_registry()
+    names = {m["name"] for m in reg}
+    return reg + [m for m in _ssh_config_machines() if m["name"] not in names]
+
+
 def list_machines() -> List[Dict[str, Any]]:
     """给前端的列表: local 恒在最前, SSH 机器随后(展示字段)。"""
     out = [
         {"id": _LOCAL_ID, "name": _LOCAL_NAME, "kind": "local", "host": "", "user": ""}
     ]
-    for m in _load_registry():
+    for m in _all_machines():
         out.append(
             {
                 "id": m["id"],
@@ -127,7 +228,7 @@ def get_machine(machine_id: str) -> Optional[Dict[str, Any]]:
     mid = str(machine_id or "").strip()
     if not mid or mid == _LOCAL_ID:
         return None  # local 不是 registry 条目
-    for m in _load_registry():
+    for m in _all_machines():
         if m["id"] == mid:
             return m
     return None

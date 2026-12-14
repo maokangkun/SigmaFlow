@@ -1403,10 +1403,9 @@ V.ctxRing = () => {
       menu = `<div class="model-menu machine-menu dd-down" role="menu">`
         + `<div class="machine-menu-search">${i('search', '', 12)}<input type="text" placeholder="搜索机器" value="${e(CS.ui.machineSearch)}" data-action="machine-search" aria-label="搜索机器"></div>`
         + row({ id: 'local', name: '此计算机', kind: 'local' })
-        + (ssh.length ? '<div class="menu-divider"></div>' + ssh.map(row).join('') : '<div class="menu-divider"></div><div class="machine-menu-empty tiny muted">还没有登记 SSH 机器，点下方"管理机器"登记</div>')
+        + (ssh.length ? '<div class="menu-divider"></div>' + ssh.map(row).join('') : '')
         + (CS.ui.canManageMachines ? '<div class="menu-divider"></div><button type="button" class="model-menu-item" role="menuitem" data-action="machine-manage">' + i('settings', '', 14) + '<span>管理机器…</span></button>' : '')
-        + `<div class="machine-menu-note tiny muted">命令与终端将在所选机器上执行</div>`
-        + `</div>`;
+                + `</div>`;
     }
     return `<div class="composer-machine dd-wrap"><button type="button" class="model-select-btn machine-select-btn" data-action="toggle-machine-menu" aria-haspopup="menu" aria-expanded="${!!CS.ui.machineMenu}" title="工作机器：命令与终端在所选机器上执行">${i(icon, '', 13)}<span class="machine-name">${e(sel.name)}</span>${i('down', '', 13)}</button>${menu}</div>`;
   };
