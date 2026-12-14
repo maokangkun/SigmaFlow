@@ -239,8 +239,14 @@ def serve_sharded(port: int, config: Optional[str], workers: int) -> int:
             f"worker 端口段 {base}..{base + workers - 1} 与监听端口 {port} 重叠"
         )
     _reap_stale(port, worker_ports)
-    if _port_busy(port):
-        raise RuntimeError(f"端口 {port} 已被非本服务进程占用, 请先停掉占用者")
+    # systemd 重启时旧实例的 node 分片代理释放监听端口有几秒延迟; 旧的立即失败
+    # 会让单元进入 5s 一轮的崩溃循环(实测连续 7 轮), 期间网关一直 502。
+    # 有界等待: 30s 内端口释放就继续, 超时才报真实占用。
+    _deadline = time.monotonic() + 30.0
+    while _port_busy(port):
+        if time.monotonic() >= _deadline:
+            raise RuntimeError(f"端口 {port} 已被非本服务进程占用, 请先停掉占用者")
+        time.sleep(2.0)
     if worker_ports[-1] > 65535:
         raise RuntimeError(
             f"worker 端口段越界({worker_ports[0]}..{worker_ports[-1]}), "
