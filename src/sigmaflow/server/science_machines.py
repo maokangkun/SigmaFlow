@@ -207,10 +207,26 @@ def _ssh_config_machines() -> List[Dict[str, Any]]:
 
 
 def _all_machines() -> List[Dict[str, Any]]:
-    # 注册表 + ssh config 导入; 注册表同名优先。
+    # 注册表 + ssh config 导入。
+    # - id 以 cfg- 开头的注册表条目是**导入覆盖**(如远程工作目录): 与相同 id 的
+    #   导入条目合并, 覆盖字段优先, 其余字段取导入值。
+    # - 其余注册表条目(管理员手工登记)按名字替换同名导入条目。
     reg = _load_registry()
-    names = {m["name"] for m in reg}
-    return reg + [m for m in _ssh_config_machines() if m["name"] not in names]
+    imports = _ssh_config_machines()
+    overrides = [m for m in reg if str(m.get("id") or "").startswith("cfg-")]
+    standalone = [m for m in reg if not str(m.get("id") or "").startswith("cfg-")]
+    merged = []
+    used_names = set()
+    for m in imports:
+        ov = next((o for o in overrides if o.get("id") == m["id"]), None)
+        if ov:
+            merged.append({**m, **{k: v for k, v in ov.items() if v not in ("", None)}})
+            used_names.add(m["name"])
+    for m in standalone:
+        merged.append(m)
+        used_names.add(m["name"])
+    merged.extend(m for m in imports if m["name"] not in used_names)
+    return merged
 
 
 def list_machines() -> List[Dict[str, Any]]:
@@ -227,6 +243,7 @@ def list_machines() -> List[Dict[str, Any]]:
                 "host": m["host"],
                 "port": m["port"],
                 "user": m["user"],
+                "remoteWorkdir": str(m.get("remoteWorkdir") or ""),
             }
         )
     return out
@@ -286,6 +303,30 @@ def delete_machine(machine_id: str) -> bool:
     # 删除的机器若正被选中, 一律回落 local
     _clear_selection(machine_id)
     return True
+
+
+def update_machine(machine_id: str, remote_workdir: str) -> Dict[str, Any]:
+    # 管理员更新机器配置(v1 仅远程工作目录)。
+    # m-* 条目直接改注册表; cfg-* 条目是导入覆盖 —— 写 machines.json 的覆盖条目,
+    # 导入本体不动; 清空(空串)即删除覆盖。
+    mid = str(machine_id or "").strip()
+    wd = str(remote_workdir or "").strip()[:300]
+    if wd and not wd.startswith("~") and not wd.startswith("/"):
+        raise ValueError("远程工作目录必须是绝对路径或以 ~ 开头")
+    with _LOCK:
+        machines = _load_registry()
+        if mid.startswith("cfg-"):
+            machines = [m for m in machines if m.get("id") != mid]
+            if wd:
+                machines.append({"id": mid, "remoteWorkdir": wd})
+            _save_registry(machines)
+        else:
+            entry = next((m for m in machines if m.get("id") == mid), None)
+            if entry is None:
+                raise ValueError("机器不存在或已删除")
+            entry["remoteWorkdir"] = wd
+            _save_registry(machines)
+    return next((m for m in _all_machines() if m["id"] == mid), {})
 
 
 def probe_machine(machine_id: str) -> dict:

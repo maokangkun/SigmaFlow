@@ -155,6 +155,10 @@ from .science_fs import (
     _fs_op_payload,
     _fs_tree_payload,
     _fs_upload_payload,
+    _remote_fs_tree_payload,
+    _remote_fs_file_payload,
+    _remote_fs_upload_payload,
+    _remote_fs_op_payload,
     _pty_key_of,
     scoped_project,
     user_relative_roots,
@@ -2972,6 +2976,7 @@ class ScienceAPI:
             list_machines,
             probe_machine,
             set_selection,
+            update_machine,
         )
 
         def _gate() -> None:
@@ -3043,6 +3048,23 @@ class ScienceAPI:
                 raise HTTPException(status_code=403, detail="只有管理员能探测工作机器")
             return await asyncio.to_thread(probe_machine, machine_id)
 
+        @router.post("/machines/{machine_id}/config")
+        async def machines_config(
+            machine_id: str, payload: _MachineConfigIn, request: Request
+        ):
+            _check_origin(request)
+            _gate()
+            if not _is_admin(_current_user()):
+                raise HTTPException(
+                    status_code=403, detail="只有管理员能修改工作机器配置"
+                )
+            try:
+                return await asyncio.to_thread(
+                    update_machine, machine_id, payload.remoteWorkdir
+                )
+            except ValueError as err:
+                raise HTTPException(status_code=400, detail=str(err))
+
     def _register_fs_routes(self, router: APIRouter) -> None:
         """Register routes for this domain (order preserved)."""
 
@@ -3057,6 +3079,12 @@ class ScienceAPI:
             project = scoped_project(
                 self.project_store.projects.get(projectId or ""), _current_user()
             )
+            machine = _selected_fs_machine(_current_user())
+            if machine is not None:
+                return await asyncio.to_thread(
+                    _remote_fs_tree_payload, machine, path or ""
+                )
+
             return await asyncio.to_thread(_fs_tree_payload, project, path or "")
 
         @router.get("/fs/file")
@@ -3068,6 +3096,11 @@ class ScienceAPI:
                 self.project_store.projects.get(projectId or ""), _current_user()
             )
             # 项目缺省的会话(无 projectId): present 卡片里的相对路径按个人目录解析
+            machine = _selected_fs_machine(_current_user())
+            if machine is not None:
+                return await asyncio.to_thread(
+                    _remote_fs_file_payload, machine, path or ""
+                )
             return await asyncio.to_thread(
                 _fs_file_payload,
                 project,
@@ -3254,6 +3287,11 @@ class ScienceAPI:
             )
             if project is None and payload.projectId:
                 raise HTTPException(status_code=404, detail="项目不存在")
+            machine = _selected_fs_machine(_current_user())
+            if machine is not None:
+                return await asyncio.to_thread(
+                    _remote_fs_upload_payload, machine, payload.name, payload.dataBase64
+                )
             return await asyncio.to_thread(
                 _fs_upload_payload,
                 project,
@@ -3270,6 +3308,16 @@ class ScienceAPI:
                 self.project_store.projects.get(payload.projectId or ""),
                 _current_user(),
             )
+            machine = _selected_fs_machine(_current_user())
+            if machine is not None:
+                return await asyncio.to_thread(
+                    _remote_fs_op_payload,
+                    machine,
+                    payload.action or "",
+                    payload.src or "",
+                    payload.dst or "",
+                    payload.name or "",
+                )
             return await asyncio.to_thread(
                 _fs_op_payload,
                 project,
@@ -6223,6 +6271,24 @@ class _FsExecIn(BaseModel):
 
 class _FlyChatIn(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
+
+
+def _selected_fs_machine(user: str):
+    # 文件面板跟随所选工作机器: 选中 SSH 机器时 fs 路由走远端(见 science_fs._remote_*)。
+    from .science_machines import selected_machine
+
+    from .science_sandbox import sandbox_account
+
+    user = sandbox_account(user) or user
+
+    try:
+        return selected_machine(user or "")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+class _MachineConfigIn(BaseModel):
+    remoteWorkdir: str = ""
 
 
 class _FsUploadIn(BaseModel):

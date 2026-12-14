@@ -1892,3 +1892,289 @@ def _fs_op_payload(project, action: str, src: str, dst: str, name: str) -> dict:
     except (OSError, shutil.Error) as err:
         raise HTTPException(status_code=400, detail=f"操作失败：{err}")
     raise HTTPException(status_code=400, detail=f"未知操作: {action}")
+
+
+# ---------------------------------------------------------------- 远程机器上的文件操作
+def _remote_rel_guard(rel: str) -> str:
+    """前端相对路径的词法校验: 拒绝绝对路径/..(远端命令一律引号包裹)。"""
+    rel = str(rel or "").replace("\\", "/").replace("\x00", "")
+    if rel.startswith("/"):
+        raise HTTPException(status_code=400, detail="远程文件面板暂不支持绝对路径")
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts):
+        raise HTTPException(status_code=400, detail="越界路径")
+    return "/".join(parts)
+
+
+def _remote_run(machine, script: str, input_bytes=None, timeout: float = 40.0):
+    """在所选机器上执行脚本: 走 machine_argv(ssh), 先 cd 到机器的远程工作目录。"""
+    from .science_machines import machine_argv
+
+    argv = machine_argv(machine, script, "~")
+    return subprocess.run(argv, capture_output=True, timeout=timeout, input=input_bytes)
+
+
+def _remote_fail(proc) -> HTTPException:
+    err = (proc.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+    detail = err[-1][:180] if err else "退出码 %d" % proc.returncode
+    return HTTPException(status_code=502, detail="远程机器操作失败: " + detail)
+
+
+def _remote_root(machine) -> str:
+    return str(machine.get("remoteWorkdir") or "").strip() or "~"
+
+
+def _remote_fs_tree_payload(machine, rel: str) -> dict:
+    """远端一层目录列表 + git 状态, 输出形状与 _fs_tree_payload 完全一致。"""
+    import re as _re
+
+    rel = _remote_rel_guard(rel)
+    script = (
+        'printf "\001PWD\001%s\001\n" "$PWD"\n'
+        "for f in * .[!.]* ..?*; do\n"
+        '  [ -e "$f" ] || continue\n'
+        '  if [ -d "$f" ]; then printf "d\t%s\n" "$f"; elif [ -f "$f" ]; then printf "f\t%s\n" "$f"; fi\n'
+        "done\n"
+        'printf "\001GIT\001\n"\n'
+        "git status --porcelain=v1 -z --untracked-files=all 2>/dev/null | head -c 200000\n"
+        'printf "\001END\001\n"\n'
+    )
+    try:
+        proc = _remote_run(machine, script, timeout=30.0)
+    except subprocess.TimeoutExpired:
+        raise HTTPException(status_code=504, detail="远程目录读取超时")
+    if proc.returncode not in (0, 1):
+        raise _remote_fail(proc)
+    text = (proc.stdout or b"").decode("utf-8", "replace")
+    pwd_m = _re.match("\x01PWD\x01(.*?)\x01\r?\n", text)
+    root = pwd_m.group(1) if pwd_m else _remote_root(machine)
+    rest = text[pwd_m.end() :] if pwd_m else text
+    listing, _, git_blob = rest.partition("\x01GIT\x01")
+    entries = []
+    for line in listing.splitlines():
+        if not line or "\x01" in line:
+            continue
+        t, _, name = line.partition("\t")
+        name = name.strip()
+        if not name or name in _FS_HIDDEN_NAMES or name.startswith("."):
+            continue
+        parts = rel.split("/") if rel else []
+        entries.append(
+            {
+                "name": name,
+                "type": "dir" if t == "d" else "file",
+                "path": "/".join(parts + [name]),
+            }
+        )
+        if len(entries) >= 500:
+            break
+    entries.sort(key=lambda e: e["name"].lower())
+    git: Dict[str, str] = {}
+    for item in git_blob.split("\0"):
+        if len(item) < 4:
+            continue
+        xy = item[:2]
+        path = item[3:]
+        git[path] = "U" if xy == "??" else (xy[1].strip() or xy[0].strip() or "M")
+    return {"root": root, "path": rel, "entries": entries, "git": git}
+
+
+def _remote_fs_file_payload(machine, rel: str, entry: str = "") -> dict:
+    """远端读文件: ssh 取字节, 分类逻辑与本地一致(kind/lang/截断/图片PDF base64)。"""
+    import base64 as _b64
+    import shlex as _sh
+
+    rel = _remote_rel_guard(rel)
+    if not rel:
+        raise HTTPException(status_code=400, detail="远程文件读取需要相对路径")
+    q = _sh.quote(rel)
+    fetch_cap = max(_FS_TEXT_MAX, _IMG_MAX, _PDF_MAX) + 65536
+    script = (
+        "stat -c %s -- "
+        + q
+        + " 2>/dev/null || echo 0\n"
+        + "head -c "
+        + str(fetch_cap)
+        + " -- "
+        + q
+        + "\n"
+    )
+    try:
+        proc = _remote_run(machine, script, timeout=60.0)
+    except subprocess.TimeoutExpired:
+        raise HTTPException(status_code=504, detail="远程文件读取超时")
+    if proc.returncode != 0:
+        errtext = (proc.stderr or b"").decode("utf-8", "replace")
+        if "No such file" in errtext or "cannot open" in errtext:
+            raise HTTPException(status_code=404, detail="远程文件不存在")
+        raise _remote_fail(proc)
+    out = proc.stdout or b""
+    nl = out.find(b"\n")
+    try:
+        size = int(out[:nl].strip() or 0)
+    except ValueError:
+        size = 0
+    raw = out[nl + 1 :]
+    if not raw and size:
+        raise HTTPException(status_code=404, detail="远程文件不存在")
+    kind, lang = _fs_file_kind(rel)
+    payload = {"path": rel, "size": size, "kind": kind, "lang": lang}
+    if kind in ("archive", "compressed"):
+        payload.update(
+            {
+                "binary": True,
+                "content": "",
+                "note": "远程压缩包暂不支持在线预览，仅可下载查看。",
+            }
+        )
+        return payload
+    if kind == "image":
+        if size > _IMG_MAX:
+            payload.update(
+                {"binary": True, "content": "", "note": "图片超过 8MB，仅可下载查看。"}
+            )
+            return payload
+        payload["dataUrl"] = "data:%s;base64,%s" % (
+            lang,
+            _b64.b64encode(raw[:_IMG_MAX]).decode("ascii"),
+        )
+        return payload
+    if kind == "pdf":
+        if size > _PDF_MAX:
+            payload.update(
+                {"binary": True, "content": "", "note": "PDF 超过 24MB，仅可下载查看。"}
+            )
+            return payload
+        payload["dataUrl"] = "data:application/pdf;base64," + _b64.b64encode(
+            raw[:_PDF_MAX]
+        ).decode("ascii")
+        return payload
+    if b"\x00" in raw[:8192]:
+        payload.update({"binary": True, "content": ""})
+        return payload
+    payload.update(
+        {
+            "binary": False,
+            "content": raw[:_FS_TEXT_MAX].decode("utf-8", "replace"),
+            "truncated": size > _FS_TEXT_MAX,
+        }
+    )
+    return payload
+
+
+def _remote_fs_upload_payload(machine, name: str, data_base64: str) -> dict:
+    """远端上传(base64 解码落地, 排他创建), 返回形状与本地一致。"""
+    clean = os.path.basename(str(name or "").replace("\\", "/").replace("\x00", ""))[
+        :200
+    ]
+    if (
+        not clean
+        or clean in (".", "..")
+        or clean in _FS_HIDDEN_NAMES
+        or len(clean.encode("utf-8")) > 255
+    ):
+        raise HTTPException(status_code=400, detail="文件名无效")
+    comma = data_base64.find(",", 0, 128)
+    b64_part = data_base64[comma + 1 :] if comma >= 0 else data_base64
+    if len(b64_part) > _FS_UPLOAD_B64_MAX:
+        raise HTTPException(status_code=400, detail="文件超过 32 MB 限制")
+    try:
+        raw = base64.b64decode(b64_part, validate=False)
+    except Exception:
+        raw = b""
+    if not raw:
+        raise HTTPException(status_code=400, detail="文件内容为空")
+    if len(raw) > _FS_UPLOAD_MAX:
+        raise HTTPException(status_code=400, detail="文件超过 32 MB 限制")
+    import shlex as _sh
+
+    script = (
+        "f="
+        + _sh.quote(clean)
+        + "\n"
+        + 'if [ -e "$f" ]; then echo EXISTS; exit 3; fi\n'
+        + 'base64 -d > "$f" && echo WROTE\n'
+    )
+    try:
+        proc = _remote_run(
+            machine, script, input_bytes=b64_part.encode("ascii"), timeout=60.0
+        )
+    except subprocess.TimeoutExpired:
+        raise HTTPException(status_code=504, detail="远程上传超时")
+    out = (proc.stdout or b"").decode("utf-8", "replace").strip()
+    if proc.returncode == 3 or out == "EXISTS":
+        raise HTTPException(status_code=400, detail="同名文件已存在，请改名后再上传")
+    if proc.returncode != 0:
+        raise _remote_fail(proc)
+    return {"name": clean, "size": len(raw), "path": clean}
+
+
+def _remote_fs_op_payload(machine, action: str, src: str, dst: str, name: str) -> dict:
+    """远端文件浏览器右键操作(delete/move/rename/copy/touch/mkdir)。"""
+    import shlex as _sh
+
+    if action not in _FS_OP_ACTIONS:
+        raise HTTPException(status_code=400, detail=f"未知操作: {action}")
+    src_rel = _remote_rel_guard(src)
+    dst_rel = _remote_rel_guard(dst) if action in ("move", "rename", "copy") else ""
+    clean = os.path.basename(str(name or "").replace("\\", "/").replace("\x00", ""))[
+        :200
+    ]
+    if action in ("touch", "mkdir") and (
+        not clean
+        or clean in (".", "..")
+        or "/" in clean
+        or clean in _FS_HIDDEN_NAMES
+        or len(clean.encode("utf-8")) > 255
+    ):
+        raise HTTPException(status_code=400, detail="名称无效")
+
+    def _parts(rel):
+        return [p for p in rel.split("/") if p]
+
+    def _q(rel):
+        return _sh.quote(rel)
+
+    for rel in [src_rel] + ([dst_rel] if dst_rel else []):
+        for seg in _parts(rel):
+            if seg in _FS_HIDDEN_NAMES:
+                raise HTTPException(status_code=400, detail=f"受保护目录: {seg}")
+    if action in ("move", "rename", "copy") and not dst_rel and clean:
+        parent = src_rel.rsplit("/", 1)[0] if "/" in src_rel else ""
+        dst_rel = _remote_rel_guard((parent + "/" if parent else "") + clean)
+    if action in ("move", "rename", "copy") and not dst_rel:
+        raise HTTPException(status_code=400, detail="缺少目标路径")
+    exists = "[ -e " + _q(dst_rel) + " ] && exit 5; "
+    cmds = {
+        "delete": "rm -rf -- " + _q(src_rel),
+        "touch": "[ -d "
+        + _q(src_rel)
+        + " ] || exit 4; [ -e "
+        + _q(src_rel + "/" + clean)
+        + " ] && exit 7; : > "
+        + _q(src_rel + "/" + clean),
+        "mkdir": "[ -d "
+        + _q(src_rel)
+        + " ] || exit 4; [ -e "
+        + _q(src_rel + "/" + clean)
+        + " ] && exit 7; mkdir -- "
+        + _q(src_rel + "/" + clean),
+        "move": exists + "mv -- " + _q(src_rel) + " " + _q(dst_rel),
+        "rename": exists + "mv -- " + _q(src_rel) + " " + _q(dst_rel),
+        "copy": exists + "cp -r -- " + _q(src_rel) + " " + _q(dst_rel),
+    }
+    try:
+        proc = _remote_run(machine, cmds[action], timeout=30.0)
+    except subprocess.TimeoutExpired:
+        raise HTTPException(status_code=504, detail="远程操作超时")
+    if proc.returncode == 4:
+        raise HTTPException(status_code=400, detail="目标父路径不是目录")
+    if proc.returncode == 5:
+        raise HTTPException(status_code=400, detail="目标已存在")
+    if proc.returncode == 6:
+        raise HTTPException(status_code=400, detail="目录已存在")
+    if proc.returncode == 7:
+        raise HTTPException(status_code=400, detail="同名文件已存在")
+    if proc.returncode != 0:
+        raise _remote_fail(proc)
+    return {"ok": True}

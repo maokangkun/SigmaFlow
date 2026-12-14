@@ -2631,7 +2631,7 @@ CS.liveBlocks = {
         const status = probe === undefined ? '<span class="tiny muted">未探测</span>'
           : probe.ok ? `<span class="tiny" style="color:var(--green)">在线 · ${probe.latencyMs}ms</span>`
           : `<span class="tiny" style="color:var(--red)">${e(probe.error || '不可达')}</span>`;
-        return `<div class="machine-row"><div class="machine-row-main"><strong>${e(m.name)}</strong><span class="tiny muted mono">${e(m.user ? m.user + '@' : '')}${e(m.host)}${m.port !== 22 ? ':' + m.port : ''}</span>${status}</div><div class="row gap-4">${iconBtn('machine-probe','refresh','测试连接',`data-id="${e(m.id)}"`)}${iconBtn('machine-delete','trash','删除',`data-id="${e(m.id)}"`)}</div></div>`;
+        return `<div class="machine-row"><div class="machine-row-main"><strong>${e(m.name)}</strong><span class="tiny muted mono">${e(m.user ? m.user + '@' : '')}${e(m.host)}${m.port !== 22 ? ':' + m.port : ''}</span>${status}</div><div class="row gap-4">${iconBtn('machine-save-wd','check','保存远程工作目录',`data-id="${e(m.id)}"`)}${iconBtn('machine-probe','refresh','测试连接',`data-id="${e(m.id)}"`)}${iconBtn('machine-delete','trash','删除',`data-id="${e(m.id)}"`)}${m.remoteWorkdir ? `<span class="tiny muted mono">wd: ${e(m.remoteWorkdir)}</span>` : ''}</div><div class="machine-wd-row"><label class="tiny muted">远程工作目录</label><input class="machine-wd-input" data-id="${e(m.id)}" value="${e(m.remoteWorkdir || '')}" placeholder="~ 或绝对路径，留空则用远端 home" maxlength="300"></div></div>`;
       }).join('');
       body = `<div class="modal-pad">`
         + `<p class="small muted mb-12">登记的 SSH 机器会出现在所有用户的工作机器选择里 —— 命令以服务账号的 SSH 密钥在该机器上执行，目标机需先把密钥加入 authorized_keys。</p>`
@@ -3034,6 +3034,13 @@ CS.liveBlocks = {
       } catch (err) { CS.toast((err && err.message) || '切换失败', 'error'); }
     },
     'machine-manage': () => { CS.ui.machineMenu = false; CS.render(); CS.showModal('machine-manage'); },
+    'machine-save-wd': async id => {
+      const input = document.querySelector('.machine-wd-input[data-id= + id + ]');
+      try {
+        await CS.api.request(`/machines/${encodeURIComponent(id)}/config`, { method: 'POST', body: JSON.stringify({ remoteWorkdir: (input && input.value || '').trim() }) });
+        await CS.machines.load(); CS.renderModal(); CS.toast('远程工作目录已保存。', 'info');
+      } catch (err) { CS.toast((err && err.message) || '保存失败', 'error'); }
+    },
     'machine-probe': async id => {
       if (!CS.ui.machineProbes) CS.ui.machineProbes = {};
       CS.ui.machineProbes[id] = { probing: true }; CS.renderModal();
