@@ -4948,7 +4948,7 @@ CS.liveBlocks = {
   CS.agent.registerConversation = run => {
     if (!run) return;
     CS.ui.conversations.unshift({ id: run.id, title: run.title, projectId: run.projectId, createdAt: Date.now(), updatedAt: Date.now() });
-    const payload = { id: run.id, title: run.title, projectId: run.projectId };
+    const payload = { id: run.id, title: run.title, projectId: run.projectId, machine: run.machine || (CS.ui.selectedMachine || 'local') };
     const real = (run.messages || []).filter(m => m.role === 'user' || m.role === 'assistant' && m.content);
     if (real.length) payload.content = real.map(m => ({ role: m.role, content: m.content }));  // 空则不带 → 服务端保留已有
     CS.api.modelCall('conversation.save', 'POST', '/conversations', payload)
