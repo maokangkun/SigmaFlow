@@ -1268,7 +1268,7 @@ html[data-motion="reduced"] #anchor-tip{display:none}
 .machine-menu-search input{border:0;background:transparent;outline:0;font-size:12px;color:var(--ink);width:100%}
 .machine-menu-empty{padding:4px 14px 8px}
 .machine-menu-note{padding:7px 14px 9px;border-top:1px solid var(--line-soft)}
-.machine-host{margin-left:auto}.conv-machine-pill.conv-machine-local{background:var(--inset);color:var(--muted)}.conv-machine-pill{flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;width:21px;min-width:21px;max-width:21px;height:13px;line-height:1;text-align:center;font-size:9px;font-weight:600;letter-spacing:-.3px;padding:0;box-sizing:border-box;border-radius:3px;background:#e8f0fe;color:#1a56b0;overflow:hidden;white-space:nowrap;margin-left:-4px;margin-right:-2px;vertical-align:middle}.machine-wd-row{display:flex;gap:8px;align-items:center;margin-top:6px}.machine-wd-row input{flex:1}
+.machine-host{margin-left:auto}.conv-machine-pill.conv-machine-local{background:var(--inset);color:var(--muted)}.conv-machine-pill{flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;width:20px;min-width:20px;max-width:20px;height:12px;line-height:1;text-align:center;font-size:9px;font-weight:600;letter-spacing:-.3px;padding:0;box-sizing:border-box;border-radius:3px;background:#e8f0fe;color:#1a56b0;overflow:hidden;white-space:nowrap;margin-left:-4px;margin-right:-2px;vertical-align:middle}.machine-wd-row{display:flex;gap:8px;align-items:center;margin-top:6px}.machine-wd-row input{flex:1}
 .machine-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 0;border-bottom:1px solid var(--line-soft)}
 .machine-row:last-child{border-bottom:none}
 .machine-row-main{display:flex;align-items:center;gap:10px;min-width:0;flex-wrap:wrap}
@@ -1328,6 +1328,6 @@ html[data-motion="reduced"] #anchor-tip{display:none}
   .send-button{width:31px;height:31px}
 }
 /* pill-gap-override: button .icon + span{margin-left:0} 优先级更高, 需双类反超 */
-.conversation-link .conv-machine-pill,.project-link .conv-machine-pill{margin-left:-4px;margin-right:-4px}
+.conversation-link .conv-machine-pill,.project-link .conv-machine-pill{margin-left:-3px;margin-right:-3px}
 /* 机器徽章配色: 按机器 id 哈希分配, 同机同色 */
 .conv-machine-pill.mc-0{background:#d9e7ff;color:#1749a6}.conv-machine-pill.mc-1{background:#cdf0da;color:#0a7a3d}.conv-machine-pill.mc-2{background:#e7d9ff;color:#6a1fd0}.conv-machine-pill.mc-3{background:#ffe4b8;color:#a85a00}.conv-machine-pill.mc-4{background:#ffd6ea;color:#c0187f}.conv-machine-pill.mc-5{background:#cdf1ef;color:#00776b}
