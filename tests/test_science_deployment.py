@@ -38,6 +38,9 @@ def test_defaults_when_no_config(monkeypatch):
         "passwordLogin": True,
         # 硬件信息条默认开启; 不需要展示主机资源的部署可关掉
         "hardwareBar": True,
+        # 工作机器选择器默认开启(92d12a0); 只在本机跑的部署(如 PathoSeer)写
+        # features.machineSelector: false 收掉机器按钮
+        "machineSelector": True,
     }
 
 

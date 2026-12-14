@@ -48,7 +48,13 @@ science-regression:
 	@node tests/e2e/boot_flow.e2e.mjs; rc=$$?; \
 	if [ $$rc -eq 77 ]; then echo "SKIP: 启动流回归未执行(见上方原因; 缺 jsdom 或 node < 18) —— 该层当前未被覆盖"; \
 	elif [ $$rc -ne 0 ]; then exit $$rc; fi
-	git diff --exit-code -- src/sigmaflow/server/science/dist/
+	# 版本标签(<meta name="version">, 构建时 HEAD+日期)是易变元数据: 门禁重建
+	# 在任何非构建提交或跨日之后都会只差这一行。比对时归一化掉, 只看内容;
+	# 比对通过后还原工作树, 让 dist 的提交版本保持权威。
+	git diff --exit-code --ignore-matching-lines='meta name="version"' -- src/sigmaflow/server/science/dist/ \
+		|| (echo "dist 重建差异超出版本标签(源码改了没提交 dist, 或 dist 改了源码没跟上):" && \
+			git diff --stat -- src/sigmaflow/server/science/dist/ && exit 1)
+	@git checkout -- src/sigmaflow/server/science/dist/ 2>/dev/null || true
 	@test -z "$$(git status --porcelain -- src/sigmaflow/server/science/dist/)" \
 		|| (echo "dist 有未提交的重建差异(源码改了没提交 dist, 或 dist 改了源码没跟上):" && \
 			git status --porcelain -- src/sigmaflow/server/science/dist/ && exit 1)
