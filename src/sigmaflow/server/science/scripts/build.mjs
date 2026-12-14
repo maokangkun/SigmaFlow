@@ -77,6 +77,18 @@ async function assetFingerprint(dirs) {
 }
 const assetV = await assetFingerprint(['assets/patient', 'assets/cell', 'js/vendor/draco']);
 
+// 构建版本号: git 短哈希 + 构建日期, 页脚展示用(见 js/views.js V.buildTag)。
+// 无 git 环境(离线打包等)退回产物内容哈希, 保证总有版本可显示。
+const gitVer = (() => {
+  try {
+    const rev = spawnSync('git', ['rev-parse', '--short=7', 'HEAD'], { cwd: root, encoding: 'utf8' });
+    if (rev.status !== 0 || !rev.stdout) return null;
+    const d = new Date();
+    const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+    return `v${rev.stdout.trim()}.${ymd}`;
+  } catch { return null; }
+})();
+
 let html = await read('index.html');
 
 const emitted = []; // { rel, out, raw, min }
@@ -147,7 +159,8 @@ await fs.chmod(logoDst, 0o644);
 const buildId = hash8(
   emitted.map((e) => e.out).join('|') + html
 );
-html = html.replace(/<head>/i, () => `<head>\n<meta name="build" content="${buildId}">`);
+const verTag = gitVer || buildId;
+html = html.replace(/<head>/i, () => `<head>\n<meta name="build" content="${buildId}"><meta name="version" content="${verTag}">`);
 await fs.writeFile(path.join(dist, 'index.html'), html);
 
 // ---- 离线单文件版: 全部内联(只在需要分发时使用) ----
@@ -165,7 +178,7 @@ for (const e of emitted) {
       () => `<script>${escJs}</script>`
     );
 }
-standalone = standalone.replace(/<head>/i, () => `<head>\n<meta name="build" content="${buildId}">`);
+standalone = standalone.replace(/<head>/i, () => `<head>\n<meta name="build" content="${buildId}"><meta name="version" content="${verTag}">`);
 await fs.writeFile(path.join(dist, 'standalone.html'), standalone);
 
 const sum = (k) => emitted.reduce((a, e) => a + e[k], 0);

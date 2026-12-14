@@ -30,7 +30,6 @@ import shlex
 import subprocess
 import threading
 import time
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .science_admin import _atomic_write_json

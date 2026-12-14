@@ -1376,9 +1376,15 @@ V.ctxRing = () => {
     const line2 = t.subtitle2 || '';
     return `<button class="shortcut-card" data-nav="tools">${i(t.icon || 'dna')}<div><h3>${e(t.title || '科研工具')}</h3><p class="shortcut-desc${line2 ? ' has-sub2' : ''}">${e(line1)}${line2 ? `<span class="shortcut-desc-line">${e(line2)}</span>` : ''}</p></div></button>`;
   };
+  // 页脚构建版本号: 读取构建时注入的 <meta name="version">(git 短哈希+日期),
+  // 用 · 与品牌标语分隔; 无该 meta(未经 build 的开发模式)则不显示。
+  V.buildTag = () => {
+    const v = (document.querySelector('meta[name="version"]') || {}).content || '';
+    return v ? `<span class="home-version">${v}</span><span>·</span>` : '';
+  };
   V.home = () => `<section class="home-page">${CS.dnaArt()}<div class="home-content"><div class="home-brand"><div class="kicker">${i('dna','',26)}</div><h1>${e(CS.brand.replace(/\s+\S+$/, ''))} <span>${e((CS.brand.match(/\S+$/) || [''])[0])}</span></h1></div>${V.composer(true)}<div class="home-shortcuts">
     ${V.homeCards()}${V.toolsCard()}
-  </div></div><div class="home-bottom"><span>FROM DATA TO DISCOVERY</span><span>·</span><button class="text-button" data-nav="help">使用指南 ${i('arrow','',12)}</button></div></section>`;
+  </div></div><div class="home-bottom">${V.buildTag()}<span>FROM DATA TO DISCOVERY</span><span>·</span><button class="text-button" data-nav="help">使用指南 ${i('arrow','',12)}</button></div></section>`;
 
   // 工作机器选择器(输入框上方, 项目选择按钮左边): 默认"此计算机",
   // 也可选管理员登记的 SSH 机器。选择持久化在服务端(按账号),
